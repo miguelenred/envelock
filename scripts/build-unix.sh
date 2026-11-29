@@ -42,6 +42,7 @@ if printf '#include <string.h>\nint main(void) { return 0; }\n' \
 fi
 base_cflags="-O2 -fstack-protector-strong -fvisibility=hidden -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=$fortify -Wformat -Werror=format-security"
 base_ldflags=""
+module_ldflags=""
 if [ "$(uname -s)" = Linux ]; then
   base_ldflags="-Wl,-z,relro,-z,now,-z,noexecstack,-z,separate-code"
   base_cflags="$base_cflags -fstack-clash-protection"
@@ -73,9 +74,11 @@ if [ -n "${ENVELOCK_OPENSSL_STATIC:-}" ]; then
   export PKG_CONFIG_PATH="$osl_lib/pkgconfig"
   export PKG_CONFIG="${PKG_CONFIG:-pkg-config} --static"
   case "$(uname -s)" in
-    # Apple's linker has no --exclude-libs: it is told the one symbol to export instead. (macOS's
-    # two-level namespace already keeps the linked-in OpenSSL from clashing with PHP's own.)
-    Darwin) base_ldflags="$base_ldflags -Wl,-exported_symbol,_get_module" ;;
+    # Apple's linker has no --exclude-libs: it is told the one symbol to export instead, on the
+    # module's own link only (EXTRA_LDFLAGS below): in LDFLAGS, configure's test programs, which have
+    # no get_module, failed to link ("C compiler cannot create executables"). macOS's two-level
+    # namespace already keeps the linked-in OpenSSL from clashing with PHP's own.
+    Darwin) module_ldflags="-Wl,-exported_symbol,_get_module" ;;
     *)      base_ldflags="$base_ldflags -Wl,--exclude-libs,ALL" ;;
   esac
 fi
@@ -90,7 +93,7 @@ export LDFLAGS="${LDFLAGS:-} $base_ldflags"
   # -ffile-prefix-map: no temporary build path embedded in the binary (reproducible builds).
   CFLAGS="${CFLAGS:-} $base_cflags -ffile-prefix-map=$scratch=." \
     ./configure --enable-envelock --with-php-config="$(command -v "$phpconfig")"
-  make -j"${ENVELOCK_JOBS:-2}"
+  make -j"${ENVELOCK_JOBS:-2}" ${module_ldflags:+EXTRA_LDFLAGS="$module_ldflags"}
 )
 module="$scratch/modules/envelock.so"
 if command -v strip >/dev/null 2>&1; then
