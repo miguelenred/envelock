@@ -703,10 +703,16 @@ static bool envelock_fc_enum_root;
 
 static zend_always_inline const zval *envelock_fc_ast_zval_of(const zend_ast *ast, uint8_t type)
 {
-	if (ast == NULL || ast->kind != ZEND_AST_ZVAL || Z_TYPE_P(zend_ast_get_zval((zend_ast *) ast)) != type) {
+	const zval *zv;
+
+	if (ast == NULL || ast->kind != ZEND_AST_ZVAL) {
 		return NULL;
 	}
-	return zend_ast_get_zval((zend_ast *) ast);
+	zv = zend_ast_get_zval((zend_ast *) ast);
+	if (Z_TYPE_P(zv) != type || (type == IS_STRING && Z_STR_P(zv) == NULL)) {
+		return NULL;
+	}
+	return zv;
 }
 
 static void envelock_fc_check_enum_cases(const zend_class_entry *ce)
@@ -724,7 +730,7 @@ static void envelock_fc_check_enum_cases(const zend_class_entry *ce)
 			continue;
 		}
 		number++;
-		if (UNEXPECTED(!(ce->ce_flags & ZEND_ACC_ENUM) || c->ce != ce || key == NULL
+		if (UNEXPECTED(!(ce->ce_flags & ZEND_ACC_ENUM) || c->ce != ce || key == NULL || ce->name == NULL
 			|| Z_TYPE(c->value) != IS_CONSTANT_AST)) {
 			ENVELOCK_FC_FAIL("enum case");
 		}

@@ -96,6 +96,8 @@ HEADER_REQUIRED = [
 
 # Required in every layer's envelock_file_cache.c. (needle, minimum count)
 FILE_CACHE_REQUIRED = [
+    # A string zval with a NULL string (fuzzing on 8.6, audit 2026-11-29).
+    ('ENVELOCK_FC_FAIL("string value without a string");', 1),
     ('#include "../envelock_bc_harden.h"', 1),
     ("#define IS_SERIALIZED(ptr) \\\n\t((size_t)(ptr) <= envelock_fc_size)", 1),
     ("(const char*)(ptr) >= envelock_fc_base", 1),

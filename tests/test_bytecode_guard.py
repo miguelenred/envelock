@@ -691,3 +691,35 @@ def test_php85_static_method_callables_in_constants_roundtrip(native, tmp_path):
     r = php(native, "-r", "envelock_bc_run(file_get_contents($argv[1]));", str(image))
     assert r.returncode == 0, describe_rc(r.returncode) + r.stderr[-1000:]
     assert r.stdout == plain.stdout == "42|8\n"
+
+
+def test_a_string_value_without_a_string_is_refused(native, tmp_path):
+    """A string zval whose pointer is NULL passed the walk (NULL looked like offset 0 and relocation
+    leaves NULL alone) and was dereferenced later, by the enum case check on 8.6 or by whatever read
+    the value (bytecode deserializer fuzzing, audit 2026-11-29). Every layer refuses it now."""
+    _need_load_check(native)
+    _, image = _emit(native, tmp_path, "<?php enum EnvNullName { case A; case B; }\necho EnvNullName::B->name, \"\n\";\n")
+    base = image.read_bytes()
+    mem_size = int.from_bytes(base[48:56], "big")
+    targets = _string_offset(base, "EnvNullName")
+    candidates = []
+    for target in targets:
+        needle = struct.pack("<Q", target)
+        pos = H
+        while True:
+            pos = base.find(needle, pos)
+            if pos < 0 or pos >= H + mem_size:
+                break
+            if (pos - H) % 8 == 0 and base[pos + 8] == 6:          # zval: value, then type IS_STRING
+                candidates.append(pos)
+            pos += 1
+    if not candidates:
+        pytest.skip("no string zval of the class name found in this build's image")
+    refused = 0
+    for at in candidates:
+        blob = bytearray(base)
+        blob[at:at + 8] = bytes(8)
+        r = _load_tampered(native, tmp_path, blob)
+        if "string value without a string" in r.stderr:
+            refused += 1
+    assert refused, "a NULL string zval was not refused"

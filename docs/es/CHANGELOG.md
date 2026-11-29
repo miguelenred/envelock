@@ -102,7 +102,8 @@ regresión:
   de tipo cadena (8.5+), se comprueban la lista de argumentos y los nombres de un nodo callable, y un nodo
   de caso de enum solo se acepta como valor de su propia constante de caso, con su propia clase, nombre y
   número. En todas las versiones se comprueba el índice de una closure en las funciones anidadas de su
-  op_array.
+  op_array, y se rechaza un valor de tipo cadena cuyo puntero a la cadena es nulo (lo encontró el fuzzer
+  del deserializador).
 - Loader: un paquete sellado cuya compuerta de `eval()` fue sustituida se rechaza antes de registrar su
   carpeta (si no, un fichero posterior del paquete podía ejecutarse sin sellar); las claves privadas de un
   fichero de identidad rechazado se borran de la memoria secreta; la imagen de bytecode descifrada se

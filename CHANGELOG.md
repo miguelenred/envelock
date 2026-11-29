@@ -84,7 +84,8 @@ and assistant, and the build and container supply chain. Fixed, each with a regr
   bits are zero, cache slots lie inside the runtime cache). A constant-expression call must hold a
   callable node and string names (8.5+), a callable node's argument list and names are checked, and an
   enum case node is accepted only as the value of its own case constant, with its own class, name and
-  number. Every version: a closure's index into its op_array's nested functions is checked.
+  number. Every version: a closure's index into its op_array's nested functions is checked, and a
+  string value whose string pointer is NULL is refused (found by the deserializer fuzzer).
 - Loader: a sealed package whose `eval()` gate was replaced is refused before its folder is recorded (a
   later file of it could otherwise run unsealed); a refused identity file's private keys are wiped from
   the secret memory; the decrypted bytecode image is wiped at the end of the request; an identity file
