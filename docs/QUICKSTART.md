@@ -242,7 +242,7 @@ python encoder/envelock.py store keys        # the labels you will use below
 The store is now the only copy of a key you created in it: make a backup at once (P6).
 
 **P2 — Create the project.** `--recommend` starts from what `recommend` (Step 5) finds safe for your
-code, exclusions included; give `--uuid` to keep the UUID of a project you already shipped, or create it
+code, exclusions included (not bytecode mode, which needs setting up first: a note says how); give `--uuid` to keep the UUID of a project you already shipped, or create it
 from a package you packed before with `project import release/server-001/your-app`:
 
 ```bash

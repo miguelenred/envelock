@@ -645,3 +645,33 @@ def test_every_command_help_renders(monkeypatch):
     assert {"envelock store", "envelock project", "envelock store backup", "envelock project pack",
             "envelock pack"} <= set(seen)
     assert len(seen) > 40, seen
+
+
+def test_a_recommendation_never_turns_on_what_only_the_user_can_set_up(source):
+    """Release check 2026-11-29: recommend suggests --bytecode for code that does not need its own
+    source, but bytecode also needs a php of the server's exact build, a pack-time loader with the
+    emitter and the deploy path; turned on in a project without them, packing it was refused."""
+    rec = {"on": ["--bytecode", "--obfuscate", "--no-prepend"], "off": {"--sealed": "redundant"}}
+    assert a.recommendation_left_off(rec) == ["--bytecode"]
+    switches = a.recommendation_switches(rec)
+    assert "bytecode" not in switches and switches["obfuscate"] and switches["sealed"] is False
+    options = a.recommended_project_options(source, rec)
+    assert "bytecode" not in options and options["obfuscate"] and options["no_prepend"]
+
+
+def test_a_recommended_project_packs_as_it_is(cli, tmp_path, source):
+    """`project new --recommend` then `project pack`, as QUICKSTART has them (P2, P4)."""
+    import shutil
+    if not shutil.which("php"):
+        pytest.skip("the recommended options need a php CLI")
+    assert cli("store", "add-owner", "--label", "me").returncode == 0
+    assert cli("store", "add-recipient", "--label", "srv").returncode == 0
+    r = cli("project", "new", "Rec", "--source", source, "--output", tmp_path / "rec-out",
+            "--owner-key", "me", "--recipient-key", "srv", "--recommend")
+    assert r.returncode == 0, r.stderr
+    assert "bytecode" not in json.loads(r.stdout)["options"]
+    if "--bytecode" in a.recommend_options(source, set(a.DEFAULT_EXTENSIONS))["on"]:
+        assert "recommend also suggests --bytecode" in r.stderr
+    r = cli("project", "pack", "Rec")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "rec-out" / "index.php").read_bytes().startswith(b"<?php")

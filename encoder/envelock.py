@@ -6262,10 +6262,28 @@ def recommendation_exclude(rec: dict) -> list[str]:
     return list(rec.get("exclude_patterns", [])) + [glob.escape(f) for f in files]
 
 
+# Options recommend may suggest that only the user can set up, so a recommendation never turns them
+# on in a project: --bytecode needs a php CLI of exactly the server's version and build, a pack-time
+# loader built with the emitter (the prebuilt loaders have none) and the path the app will run from.
+# Turned on without them, `project pack` (and the assistant) refused to pack the project (release
+# check 2026-11-29).
+RECOMMEND_USER_SETUP = ("--bytecode",)
+
+
+def recommendation_left_off(rec: dict) -> list[str]:
+    """The flags a recommendation suggests that a project does not take from it (RECOMMEND_USER_SETUP)."""
+    return [flag for flag in rec.get("on", []) if flag in RECOMMEND_USER_SETUP]
+
+
+def _recommended_on(rec: dict) -> list[str]:
+    return [flag for flag in rec.get("on", []) if flag not in RECOMMEND_USER_SETUP]
+
+
 def recommendation_switches(rec: dict) -> dict:
     """The on/off options a recommendation decides, as project options: each flag it turns on, and
     each it turns off (to pack's default); the options it does not mention are not in the result,
-    so applying it leaves them as they were (the JSON --manifest, which recommend never judges)."""
+    so applying it leaves them as they were (the JSON --manifest, which recommend never judges).
+    The flags only the user can set up (recommendation_left_off) are left as they were too."""
     switches = {}
     for flag in rec.get("off", {}):
         if flag == "--no-manifest":
@@ -6274,15 +6292,17 @@ def recommendation_switches(rec: dict) -> dict:
         name = CLI_OPTION_NAMES.get(flag[2:].replace("-", "_"), flag[2:].replace("-", "_"))
         if PROJECT_OPTION_TYPES.get(name) is bool:
             switches[name] = False
-    switches.update(options_from_pack_flags(rec.get("on", [])))
+    switches.update(options_from_pack_flags(_recommended_on(rec)))
     return switches
 
 
-def recommended_project_options(source: Path) -> dict:
+def recommended_project_options(source: Path, rec: dict | None = None) -> dict:
     """The options `recommend` suggests for source, as project options for a new project: the
-    flags it turns on and every exclusion it makes (recommendation_exclude)."""
-    rec = recommend_options(Path(source), set(DEFAULT_EXTENSIONS))
-    options = options_from_pack_flags(rec["on"])
+    flags it turns on, except those only the user can set up (recommendation_left_off), and every
+    exclusion it makes (recommendation_exclude)."""
+    if rec is None:
+        rec = recommend_options(Path(source), set(DEFAULT_EXTENSIONS))
+    options = options_from_pack_flags(_recommended_on(rec))
     exclude = recommendation_exclude(rec)
     if exclude:
         options["exclude"] = exclude
@@ -8422,7 +8442,15 @@ def _store_command(args) -> int:
             if args.recommend:
                 if not args.source:
                     raise ValueError("--recommend needs --source")
-                options = recommended_project_options(Path(args.source))
+                rec = recommend_options(Path(args.source), set(DEFAULT_EXTENSIONS))
+                options = recommended_project_options(Path(args.source), rec)
+                if "--bytecode" in recommendation_left_off(rec):
+                    print("Note: recommend also suggests --bytecode, which the project leaves off: it "
+                          "needs a php CLI of exactly the server's version and build, a pack-time "
+                          "loader built with the emitter (docs/BUILDING.md; the prebuilt loaders have "
+                          "none) and the path the app will run from. If all of them hold: project set "
+                          f"\"{args.name}\" --bytecode --deploy-root <path> --bytecode-php <php> "
+                          "--bytecode-loader <loader>", file=sys.stderr)
             owner = store.key(args.owner_key)[0] if args.owner_key else None
             recipients = [store.key(r)[0] for r in (args.recipient_key or [])]
             show(store.create_project(args.name, options, args.source and str(args.source),

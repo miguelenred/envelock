@@ -76,7 +76,9 @@ of 1.1.x work unchanged.
 - `store backup` / `store restore`: the whole store, encrypted again under a backup password. A restore
   checks the backup (integrity, nothing but the store's tables) and copies it INTO the store under
   SQLite's own locking, keeping a copy of the replaced one as `.before-restore-<date>-<random>`.
-- Folders are stored as absolute paths; `project new --recommend` keeps recommend's file exclusions;
+- Folders are stored as absolute paths; `project new --recommend` keeps recommend's file exclusions
+  and leaves `--bytecode` off (it needs a server-matching php, a loader with the emitter and a deploy
+  root; turned on without them, `project pack` refused the project), and so does the assistant;
   `project pack` prints `pack`'s notes and warnings; only commands that add something create a store.
 - Developer side only: the loader never reads the store.
 

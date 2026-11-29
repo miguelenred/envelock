@@ -91,7 +91,9 @@ seguridad.**
   almacén con el propio bloqueo de SQLite, conservando una copia del sustituido como
   `.before-restore-<fecha>-<aleatorio>`.
 - Las carpetas se guardan como rutas absolutas; `project new --recommend` conserva las exclusiones de
-  ficheros de recommend; `project pack` muestra las notas y avisos de `pack`; solo las órdenes que añaden
+  ficheros de recommend y deja `--bytecode` desactivado (necesita un php igual al del servidor, un loader
+  con el emisor y una raíz de despliegue; activado sin ellos, `project pack` rechazaba el proyecto), igual
+  que el asistente; `project pack` muestra las notas y avisos de `pack`; solo las órdenes que añaden
   algo crean un almacén.
 - Solo en el lado del desarrollador: el loader nunca lee el almacén.
 

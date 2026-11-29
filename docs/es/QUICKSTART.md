@@ -248,7 +248,7 @@ Ahora el almacén es la única copia de una clave que hayas creado dentro: haz u
 enseguida (P6).
 
 **P2 — Crea el proyecto.** `--recommend` parte de lo que `recommend` (paso 5) considera seguro para tu
-código, exclusiones incluidas; usa `--uuid` para conservar el UUID de un proyecto que ya distribuiste, o
+código, exclusiones incluidas (no el modo bytecode, que antes hay que preparar: una nota indica cómo); usa `--uuid` para conservar el UUID de un proyecto que ya distribuiste, o
 créalo a partir de un paquete que ya cifraste con `project import release/server-001/your-app`:
 
 ```bash
