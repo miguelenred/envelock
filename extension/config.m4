@@ -129,6 +129,9 @@ if test "$PHP_ENVELOCK" != "no"; then
   dnl become a parameter; the compiler warned and nothing else noticed. Make it a build failure.
   AX_CHECK_COMPILE_FLAG([-Werror=sizeof-array-argument], [ENVELOCK_HARDEN_CFLAGS="$ENVELOCK_HARDEN_CFLAGS -Werror=sizeof-array-argument"])
   AX_CHECK_COMPILE_FLAG([-Werror=sizeof-pointer-memaccess], [ENVELOCK_HARDEN_CFLAGS="$ENVELOCK_HARDEN_CFLAGS -Werror=sizeof-pointer-memaccess"])
+  dnl A Zend macro that a new PHP removes (INI_STR in 8.6) must stop the build, not compile into a call
+  dnl to an undeclared function returning int that only fails when the module is loaded.
+  AX_CHECK_COMPILE_FLAG([-Werror=implicit-function-declaration], [ENVELOCK_HARDEN_CFLAGS="$ENVELOCK_HARDEN_CFLAGS -Werror=implicit-function-declaration"])
   case "${host_alias:-`uname -s`}" in
     *linux*|Linux*)
       dnl Full RELRO, immediate binding, non-executable stack: GNU ld only.

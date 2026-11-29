@@ -1,5 +1,7 @@
 # Quick start: encrypt your PHP project, step by step
 
+**English** · [Español](es/QUICKSTART.md)
+
 This is the shortest path from a normal PHP project to an **encrypted package** that
 runs on your server. Every command here is real; the deeper options live in the
 [full manual](MANUAL.md).
@@ -41,7 +43,7 @@ server — the loader, the identity file, and the encrypted package.
 ## Before you start
 
 On the **packaging machine** you need **Python 3.10 or newer**. On the **server** you need
-**PHP 8.2–8.5**. The encoder does not change your PHP syntax: if you pack for PHP 8.2, your
+**PHP 8.2–8.6**. The encoder does not change your PHP syntax: if you pack for PHP 8.2, your
 app must already run on PHP 8.2.
 
 Pick a working layout like this and `cd` into your Envelock checkout:
@@ -155,7 +157,7 @@ The loader is **generic**: the same binary serves any identity. The easiest inst
 [PIE](https://github.com/php/pie), which picks the right prebuilt binary for the server's PHP:
 
 ```bash
-pie install envelock/loader
+pie install miguelenred/envelock
 ```
 
 No PIE, or an unusual platform? Build it from source — see
@@ -215,9 +217,90 @@ is **refused** — that is the point.
 
 ---
 
+## The same flow with projects (recommended for every release after the first)
+
+Steps 2–6 can live in the **store**: a per-user database (`store.sqlite`, in `%LOCALAPPDATA%\Envelock`
+on Windows and `~/.local/share/Envelock` elsewhere; `--store` or `ENVELOCK_STORE` choose another) that
+keeps your keys and, for each project, its UUID, folders, keys and every `pack` option. You then encrypt
+a new release with one command instead of retyping them. The details are in [MANUAL.md](MANUAL.md) §7.1;
+the graphical assistant does the same in its *Projects* and *Store* tabs ([ASSISTANT.md](ASSISTANT.md)).
+
+**P1 — Put your keys in the store.** Create them there:
+
+```bash
+python encoder/envelock.py store add-owner     --label me --with-recovery
+python encoder/envelock.py store add-recipient --label server-001
+```
+
+or import the files you made in Steps 2–3 (encrypted or not; each keeps its own password):
+
+```bash
+python encoder/envelock.py store import-key private/owner.enc.json private/server-001.enc.json
+python encoder/envelock.py store keys        # the labels you will use below
+```
+
+The store is now the only copy of a key you created in it: make a backup at once (P6).
+
+**P2 — Create the project.** `--recommend` starts from what `recommend` (Step 5) finds safe for your
+code, exclusions included; give `--uuid` to keep the UUID of a project you already shipped, or create it
+from a package you packed before with `project import release/server-001/your-app`:
+
+```bash
+python encoder/envelock.py project new "Your app" \
+  --source path/to/your-app --output release/server-001/your-app-1.0 \
+  --owner-key me --recipient-key server-001 --recommend
+```
+
+Folders are stored as absolute paths, so `project pack` works from any folder.
+
+**P3 — Review and adjust the options.** Any `pack` option can be set on the project, and `--clear`
+turns one back off:
+
+```bash
+python encoder/envelock.py project show "Your app"
+python encoder/envelock.py project set "Your app" --asset "public/**" --sealed
+python encoder/envelock.py project set "Your app" --clear sealed
+```
+
+**P4 — Encrypt a release.** It packs with the stored keys and options, says the same notes and warnings
+as `pack`, and records the release in the project's history:
+
+```bash
+python encoder/envelock.py project pack "Your app"
+```
+
+`pack` never overwrites a folder, so each release goes to a new one: `project pack "Your app" --output
+release/server-001/your-app-1.1`, or change it for good with `project set "Your app" --output …`.
+
+**P5 — The server's identity file** (Step 8) is made from the server key and your public developer
+descriptor, exported from the store (a private key is always exported encrypted):
+
+```bash
+python encoder/envelock.py store export-key me --public --out release/developer.json
+python encoder/envelock.py store export-key server-001 --out private/server-001.enc.json
+python encoder/envelock.py export-identity --recipient private/server-001.enc.json \
+  --developer release/developer.json --out private/identity.bin
+```
+
+**P6 — Protect the store and back it up.**
+
+```bash
+python encoder/envelock.py store set-master-password    # prints a RECOVERY CODE once: keep it away from this computer
+python encoder/envelock.py store backup --out /safe/place/envelock-store.backup
+python encoder/envelock.py store restore --in /safe/place/envelock-store.backup   # if ever needed
+```
+
+With a master password, every key, project and option in the file is encrypted, and each command asks
+for it (or reads `ENVELOCK_MASTER_PASSWORD_FILE`). If you forget it, `store recover` sets a new one with
+the recovery code; **without both, nothing in the store can be recovered by anyone**. A backup is
+encrypted with its own password; keep it on another disk or machine.
+
+---
+
 ## Keep these secret — never commit them
 
-`owner*.json`, `recipient*.json`, every `identity*.bin`, your passwords and any private source.
+`owner*.json`, `recipient*.json`, every `identity*.bin`, the store (`store.sqlite`) and its backups,
+your passwords, the recovery code and any private source.
 `.gitignore` helps but is not a substitute for reviewing what you commit. The public key
 (`*.pub.json`) and the encrypted package are the only things meant to leave the packaging machine.
 

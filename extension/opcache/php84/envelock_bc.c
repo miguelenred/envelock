@@ -334,12 +334,15 @@ size_t envelock_bc_serialize(envelock_persistent_script *script, unsigned char *
 
 /* Deserialize an image IN PLACE: the buffer becomes the program's memory. The caller owns the
  * buffer and must keep it alive for as long as the returned script (and everything it points at)
- * is used — in Envelock that is the per-worker cache of objective O9. */
+ * is used — in Envelock that is the rest of the request (the loader allocates it as request
+ * memory). */
 /* CONSUMES ITS INPUT: deserializing rewrites the image in place — the map-ptr slots stop being
  * offsets and become pointers into this request, and the string flags and hashes are reset. An
  * image can therefore be deserialized ONCE. Measured, not inferred: the adler32 stored in the header
  * no longer matches the bytes after a first deserialize. Anything that wants to run the same image
- * again has to start from a pristine copy of it, which is what the O9 cache hands out. */
+ * again has to start from a pristine copy of it: the loader decrypts the file again on every
+ * request (no image is kept across requests; the per-worker cache of the dropped objective O9
+ * would have handed out such copies). */
 envelock_persistent_script *envelock_bc_unserialize(unsigned char *image, size_t length)
 {
     envelock_persistent_script *script;
@@ -960,7 +963,7 @@ int envelock_bc_emit_file(zend_file_handle *file_handle, unsigned char **image_o
 
 /* Turn an image into a runnable op_array. The image buffer must stay alive for the life of the
  * returned op_array (it holds every structure the program points at), which is why the caller
- * keeps it in the per-worker cache rather than on the stack. */
+ * allocates it as request memory rather than on the stack. */
 static zend_op_array *envelock_bc_load_image_inner(unsigned char *image, size_t length,
                                                    volatile int *stage)
 {

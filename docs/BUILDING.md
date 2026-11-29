@@ -1,5 +1,7 @@
 # Building from source: libraries and executables
 
+**English** · [Español](es/BUILDING.md)
+
 **Inventory depends on the distribution.** Envelock's loader, encoder and assistant sources are
 always present, as is the vendored PHP parser in `third_party/`. The **complete** distribution also
 ships, under `prebuilt/` (all listed in `prebuilt/SHA256SUMS`), the prebuilt loaders for every
@@ -70,7 +72,7 @@ keys. The full recipes are in [PLATAFORMAS.md](PLATAFORMAS.md); in short:
 
   The bytecode layer (objective O1) adds one input: `extension/opcache/<phpmm>/` holds Zend
   OPcache's persistence code adapted to Envelock, and `config.m4` picks the directory that matches
-  the PHP being built. Layers for 8.2, 8.3, 8.4 and 8.5 are generated today. The files are in the repository, so a normal
+  the PHP being built. Layers for 8.2, 8.3, 8.4, 8.5 and 8.6 are generated today. The files are in the repository, so a normal
   build needs nothing else; to support another PHP version, regenerate them from that version's
   sources — the `-dev` packages do **not** ship `ext/opcache/`, so unpack the matching
   `php-<version>.tar.gz` from php.net first:
@@ -244,15 +246,25 @@ bash scripts/build-gui.sh .venv-gui/bin/python
 
 `build-gui.sh` installs cryptography from `prebuilt/python-wheels/` when the system has a folder
 there (Linux x86-64/ARM64, macOS Apple silicon), otherwise from PyPI checked against
-`requirements.lock`, and PyInstaller 6.22.3. To use cryptography you compiled yourself, install
-your wheel into `.venv-gui` first.
+`requirements.lock`, and PyInstaller 6.22.3 from `scripts/pyinstaller-<OS>-<arch>.lock`. To use
+cryptography you compiled yourself, install your wheel into `.venv-gui` first.
+
+**Build-tool locks.** PyInstaller's code goes into the executable that handles your signing keys, so it
+is installed only with the SHA-256 of every wheel checked: `scripts/pyinstaller-Linux-x86_64.lock`,
+`-Windows-AMD64.lock` and `-Darwin-arm64.lock` (PyInstaller ships a different wheel per platform, and
+its dependencies differ: `pefile` and `pywin32-ctypes` on Windows, `macholib` on macOS). Without the
+lock for its platform `build-gui.sh` stops (`ENVELOCK_ALLOW_UNHASHED_BUILD_TOOLS=1` allows a throwaway
+build, never one for real keys). To update PyInstaller, download its wheels for each platform, for
+example `pip download pyinstaller==<version> --platform manylinux2014_x86_64 --python-version 3.12
+--only-binary=:all: -d wheels/`, keep only the dependencies of that platform, and write each
+`name==version --hash=sha256:<sha256 of the wheel>` into the lock; then rebuild and run `--selftest`.
 
 **Windows (PowerShell, from the repository root):**
 
 ```powershell
 py -3 -m venv .venv-gui
 .\.venv-gui\Scripts\python -m pip install --require-hashes -r requirements.lock
-.\.venv-gui\Scripts\python -m pip install pyinstaller==6.22.3
+.\.venv-gui\Scripts\python -m pip install --require-hashes -r scripts\pyinstaller-Windows-AMD64.lock
 .\.venv-gui\Scripts\python -m PyInstaller --clean --noconfirm --distpath dist gui\envelock-assistant.spec
 .\dist\envelock-assistant.exe --selftest
 ```
@@ -272,7 +284,7 @@ tar xzf cpython-3.13.15+20260924-x86_64-pc-windows-msvc-install_only_stripped.ta
 WINPY="$HOME/winpython/python/python.exe"
 # "script" gives Wine a terminal; without it Python can fail at start with "Invalid handle".
 script -qefc "wine $WINPY -m pip install --require-hashes -r requirements.lock" /dev/null
-script -qefc "wine $WINPY -m pip install pyinstaller==6.22.3" /dev/null
+script -qefc "wine $WINPY -m pip install --require-hashes -r scripts/pyinstaller-Windows-AMD64.lock" /dev/null
 script -qefc "wine $WINPY -m PyInstaller --clean --noconfirm --distpath dist/win gui/envelock-assistant.spec" /dev/null
 xvfb-run script -qefc "wine dist/win/envelock-assistant.exe --selftest" /dev/null
 ```
@@ -357,13 +369,13 @@ cd third_party && find . -type f ! -path ./SHA256SUMS ! -path ./README.md ! -pat
 
 ## 8. Publishing a release for PIE
 
-[PIE](https://github.com/php/pie) installs the loader as the Packagist package `envelock/loader`
+[PIE](https://github.com/php/pie) installs the loader as the Packagist package `miguelenred/envelock`
 (`composer.json` at the repository root: `type: php-ext`, `extension-name: envelock`,
 `build-path: extension`). On Windows it can only install a DLL attached to the GitHub Release; on
 Linux it prefers a prebuilt `.so` attached to the Release and otherwise builds from source. Users'
 side: `docs/HOSTING.md` §4.1.
 
-1. **Tag without a `v`** (`1.1.2`, not `v1.1.2`): PIE puts the package version in the asset names it
+1. **Tag without a `v`** (`1.2.0`, not `v1.2.0`): PIE puts the package version in the asset names it
    looks for.
 2. **Build and test the loaders** (section 2; Linux on the AlmaLinux 8 baseline with
    `ENVELOCK_OPENSSL_STATIC` and `ENVELOCK_MAX_GLIBC=2.28`, see `docs/PLATAFORMAS.md`), copy them to
@@ -390,20 +402,20 @@ side: `docs/HOSTING.md` §4.1.
 4. **Package the assets** with their exact PIE names:
 
    ```bash
-   python scripts/package-pie-assets.py --version 1.1.2     # writes dist/pie/
+   python scripts/package-pie-assets.py --version 1.2.0     # writes dist/pie/
    ```
 
    It reads `prebuilt/SHA256SUMS` in either the text or the binary (`*`-prefixed) `sha256sum` manifest
    form, and refuses any binary not listed there with its hash or whose PHP build id
    (`API<date>,NTS|TS[,VS16|VS17]`, what PHP itself checks when loading it) does not match its folder,
-   reads each DLL's compiler from its PE header (VS16 for PHP 8.2/8.3, VS17 for 8.4/8.5) and writes
-   `php_envelock-1.1.2-8.4-nts-vs17-x86_64.zip` (the DLL inside under the same name) for Windows,
-   `php_envelock-1.1.2_php8.4-x86_64-linux-glibc-nts.zip` (`envelock.so` inside) for Linux, LICENSE
+   reads each DLL's compiler from its PE header (VS16 for PHP 8.2/8.3, VS17 for 8.4/8.5, VS18 for 8.6) and writes
+   `php_envelock-1.2.0-8.4-nts-vs17-x86_64.zip` (the DLL inside under the same name) for Windows,
+   `php_envelock-1.2.0_php8.4-x86_64-linux-glibc-nts.zip` (`envelock.so` inside) for Linux, LICENSE
    and NOTICE in each, and a `SHA256SUMS` of the assets. The ZIPs are deterministic.
 5. **Create the GitHub Release** for the tag and attach the assets:
 
    ```bash
-   gh release create 1.1.2 dist/pie/*.zip dist/pie/SHA256SUMS --title "Envelock 1.1.2" --notes-file CHANGELOG.md
+   gh release create 1.2.0 dist/pie/*.zip dist/pie/SHA256SUMS --title "Envelock 1.2.0" --notes-file CHANGELOG.md
    ```
 
    The automated `.github/workflows/release.yml` additionally builds a portable Linux loader and
@@ -413,9 +425,12 @@ side: `docs/HOSTING.md` §4.1.
 
 6. **Packagist, once:** with the repository public, submit its URL at
    <https://packagist.org/packages/submit> (logged in with the maintainer's account) and enable the
-   GitHub integration Packagist offers, so every new tag is picked up by itself. The vendor name
-   `envelock` was free on Packagist on 2026-11-11.
-7. **Check** on a clean server or container: `pie install envelock/loader`, then
+   GitHub integration Packagist offers, so every new tag is picked up by itself. Packagist takes the
+   package name from `composer.json` and never renames a package: releases up to 1.1.2 were
+   published as `envelock/loader`, which is marked abandoned with `miguelenred/envelock` as its
+   replacement (Packagist → the old package → *Abandon*), and only tags whose `composer.json` carries
+   the new name appear under it.
+7. **Check** on a clean server or container: `pie install miguelenred/envelock`, then
    `php --ri envelock` and `scripts/envelock-preflight.php`.
 
 The source build PIE falls back to runs a plain `phpize && ./configure && make`, not

@@ -4,8 +4,10 @@
 
 # Envelock
 
-**Offline encoder and loader extension for PHP 8.2–8.5.**  
-Version **1.1.2** · Python + C + OpenSSL 3 · Apache-2.0 license.  
+**English** · [Español](README.es.md)
+
+**Offline encoder and loader extension for PHP 8.2–8.6.**  
+Version **1.2.0** · Python + C + OpenSSL 3 · Apache-2.0 license.  
 Project page: **[miguelenred.es/envelock](https://miguelenred.es/envelock)** · Source: **[github.com/miguelenred/envelock](https://github.com/miguelenred/envelock)**
 
 Distribute PHP projects without shipping their files in readable text. A **generic** extension (with no embedded keys) verifies each file's signature, unwraps the content key with the recipient's private key, decrypts in memory and hands the result to PHP's normal compiler. The private key and the trusted signer are read from an external identity file pointed to by `envelock.identity` in `php.ini`. A single host can serve several projects from different folders, each encrypted with different keys.
@@ -18,7 +20,9 @@ A window-based **assistant** (Spanish/English) wraps the whole flow for less tec
 
 - **[Quick start: encrypt your PHP project, step by step](docs/QUICKSTART.md)**
 - **[Full manual: how it works, usage and installation](docs/MANUAL.md)**
+- [Technical overview: how the application works, end to end](docs/TECHNICAL.md)
 - [Assistant guide, tab by tab, with the equivalent commands](docs/ASSISTANT.md)
+- **[Deploying with Docker: the ready-made image, choosing the PHP version, Compose and Kubernetes](docs/DOCKER.md)**
 - **[Server requirements and hosting compatibility: dependencies, php.ini, what each kind of hosting allows, pre-flight check](docs/HOSTING.md)**
 - [Building from source: loader, libraries and assistant executables](docs/BUILDING.md) · [Loader builders per platform](docs/PLATAFORMAS.md)
 - [Prebuilt binaries](prebuilt/README.md) · [Third-party sources](third_party/README.md)
@@ -30,7 +34,7 @@ A window-based **assistant** (Spanish/English) wraps the whole flow for less tec
 
 ## Delivery status
 
-The code supports **8.2, 8.3, 8.4 and 8.5**, with different binaries per ABI, system, architecture and TS/NTS. See the verifiable matrix in `docs/VERIFICACION.md` and the manifest that accompanies the binaries.
+The code supports **8.2, 8.3, 8.4, 8.5 and 8.6**, with different binaries per ABI, system, architecture and TS/NTS. See the verifiable matrix in `docs/VERIFICACION.md` and the manifest that accompanies the binaries.
 
 **Prebuilt binaries depend on the distribution.** The **complete** distribution ships, under `prebuilt/` and all listed in [`prebuilt/SHA256SUMS`](prebuilt/SHA256SUMS): the loader for every supported engine and platform (Linux x86-64 PHP 8.2/8.3/8.4/8.5 NTS plus 8.4 ZTS, and Windows x64 PHP 8.2–8.5 in NTS and TS), the graphical assistant for Linux and Windows, a portable Python (Windows x64, Linux x86-64 and ARM64, macOS Apple silicon) and the offline wheel bundle. The **source-only** distribution ships none of these — build the loader for your ABI/platform as below. macOS and ARM64 need their own build and validation; a macOS distribution also needs signing and notarization ([how](docs/PLATAFORMAS.md#signing-quarantine-and-the-gatekeeper-exception)).
 
@@ -84,7 +88,7 @@ Repeat `--recipient` to encrypt the same package for several recipients.
 
 Create a new UUID for each distinct project. `pack` does not overwrite destinations nor accept nested source/destination trees. By default it encrypts `.php`, `.phtml`, `.inc` and `.php8`; other resources are only copied via `--asset`. The encoder does not transpile syntax: to run a single package on PHP 8.2, your application must be compatible with PHP 8.2.
 
-The complete distribution includes prebuilt loaders (list in [prebuilt/README.md](prebuilt/README.md); what each needs from the server in [docs/HOSTING.md](docs/HOSTING.md)). `pie install envelock/loader` installs and enables the right one for the server's PHP, from the binaries attached to each [GitHub Release](https://github.com/miguelenred/envelock/releases) ([PIE](https://github.com/php/pie); see [docs/HOSTING.md](docs/HOSTING.md) §4.1). To build a matching loader yourself, on Linux/macOS, use development PHP, OpenSSL 3, autoconf, make and pkg-config:
+The complete distribution includes prebuilt loaders (list in [prebuilt/README.md](prebuilt/README.md); what each needs from the server in [docs/HOSTING.md](docs/HOSTING.md)). `pie install miguelenred/envelock` installs and enables the right one for the server's PHP, from the binaries attached to each [GitHub Release](https://github.com/miguelenred/envelock/releases) ([PIE](https://github.com/php/pie); see [docs/HOSTING.md](docs/HOSTING.md) §4.1). To build a matching loader yourself, on Linux/macOS, use development PHP, OpenSSL 3, autoconf, make and pkg-config:
 
 ```bash
 # The module is generic: it carries no keys.
@@ -111,7 +115,7 @@ Without `ENVELOCK_REQUIRE_NATIVE=1`, the native tests may be skipped if tools ar
 
 ## CI and public repository
 
-`.github/workflows/checks.yml` defines native builds of PHP 8.2–8.5 on Linux/macOS and Windows x64 NTS/TS. Its artifacts use **demonstration public keys**, reproducible from `scripts/demo_material.py`, and are marked `DEMO_ONLY`. **They are not fit to protect a product.** It runs on every push to the public repository, <https://github.com/miguelenred/envelock> (Linux x86-64 and ARM64, macOS, Windows NTS/TS, FPM, Laravel/Symfony, static PHP, fuzzing, lint); the results recorded for each release are in [TEST-STATUS.md](TEST-STATUS.md).
+`.github/workflows/checks.yml` defines native builds of PHP 8.2–8.6 on Linux/macOS and Windows x64 NTS/TS. Its artifacts use **demonstration public keys**, reproducible from `scripts/demo_material.py`, and are marked `DEMO_ONLY`. **They are not fit to protect a product.** It runs on every push to the public repository, <https://github.com/miguelenred/envelock> (Linux x86-64 and ARM64, macOS, Windows NTS/TS, FPM, Laravel/Symfony, static PHP, fuzzing, lint); the results recorded for each release are in [TEST-STATUS.md](TEST-STATUS.md).
 
 Do not publish `owner*.json`, `recipient*.json`, identity files `identity*.bin`, passwords, backups, `.pdb` or private sources. Compiled files are accepted only in `prebuilt/` and only when listed in `prebuilt/SHA256SUMS` (`scripts/check_release.py` enforces it). `.gitignore` helps, but does not replace reviewing the commit and the artifacts. To customize production loaders, use a private and trusted build environment.
 
@@ -122,6 +126,12 @@ The code includes signed licence constraints (including expiry and a machine fin
 Optional per-package protections include anti-rollback by serial, path binding, include protection, no-prepend, local-variable / private-method / private-property obfuscation, dead-branch flow obfuscation, string-literal encoding and a C-side string-literal vault, refusal of FFI/`dl()`, a sealed tree, refusal of debugging extensions, and runtime enforcement of a signed file manifest. Even so this is not a full deployment-integrity sandbox: without the signed manifest (enforced by default; opt out with `--no-manifest`) a file can be deleted or a whole package folder swapped, normal PHP is allowed alongside protected files, and — as on any system — the server's own operator could still read fragments of the process memory. OPcache is refused for protected files unless the operator opts in and blacklists the protected tree (`envelock.allow_opcache`); preloading and `opcache.file_cache` are never allowed. PHAR, `__halt_compiler()` in the original source and code that reads its own file have no guaranteed compatibility.
 
 **Before relying on it in production:** an independent review, native tests on each target, an FPM/Apache/ZTS evaluation, stress testing and validation with your real applications.
+
+## Disclaimer
+
+Envelock is built with care, to the best of our knowledge and ability, and we try to publish a fix as soon as we detect a flaw or a bug (report one as described in [SECURITY.md](SECURITY.md)). Even so, no software is free of defects and no protection is absolute: whoever controls a server can, with enough effort, observe what runs on it (see the [security model and its limits](docs/SEGURIDAD.md)).
+
+Envelock is provided "AS IS", without warranties or conditions of any kind, under sections 7 and 8 of the [Apache License 2.0](LICENSE), which governs its use. In particular, the authors and contributors are not liable for any damage, loss of data, or exposure of code or information that results from a malicious party compromising Envelock, the applications it protects, or the servers and data they run on. Deciding whether Envelock fits your threat model, and securing your servers, keys and backups, is your responsibility.
 
 ## Authorship
 

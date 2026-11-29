@@ -445,3 +445,249 @@ def test_php85_constant_expression_closures_and_attributed_constants_roundtrip(n
     r = php(native, "-r", "envelock_bc_run(file_get_contents($argv[1]));", str(image))
     assert r.returncode == 0, describe_rc(r.returncode) + r.stderr[-1000:]
     assert r.stdout == plain.stdout == "5|21|4|on-a-constant\n"
+
+
+# ------------------------------------------------------ PHP 8.6: partial function application
+PHP86_SOURCE = """<?php
+function env_add3(int $a, int $b, int $c): int { return $a + 10 * $b + 100 * $c; }
+final class EnvPfa {
+    public const P = env_add3(1, ?, 3);
+    public const F = strlen(...);
+}
+$f = env_add3(?, 2, ?);
+$g = env_add3(4, ...);
+echo $f(1, 3), "|", (EnvPfa::P)(2), "|", $g(5, 6), "|", (EnvPfa::F)("abc"), "\\n";
+"""
+
+
+def test_php86_partial_function_application_roundtrip(native, tmp_path):
+    """PHP 8.6 partial function application: the callable node's new fields (file, name, argument list)
+    and ZEND_CALLABLE_CONVERT_PARTIAL must reproduce the program. The image lives in request memory, so
+    the loader clears their "cacheable in shared memory" flag: the same image run again and again in
+    one worker (php-cgi -T) must keep giving the same answer, with no entry outliving its request."""
+    _need_load_check(native)
+    version = php(native, "-r", "echo PHP_VERSION_ID;").stdout.strip()
+    if not version.isdigit() or int(version) < 80600:
+        pytest.skip("PHP 8.6 feature")
+    source, image = _emit(native, tmp_path, PHP86_SOURCE)
+    plain = subprocess.run(["php", "-n", str(source)], capture_output=True, text=True, check=False,
+                           env=php_environment())
+    assert plain.returncode == 0, plain.stderr[-1000:]
+    r = php(native, "-r", "envelock_bc_run(file_get_contents($argv[1]));", str(image))
+    assert r.returncode == 0, describe_rc(r.returncode) + r.stderr[-1000:]
+    assert r.stdout == plain.stdout == "321|321|654|3\n"
+    cgi = _php_cgi()
+    if cgi is None:
+        return
+    runner = tmp_path / "run.php"
+    runner.write_text("<?php envelock_bc_run(file_get_contents(getenv('ENVELOCK_IMAGE')));\n", encoding="utf-8")
+    env = php_environment()
+    env["ENVELOCK_IMAGE"] = str(image)
+    r = subprocess.run([cgi, "-n", "-q", "-T", "5", "-d", f"extension={native[1]}", "-d", "display_errors=1",
+                        "-d", "opcache.enable=0", str(runner)],
+                       capture_output=True, text=True, check=False, env=env, timeout=120)
+    assert not crashed(r.returncode), describe_rc(r.returncode)
+    assert r.stdout.replace("\r", "") == "321|321|654|3\n" * 5, r.stdout + r.stderr
+
+
+# -------------------------------------------- audit 2026-11-29: forged operands and nodes refused
+ZEND_OP_SIZE = 32            # handler 8, op1/op2/result/extended_value/lineno 4 each, 4 type bytes
+IS_CONST_TYPE, IS_UNUSED_TYPE = 1, 0           # Zend: IS_UNUSED 0, CONST 1, TMP 2, VAR 4, CV 8
+
+
+def _version_id(native):
+    version = php(native, "-r", "echo PHP_VERSION_ID;").stdout.strip()
+    return int(version) if version.isdigit() else 0
+
+
+def _oplines(blob, mem_size, opcode):
+    """Offsets of the (64-bit) zend_op records with this opcode and plausible operand types."""
+    found = []
+    types = {0, 1, 2, 4, 8}           # UNUSED, CONST, TMP_VAR, VAR, CV
+    for off in range(H, H + mem_size - ZEND_OP_SIZE + 1, 8):
+        rec = blob[off:off + ZEND_OP_SIZE]
+        if rec[28] == opcode and rec[29] in types and rec[30] in types and rec[31] in types:
+            found.append(off)
+    return found
+
+
+def _load_tampered(native, tmp_path, blob, name="t.bin"):
+    tampered = tmp_path / name
+    tampered.write_bytes(bytes(_rechecksum(blob)))
+    r = php(native, "-r", LOAD, str(tampered))
+    assert not crashed(r.returncode), describe_rc(r.returncode) + r.stderr[-500:]
+    return r
+
+
+def _forge_and_expect(native, tmp_path, base, offsets, mutate, reason):
+    """Each candidate record mutated in turn: at least one must be refused for `reason`, and none may
+    crash (a candidate that was not really an opline may load or be refused otherwise)."""
+    refused = 0
+    for off in offsets:
+        blob = bytearray(base)
+        mutate(blob, off)
+        r = _load_tampered(native, tmp_path, blob)
+        if reason in r.stderr:
+            refused += 1
+    assert refused, f"no forged record was refused for {reason!r}"
+
+
+CLOSURE_SOURCE = """<?php
+$f = function (int $x): int { return $x * 3; };
+echo $f(14), "\\n";
+"""
+
+
+def test_a_forged_closure_index_is_refused(native, tmp_path):
+    """DECLARE_LAMBDA_FUNCTION takes its closure from dynamic_func_defs[op2.num], unchecked by the
+    VM: an index past the op_array's own nested functions must be refused, never read."""
+    _need_load_check(native)
+    _, image = _emit(native, tmp_path, CLOSURE_SOURCE)
+    base = image.read_bytes()
+    mem_size = int.from_bytes(base[48:56], "big")
+    assert php(native, "-r", LOAD, str(image)).stdout.strip() == "bool(true)"
+    offsets = _oplines(base, mem_size, 142)            # ZEND_DECLARE_LAMBDA_FUNCTION
+    if not offsets:
+        pytest.skip("no DECLARE_LAMBDA_FUNCTION record found in this build's image")
+
+    def mutate(blob, off):
+        blob[off + 12:off + 16] = struct.pack("<I", 99)     # op2.num
+    _forge_and_expect(native, tmp_path, base, offsets, mutate, "closure index out of range")
+
+
+def test_php86_type_assert_opcode_is_refused(native, tmp_path):
+    """TYPE_ASSERT (8.6) indexes this process' function table with a value from the image: an image
+    holding one is refused, like the frameless calls."""
+    _need_load_check(native)
+    if _version_id(native) < 80600:
+        pytest.skip("PHP 8.6 opcode")
+    _, image = _emit(native, tmp_path, "<?php echo strlen('abc'), \"\\n\";\n")
+    base = image.read_bytes()
+    mem_size = int.from_bytes(base[48:56], "big")
+    offsets = _oplines(base, mem_size, 136)            # ZEND_ECHO
+    if not offsets:
+        pytest.skip("no ECHO record found in this build's image")
+
+    def mutate(blob, off):
+        blob[off + 28] = 211                            # ZEND_TYPE_ASSERT
+    _forge_and_expect(native, tmp_path, base, offsets, mutate, "invalid opcode")
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("slot", "cache slot out of range"),
+    ("misaligned", "cache slot out of range"),       # a bit past the two flags lands in the slot
+    ("const_args", "partial application constant arguments"),
+    ("name", "partial application without a name"),
+])
+def test_php86_forged_partial_application_operands_are_refused(native, tmp_path, field, reason):
+    """ZEND_CALLABLE_CONVERT_PARTIAL's operands (the closure's name, the named positions or the
+    constant-argument bitset, the cache slot and its flags) are used unchecked by the VM."""
+    _need_load_check(native)
+    if _version_id(native) < 80600:
+        pytest.skip("PHP 8.6 feature")
+    _, image = _emit(native, tmp_path, PHP86_SOURCE)
+    base = image.read_bytes()
+    mem_size = int.from_bytes(base[48:56], "big")
+    offsets = _oplines(base, mem_size, 212)            # ZEND_CALLABLE_CONVERT_PARTIAL
+    if field == "const_args":
+        offsets = [o for o in offsets if base[o + 30] == IS_UNUSED_TYPE]
+    if not offsets:
+        pytest.skip("no CALLABLE_CONVERT_PARTIAL record of that shape in this build's image")
+
+    def mutate(blob, off):
+        if field == "slot":
+            blob[off + 20:off + 24] = struct.pack("<I", 0x7FFFFFF0)
+        elif field == "misaligned":
+            value = struct.unpack("<I", bytes(blob[off + 20:off + 24]))[0]
+            blob[off + 20:off + 24] = struct.pack("<I", value | 4)
+        elif field == "const_args":
+            blob[off + 12:off + 16] = struct.pack("<I", 0xFFFFFFFF)
+        else:
+            blob[off + 29] = IS_UNUSED_TYPE
+    _forge_and_expect(native, tmp_path, base, offsets, mutate, reason)
+
+
+ENUM_SOURCE = """<?php
+interface EnvHasLabel { const PREFIX = "x-"; public function label(): string; }
+enum EnvSuit: string implements EnvHasLabel {
+    const FIRST = self::Hearts;
+    case Hearts = 'H';
+    const WILD = 'w';
+    case Spades = 'S';
+    case Clubs = 'C';
+    public function label(): string { return self::PREFIX . $this->name; }
+}
+enum EnvPure { case One; case Two; case Three; }
+enum EnvNum: int { case Low = 1; case High = 10 * 2; }
+echo EnvSuit::FIRST->label(), "|", EnvSuit::from('S')->name, "|", count(EnvSuit::cases()), "|",
+     EnvPure::Three->name, "|", EnvPure::cases()[1]->name, "|", EnvNum::High->value, "|",
+     EnvNum::tryFrom(1)?->name, "|", EnvSuit::WILD, "\\n";
+"""
+
+
+def test_enums_roundtrip(native, tmp_path):
+    """Pure and backed enums, constants between the cases, an interface constant, a computed backing
+    value: the enum case checks (8.6) must accept every case the compiler writes."""
+    _need_load_check(native)
+    source, image = _emit(native, tmp_path, ENUM_SOURCE)
+    plain = subprocess.run(["php", "-n", str(source)], capture_output=True, text=True, check=False,
+                           env=php_environment())
+    assert plain.returncode == 0, plain.stderr[-1000:]
+    r = php(native, "-r", "envelock_bc_run(file_get_contents($argv[1]));", str(image))
+    assert r.returncode == 0, describe_rc(r.returncode) + r.stderr[-1000:]
+    assert r.stdout == plain.stdout == "x-Hearts|Spades|3|Three|Two|20|Low|w\n"
+
+
+def test_php86_a_forged_enum_case_number_is_refused(native, tmp_path):
+    """8.6 trusts the case number of an enum case node: it must be the case's own ordinal."""
+    _need_load_check(native)
+    if _version_id(native) < 80600:
+        pytest.skip("PHP 8.6 feature")
+    _, image = _emit(native, tmp_path, "<?php enum EnvTwo { case A; case B; }\necho EnvTwo::B->name, \"\\n\";\n")
+    base = image.read_bytes()
+    mem_size = int.from_bytes(base[48:56], "big")
+    zend_ast_zval = 64                                  # ZEND_AST_ZVAL (1 << ZEND_AST_SPECIAL_SHIFT)
+    candidates = []
+    needle = struct.pack("<qI", 2, 4)                   # zval: lval 2, type IS_LONG
+    pos = H
+    while True:
+        pos = base.find(needle, pos)
+        if pos < 0 or pos >= H + mem_size:
+            break
+        if pos - 8 >= H and struct.unpack("<H", base[pos - 8:pos - 6])[0] == zend_ast_zval:
+            candidates.append(pos)
+        pos += 1
+    if not candidates:
+        pytest.skip("no enum case number found in this build's image")
+    refused = 0
+    for at in candidates:
+        blob = bytearray(base)
+        blob[at:at + 8] = struct.pack("<q", 7)
+        r = _load_tampered(native, tmp_path, blob)
+        if "enum case" in r.stderr:
+            refused += 1
+    assert refused, "the forged case number was not refused"
+
+
+STATIC_FCC_SOURCE = """<?php
+final class EnvTwice {
+    public static function twice(int $x): int { return 2 * $x; }
+    public const T = EnvTwice::twice(...);
+    public const U = self::twice(...);
+}
+echo (EnvTwice::T)(21), "|", (EnvTwice::U)(4), "\\n";
+"""
+
+
+def test_php85_static_method_callables_in_constants_roundtrip(native, tmp_path):
+    """The constant-expression call checks (8.5+) accept a static method's callable."""
+    _need_load_check(native)
+    if _version_id(native) < 80500:
+        pytest.skip("PHP 8.5 feature")
+    source, image = _emit(native, tmp_path, STATIC_FCC_SOURCE)
+    plain = subprocess.run(["php", "-n", str(source)], capture_output=True, text=True, check=False,
+                           env=php_environment())
+    assert plain.returncode == 0, plain.stderr[-1000:]
+    r = php(native, "-r", "envelock_bc_run(file_get_contents($argv[1]));", str(image))
+    assert r.returncode == 0, describe_rc(r.returncode) + r.stderr[-1000:]
+    assert r.stdout == plain.stdout == "42|8\n"

@@ -47,6 +47,16 @@ compiled copies of them (prebuilt/python-wheels/, the official builds):
   * pycparser 3.11 and 3.12 (https://github.com/eliben/pycparser) --
     BSD-3-Clause.
 
+  * Zend OPcache, part of PHP (https://www.php.net/), copyright The PHP Group
+    and Contributors. The bytecode layers in extension/opcache/php82 to php86
+    (envelock_persist.c, envelock_file_cache.c, envelock_script.c and parts of
+    envelock_accel_shim.h) are derived from OPcache's persistence code of each
+    PHP version, transformed by extension/opcache/gen_persist.py and hardened by
+    hand. php82 to php85 come from PHP 8.2 to 8.5, under the PHP License 3.01
+    ("This product includes PHP software, freely available from
+    <http://www.php.net/software/>"); php86 comes from PHP 8.6, which PHP
+    relicensed under BSD-3-Clause. Each file keeps its upstream license header.
+
   * nikic/php-parser (https://github.com/nikic/PHP-Parser) -- BSD-3-Clause,
     copyright 2011 Nikita Popov. Source in third_party/php-parser/, used by the
     encoder's AST obfuscator (objective O6). It runs at pack time only and is

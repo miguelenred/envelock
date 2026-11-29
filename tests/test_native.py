@@ -540,8 +540,9 @@ def test_php_two_packages_in_one_worker(native, tmp_path):
 
 def test_php_key_rotation_with_recovery(native, tmp_path):
     """Primary key stolen: promote the recovery key. New packages run on a server whose
-    identity file was not touched; after removing the old developer, packages signed with
-    the stolen key are refused while the new ones keep running."""
+    identity file was not touched; once `developer set` has promoted the recovery key in place
+    (audit 2026-11-29: one signing key, one developer; the old record is replaced, not kept beside
+    the new one), packages signed with the stolen key are refused while the new ones keep running."""
     old = a.make_owner(with_recovery=True)
     recipient = a.make_recipient("rotation")
     store = a.add_recipient_to_store(None, recipient, old)
@@ -559,7 +560,8 @@ def test_php_key_rotation_with_recovery(native, tmp_path):
 
     assert run(store, by_new).stdout == "new"          # server not updated yet
     updated = a.set_developer(store, a.developer_public(new))
-    updated = a.remove_developer(updated, a.developer_id(old["signing_public"]))
+    _, developers = a.parse_identity_store(updated)
+    assert [d[:32].hex() for d in developers] == [new["signing_public"]]   # the stolen key is gone
     assert run(updated, by_new).stdout == "new"
     refused = run(updated, by_old)
     assert refused.returncode != 0 and "old" not in refused.stdout
@@ -4848,15 +4850,20 @@ def test_o4_function_calls_match_php(native, source, name, cases):
 
 
 def test_o4_call_result_is_a_var_for_operand_order(native):
-    """Zend ranks a call's result as a VAR (4): `(TMP) | f()` swaps, so PHP reports the TypeError as
-    `string | int`. The loader must reproduce that message, not the unswapped one."""
+    """Up to PHP 8.5 Zend ranks a call's result as a VAR (4): `(TMP) | f()` swaps, so PHP reports the
+    TypeError as `string | int`. PHP 8.6 makes it a TMP and keeps the order (`int | string`). The
+    loader must reproduce the message of the PHP it runs on, swapped or not."""
     source = "function f($a, $b) { return (($a += 1) | str_repeat(-3, $b)); }"
     program, error = _virtualize("f", "<?php\n" + source + "\n")
     assert program is not None, error
     php_run = subprocess.run(["php", "-n", "-d", "display_errors=stderr", "-r", source + "\necho f(0, 0);"], capture_output=True, text=True, check=False)
-    assert "Unsupported operand types: string | int" in php_run.stderr, php_run.stderr
+    version = int(subprocess.run(["php", "-n", "-r", "echo PHP_VERSION_ID;"], capture_output=True, text=True,
+                                 check=False).stdout.strip() or 0)
+    expected = ("Unsupported operand types: string | int" if version < 80600
+                else "Unsupported operand types: int | string")
+    assert expected in php_run.stderr, php_run.stderr
     ok, got, stderr = _vm_run(native, program, [0, 0])
-    assert not ok and "Unsupported operand types: string | int" in stderr, stderr
+    assert not ok and expected in stderr, stderr
 
 
 @pytest.mark.parametrize("source,call_args", [

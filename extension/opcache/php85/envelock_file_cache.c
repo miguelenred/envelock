@@ -1135,6 +1135,8 @@ static void envelock_file_cache_unserialize_ast(zend_ast                *ast,
 				envelock_file_cache_unserialize_ast(ast->child[i], script, buf);
 			}
 		}
+		/* a call's children are the callable node and its names: checked once relocated */
+		envelock_fc_check_call_ast(ast);
 	}
 }
 

@@ -1,5 +1,7 @@
 # Envelock v2 format
 
+**English** · [Español](es/FORMATO.md)
+
 Binary format, common to Windows/Linux/macOS. It does not depend on endianness, pointer size or the serialization of Zend's internal structures. Incompatible changes must use a different format/version signature.
 
 In v2 the content key is **wrapped per recipient** with asymmetric cryptography: nobody can decrypt a package without holding the recipient's X25519 private key. The loader is **generic** (it embeds no secret); its private key and the trusted signer are read from an external identity file (see `MANUAL.md`). Having the public engine or another developer's keys does not allow decrypting packages meant for others.

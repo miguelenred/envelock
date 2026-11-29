@@ -1,5 +1,7 @@
 # Server requirements and hosting compatibility
 
+**English** · [Español](es/HOSTING.md)
+
 What a server needs to run Envelock-protected PHP, what the loader depends on, and what can stop it
 on each kind of hosting. Written for whoever decides where a protected application will run: the
 vendor, the client, or the hosting provider.
@@ -84,7 +86,7 @@ packages.
   (`docs/PLATAFORMAS.md`, macOS). Python, if not using the portable one:
   <https://www.python.org/downloads/macos/> (includes Tkinter).
 - **Any system, building the loader:** `bash scripts/build-unix.sh` (`docs/BUILDING.md` §2), or
-  `pie install envelock/loader`, which builds it when no prebuilt one fits (§4.1).
+  `pie install miguelenred/envelock`, which builds it when no prebuilt one fits (§4.1).
 
 The details per platform follow.
 
@@ -174,9 +176,9 @@ been tested here (status: `docs/VERIFICACION.md`).
 
 ### 2.4 PHP itself
 
-- **PHP 8.2, 8.3, 8.4 or 8.5**, with the loader built for that minor version and the same thread
+- **PHP 8.2, 8.3, 8.4, 8.5 or 8.6**, with the loader built for that minor version and the same thread
   safety (NTS or TS/ZTS); on Windows also the same compiler generation (VS16 for 8.2/8.3, VS17 for
-  8.4/8.5, which the official builds use). `php -i | grep "PHP Extension Build"` shows it
+  8.4/8.5, VS18 for 8.6, which the official builds use). `php -i | grep "PHP Extension Build"` shows it
   (e.g. `API20240924,NTS`).
 - **NTS** runs both kinds of package. **TS/ZTS** (e.g. Apache with PHP as a module on Windows) runs
   source packages only; `--bytecode` packages are refused there.
@@ -323,13 +325,18 @@ Everything is in your hands; follow `docs/MANUAL.md` §10 (Linux) or §11 (Windo
 picks the right loader for the PHP it is pointed at and enables it:
 
 ```bash
-pie install envelock/loader                                   # the PHP on the PATH
-pie install --with-php-config=/usr/bin/php-config8.3 envelock/loader   # a specific one (Linux)
+pie install miguelenred/envelock                              # the PHP on the PATH
+pie install --with-php-config=/usr/bin/php-config8.3 miguelenred/envelock   # a specific one (Linux)
 ```
 
 ```powershell
-pie install --with-php-path=C:\php\php.exe envelock/loader     # Windows
+pie install --with-php-path=C:\php\php.exe miguelenred/envelock     # Windows
 ```
+
+Releases up to 1.1.2 were published on Packagist as `envelock/loader`. Packagist cannot rename a
+package, so that name is marked abandoned in favour of `miguelenred/envelock` (the same loader,
+named like the GitHub repository) and receives no further versions: if a server, script or
+Dockerfile still says `envelock/loader`, replace it.
 
 - **Windows:** PIE downloads the DLL for that PHP version, thread safety and compiler from the
   GitHub Release and installs it as `ext\php_envelock.dll`.
@@ -339,8 +346,9 @@ pie install --with-php-path=C:\php\php.exe envelock/loader     # Windows
   (`sudo apt install php8.4-dev libssl-dev pkg-config` or the `dnf` equivalent); the build is
   hardened as the prebuilt one is (`extension/config.m4`).
 - **Provenance of the downloaded binary (optional).** Every loader and PIE asset attached to the
-  GitHub Release carries a GitHub artifact attestation; verify one against the repository with
-  `gh attestation verify <file> --repo miguelenred/envelock`.
+  GitHub Release carries a GitHub artifact attestation; verify that it was made by the release workflow
+  for that version's tag, on GitHub's own runners:
+  `gh attestation verify <file> --repo miguelenred/envelock --signer-workflow miguelenred/envelock/.github/workflows/release.yml --source-ref refs/tags/<version> --deny-self-hosted-runners`.
 - PIE then adds `extension=envelock` (to a `conf.d` file, through `phpenmod` or
   `docker-php-ext-enable`, or to `php.ini`), using `sudo` if it has to.
 - **What PIE does not do:** the identity file and the `envelock.identity` line (§3.1–3.2), the
@@ -356,6 +364,91 @@ a release is published (docs/BUILDING.md §8).
 
 ### 4.2 Docker and Kubernetes
 
+Step by step, with Compose and Kubernetes: [DOCKER.md](DOCKER.md).
+
+**The quickest way: the project's image.** `ghcr.io/miguelenred/envelock` is the official PHP CLI
+image with the release loader already installed and enabled, and no keys. Give it your server
+identity file as `/run/secrets/envelock-identity` and protected code runs; there is nothing to
+configure.
+
+1. Create the server's identity file on your trusted machine (`export-identity`, [MANUAL](MANUAL.md)
+   §6, or the assistant's *Server identity* tab).
+2. Run the protected package with it:
+
+   ```bash
+   docker run --rm --tmpfs /run/envelock \
+     -v "$PWD/private/identity.bin:/run/secrets/envelock-identity:ro" \
+     -v "$PWD/release/cliente-001/proyecto-a:/app:ro" \
+     ghcr.io/miguelenred/envelock:1.2.0-php8.4 php /app/index.php
+   ```
+
+   Without a command the container prints the loader's status: `Trust store => loaded` means the
+   identity is in.
+3. With Compose, as a secret:
+
+   ```yaml
+   services:
+     app:
+       image: ghcr.io/miguelenred/envelock:1.2.0-php8.4
+       command: ["php", "-S", "0.0.0.0:8080", "-t", "/app"]   # PHP's built-in server, to try it
+       ports: ["8080:8080"]
+       volumes: ["./release/cliente-001/proyecto-a:/app:ro"]
+       tmpfs: ["/run/envelock"]
+       secrets: [envelock-identity]
+   secrets:
+     envelock-identity:
+       file: ./private/identity.bin
+   ```
+4. With Kubernetes, mount the Secret's key alone at `/run/secrets/envelock-identity` (`subPath`; a
+   Secret mounted on all of `/run/secrets` hides the service-account token and the pod does not start),
+   with an `emptyDir` of medium `Memory` at `/run/envelock` for the copy, and give the command as
+   `args:` (a `command:` replaces the entrypoint): the full example is in [DOCKER.md](DOCKER.md) §4.
+
+**Choosing the PHP version.** One image per PHP minor; choose it with the tag, the part after the
+colon. Take the version your project needs (its `composer.json` `"php"`, or your server's PHP):
+
+| Tag | PHP |
+|---|---|
+| `ghcr.io/miguelenred/envelock:<version>-php8.2` | 8.2 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.3`, also `:<version>` and `:latest` | 8.3 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.4` | 8.4 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.5` | 8.5 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.6` | 8.6 |
+
+The same name goes in `docker run`, in Compose's `image:` and in a `FROM` line, and
+`docker run --rm <image> php -v` shows what you got. A source package runs on any of them that
+meets your code's own requirement; a bytecode package (`--bytecode`) is tied to the exact PHP build
+that compiled it, so pack it with the PHP of the image you deploy. (The per-version tags are
+published from 1.2.0; 1.1.2 exists only for PHP 8.3.)
+
+How it works, and what to know:
+- The image's entrypoint copies the identity file into a private in-memory folder (`envelock-<uid>`
+  in a tmpfs mounted at `/run/envelock`, else in `/dev/shm`, which every container of a Kubernetes pod
+  shares: [DOCKER.md](DOCKER.md) §5), owned by the user the container runs as, mode `0400`, and points
+  PHP at the copy. That is why a bind mount that keeps your host's owner and mode, or a Kubernetes secret key
+  (a symbolic link), works with no changes: the loader itself (§3.2) would refuse both.
+- It is the loader's own configuration: `docker exec <container> php …` finds it too when the
+  container runs as root (the default). With `--user`, set `ENVELOCK_IDENTITY_PATH` for those
+  processes yourself, or start them through `envelock-entrypoint`.
+- Without the secret nothing is configured: plain PHP runs as usual and protected files are refused
+  ("no identity configured"). Another secret path: `ENVELOCK_IDENTITY_SECRET`. A file you have already
+  placed correctly (a regular file owned by the container's user, mode `0600` or stricter):
+  `ENVELOCK_IDENTITY_PATH`, used as it is.
+- Tags: `<version>-php8.2`, `-php8.3`, `-php8.4`, `-php8.5` and `-php8.6`; `<version>` is the PHP 8.3
+  one, and `latest` the PHP 8.3 one of the newest stable release. It is a CLI image: for a web server, use PHP's built-in server to try it, and for production
+  build your own image on `php:8.x-fpm` or `php:8.x-apache` as below.
+- Supply chain: each image is built from its release's tag on a base image pinned by digest, the
+  loader in it is checked against the SHA-256 of the release asset whose attestation (made by the
+  release workflow for that tag) the build verified, it is smoke-tested before it is pushed, and the
+  image carries a build-provenance attestation. Check it before you build on it:
+
+  ```bash
+  gh attestation verify oci://ghcr.io/miguelenred/envelock:1.2.0-php8.4 --repo miguelenred/envelock \
+    --signer-workflow miguelenred/envelock/.github/workflows/docker.yml \
+    --source-ref refs/tags/1.2.0 --deny-self-hosted-runners
+  ```
+
+**Your own image.**
 Add the loader to the image and give it a `.ini` in the image's configuration folder. With the
 official `php` images:
 
@@ -367,13 +460,13 @@ RUN printf 'extension=/opt/envelock/envelock.so\nenvelock.identity=/run/secrets/
 ```
 
 Or with PIE, which picks the loader and enables it (`docker-php-ext-enable`); only the identity
-line is left:
+line is left (in production, pin `ghcr.io/php/pie:bin` by its digest, `@sha256:…`, as any build input):
 
 ```dockerfile
 FROM php:8.4-fpm
 RUN --mount=type=bind,from=ghcr.io/php/pie:bin,source=/pie,target=/usr/local/bin/pie \
     set -eux; apt-get update; apt-get install -y --no-install-recommends unzip; \
-    pie install --no-cache envelock/loader; \
+    pie install --no-cache miguelenred/envelock; \
     apt-get purge -y --auto-remove unzip; rm -rf /var/lib/apt/lists/*; \
     echo 'envelock.identity=/run/secrets/envelock-identity' > /usr/local/etc/php/conf.d/50-envelock-identity.ini
 ```
@@ -390,6 +483,7 @@ RUN --mount=type=bind,from=ghcr.io/php/pie:bin,source=/pie,target=/usr/local/bin
   container. Check the result inside the container with `ls -l`: a regular file, owner root, no
   group or other permissions (`-r--------` or `-rw-------`).
 - Configure OPcache as in §3.3 in the same `.ini`.
+
 
 ### 4.3 Shared hosting (cPanel, Plesk, DirectAdmin, CloudLinux)
 
@@ -484,9 +578,9 @@ the loader then refuses it. Run the pre-flight check there (§1) before relying 
 >    `opcache.blacklist_filename` listing my protected folder;
 > 4. make sure ionCube Loader, SourceGuardian and Xdebug are not loaded in that PHP.
 >
-> Requirements of the loader: PHP 8.2–8.5 on Linux x86-64 with glibc 2.28 or newer (no system
+> Requirements of the loader: PHP 8.2–8.6 on Linux x86-64 with glibc 2.28 or newer (no system
 > OpenSSL needed; otherwise it can be built on the server), or on Windows x64 with the official PHP
-> build. It can also be installed with PIE: `pie install envelock/loader`.
+> build. It can also be installed with PIE: `pie install miguelenred/envelock`.
 
 ## 7. Known limitations
 

@@ -1,0 +1,161 @@
+# Deploying with Docker
+
+**English** · [Español](es/DOCKER.md)
+
+The project publishes a ready-made image, `ghcr.io/miguelenred/envelock`: the official PHP CLI image
+with the Envelock loader already installed and enabled, and **no keys**. You give it your server's
+identity file and your encrypted package; there is nothing else to configure. This guide covers the
+image, how to choose its PHP version, and how to build your own image for a web server. The details
+of what a server needs are in [HOSTING.md](HOSTING.md) §4.2.
+
+## 1. In three steps
+
+1. **Encrypt your project** (the assistant, or `pack`; see [QUICKSTART.md](QUICKSTART.md)) for the
+   server's key, and create the server's identity file (`export-identity`, or the assistant's
+   *Server identity* tab). Keep that file secret.
+2. **Choose the image for your PHP version** (section 2).
+3. **Run it** with the identity file mounted at `/run/secrets/envelock-identity`:
+
+   ```bash
+   docker run --rm --tmpfs /run/envelock \
+     -v "$PWD/private/identity.bin:/run/secrets/envelock-identity:ro" \
+     -v "$PWD/release/cliente-001/proyecto-a:/app:ro" \
+     ghcr.io/miguelenred/envelock:1.2.0-php8.4 php /app/index.php
+   ```
+
+   `--tmpfs /run/envelock` is optional but recommended: it is where the entrypoint keeps its copy of the
+   identity, in memory only this container sees (section 5).
+
+Without a command the container prints the loader's status: `Trust store => loaded` means the
+identity is in, `not configured` that it did not find one.
+
+## 2. Choosing the PHP version
+
+There is one image per PHP version, and you choose it with the **tag**, the part after the colon.
+Use the version your project needs: the `"php"` requirement of its `composer.json`, or the PHP of
+the server it was written for.
+
+| Image | PHP |
+|---|---|
+| `ghcr.io/miguelenred/envelock:<version>-php8.2` | 8.2 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.3` (also `:<version>` and `:latest`) | 8.3 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.4` | 8.4 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.5` | 8.5 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.6` | 8.6 |
+
+`<version>` is the Envelock release, for example `1.2.0`. Each image follows the latest patch of its
+PHP version at the time of the release (for example 8.4.28). Check what you got:
+
+```bash
+docker run --rm ghcr.io/miguelenred/envelock:1.2.0-php8.4 php -v
+```
+
+The same name goes everywhere: in `docker run`, in Compose's `image:` and in a `FROM` line.
+
+- **Source packages** (the default) run on any of them that meets your code's own requirement.
+- **Bytecode packages** (`--bytecode`) are tied to the exact PHP build that compiled them: the loader
+  refuses them on any other build. Pin the exact tag and pack with that same PHP.
+- `:latest` is the PHP 8.3 image of the newest stable release; it never moves for a prerelease or for
+  an older version rebuilt later. Pin a version tag in production.
+- The per-version tags are published from 1.2.0; 1.1.2 exists only for PHP 8.3 (`:1.1.2`).
+
+## 3. Docker Compose
+
+The identity file goes in as a secret; the built-in PHP server is enough to try a site:
+
+```yaml
+services:
+  app:
+    image: ghcr.io/miguelenred/envelock:1.2.0-php8.4
+    command: ["php", "-S", "0.0.0.0:8080", "-t", "/app"]
+    ports: ["8080:8080"]
+    volumes: ["./release/cliente-001/proyecto-a:/app:ro"]
+    tmpfs: ["/run/envelock"]
+    secrets: [envelock-identity]
+secrets:
+  envelock-identity:
+    file: ./private/identity.bin
+```
+
+## 4. Kubernetes
+
+Create a Secret with a key named `envelock-identity`:
+
+```bash
+kubectl create secret generic envelock --from-file=envelock-identity=identity.bin
+```
+
+Mount that key alone at `/run/secrets/envelock-identity` (with `subPath`: a Secret volume mounted on the
+whole `/run/secrets` folder hides the service-account token Kubernetes mounts under
+`/run/secrets/kubernetes.io`, and the pod does not start), and give the container a memory volume of its
+own at `/run/envelock` for the copy:
+
+```yaml
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/miguelenred/envelock:1.2.0-php8.4
+          args: ["php", "-S", "0.0.0.0:8080", "-t", "/app"]
+          volumeMounts:
+            - { name: envelock, mountPath: /run/secrets/envelock-identity, subPath: envelock-identity, readOnly: true }
+            - { name: envelock-private, mountPath: /run/envelock }
+      volumes:
+        - name: envelock
+          secret: { secretName: envelock, defaultMode: 0400 }
+        - name: envelock-private
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+```
+
+- Use `args:`, not `command:`: `command:` replaces the image's entrypoint, which installs the identity.
+- A pod that does not run as root needs to read the secret: set `securityContext.fsGroup` (and
+  `defaultMode: 0440`), or the entrypoint stops with "is not a readable file".
+- Mount `envelock-private` in this container only: every container of a pod shares `/dev/shm`, which is
+  where the copy goes otherwise.
+
+## 5. How the identity is installed
+
+The loader refuses an identity file that is a symbolic link, that is not owned by the user starting
+PHP, or that others can read ([HOSTING.md](HOSTING.md) §3.2). A bind mount keeps your host's owner and
+mode, and Kubernetes presents each secret key as a symbolic link, so the image's entrypoint does not
+use the mounted file directly: it **copies** it into a private in-memory folder, `envelock-<uid>`,
+owned by the user the container runs as (folder `0700`, file `0400`), and points PHP at the copy. The
+folder is made inside:
+
+1. `ENVELOCK_PRIVATE_DIR`, if you set it (an absolute path of letters, digits and `/ . _ -`);
+2. else `/run/envelock`, when a tmpfs is mounted there (`--tmpfs /run/envelock`, Compose's `tmpfs:`,
+   a Kubernetes `emptyDir` of medium `Memory`): memory no other container sees;
+3. else `/dev/shm`, with a note in the log: containers that share this one's IPC namespace (every
+   container of a Kubernetes pod, `--ipc=host` or `--ipc=shareable`) can read it there when they run as
+   the same user.
+
+- `docker exec <container> php …` finds it too when the container runs as root (the default). With
+  `--user`, set `ENVELOCK_IDENTITY_PATH` for those processes yourself, or start them through
+  `envelock-entrypoint`.
+- Without the secret nothing is configured: plain PHP runs as usual and protected files are refused
+  ("no identity configured").
+- Another secret path: `ENVELOCK_IDENTITY_SECRET` (the container stops if that file is not there). A
+  file you have already placed correctly (a regular file owned by the container's user, mode `0600` or
+  stricter): `ENVELOCK_IDENTITY_PATH`, used as it is.
+- OPcache is not active for the command line in these images, so it does not get in the way. For a
+  web server with OPcache, configure it as in [HOSTING.md](HOSTING.md) §3.3.
+
+## 6. Your own image (PHP-FPM, Apache)
+
+The project's image is a CLI image. For production behind a web server, build your own on the
+official `php:8.x-fpm` or `php:8.x-apache` image and add the loader there, with PIE or with the
+release's prebuilt loader: [HOSTING.md](HOSTING.md) §4.2 has both Dockerfiles. The identity file
+then goes in the same way (a secret; owned by root, mode `0600`, because the FPM master and Apache
+start as root).
+
+## 7. Checking the image
+
+Each image is built from its release's own tag, on a base image pinned by digest; the loader in it is
+checked against the SHA-256 of the release asset, whose GitHub attestation the build verified as made by
+the release workflow for that tag; each image is smoke-tested before it is pushed; and the image itself
+carries a build-provenance attestation:
+
+```bash
+gh attestation verify oci://ghcr.io/miguelenred/envelock:1.2.0-php8.4 --repo miguelenred/envelock \
+  --signer-workflow miguelenred/envelock/.github/workflows/docker.yml \
+  --source-ref refs/tags/1.2.0 --deny-self-hosted-runners
+```

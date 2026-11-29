@@ -673,9 +673,12 @@ final class VmCompiler {
     private function operandRank(bool $constant, int $start, int $end, bool $isCall): int {
         if ($constant) return 1;
         if ($this->isPlainLocal($start, $end)) return 8;
-        /* A function call's result is a VAR in Zend (rank 4), not a TMP (rank 2): `f() | ($a + 1)`
-         * is not swapped, while `($a += 1) | f()` is. */
-        return $isCall ? 4 : 2;
+        /* Up to PHP 8.5 a function call's result is a VAR in Zend (rank 4), not a TMP (rank 2):
+         * `f() | ($a + 1)` is not swapped, while `($a += 1) | f()` is. PHP 8.6 makes a call's result a
+         * TMP like any other expression's, so neither is (measured: 8.5 reports `string | int` for
+         * `($a += 1) | str_repeat(...)`, 8.6 `int | string`). The rank is that of the PHP this runs on,
+         * the --php of the pack, which should be the server's. */
+        return ($isCall && PHP_VERSION_ID < 80600) ? 4 : 2;
     }
 
     /* True when the tokens [from, to) are exactly one call `name(...)`, possibly parenthesised. The

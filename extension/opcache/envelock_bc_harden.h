@@ -482,6 +482,17 @@ static zend_always_inline void envelock_fc_check_const(const zend_op_array *op_a
 #endif
 }
 
+/* A runtime-cache slot an opcode reads and writes at run_time_cache + slot: aligned, and `pointers`
+ * pointers of it inside the op_array's cache (cache_size bytes, allocated by the engine). */
+static zend_always_inline void envelock_fc_check_cache_slot(const zend_op_array *op_array, uint32_t slot,
+	uint32_t pointers)
+{
+	if (UNEXPECTED(slot % sizeof(void *) != 0 || (uint32_t) op_array->cache_size < slot
+		|| (uint32_t) op_array->cache_size - slot < pointers * sizeof(void *))) {
+		ENVELOCK_FC_FAIL("cache slot out of range");
+	}
+}
+
 /* Before an opline is relocated (BC-12): the opcode must be one the VM has a specialisation table
  * for, and the operand types must be the ones the handler selection decodes through a 9-entry
  * table. ZEND_USER_OPCODE is never emitted by the compiler (it would call a NULL user handler), and
@@ -496,9 +507,41 @@ static zend_always_inline void envelock_fc_check_opline(const zend_op_array *op_
 		|| opline->opcode == ZEND_FRAMELESS_ICALL_0 || opline->opcode == ZEND_FRAMELESS_ICALL_1
 		|| opline->opcode == ZEND_FRAMELESS_ICALL_2 || opline->opcode == ZEND_FRAMELESS_ICALL_3;
 #endif
+#ifdef ZEND_TYPE_ASSERT
+	/* PHP 8.6: TYPE_ASSERT indexes this process' function table with Z_EXTRA of its literal, then a
+	 * parameter of what it finds, both taken from the image (the reason frameless calls are refused).
+	 * Its only emitter is the array_map() special case, which the emitter's
+	 * ZEND_COMPILE_IGNORE_INTERNAL_FUNCTIONS turns off: an image never legitimately holds one
+	 * (audit 2026-11-29). */
+	refused = refused || opline->opcode == ZEND_TYPE_ASSERT;
+#endif
 	if (UNEXPECTED(refused)) {
 		ENVELOCK_FC_FAIL("invalid opcode");
 	}
+	/* A closure is created from dynamic_func_defs[op2.num], unchecked by the VM: the index must name
+	 * one of this op_array's own nested functions (audit 2026-11-29). */
+	if (opline->opcode == ZEND_DECLARE_LAMBDA_FUNCTION) {
+		if (UNEXPECTED(opline->op2.num >= op_array->num_dynamic_func_defs)) {
+			ENVELOCK_FC_FAIL("closure index out of range");
+		}
+#if PHP_VERSION_ID >= 80600
+		/* 8.6 caches the closure in a polymorphic slot pair (two pointers), or -1 for none. */
+		if (opline->extended_value != (uint32_t) -1) {
+			envelock_fc_check_cache_slot(op_array, opline->extended_value, 2);
+		}
+#endif
+	}
+#if PHP_VERSION_ID >= 80600
+	/* 8.6: a first-class callable caches its closure in one slot (-1: none), and a named placeholder
+	 * of a partial application looks its parameter up through a slot pair: both read and written by
+	 * the VM at run_time_cache + slot, unchecked (audit 2026-11-29). */
+	if (opline->opcode == ZEND_CALLABLE_CONVERT && opline->extended_value != (uint32_t) -1) {
+		envelock_fc_check_cache_slot(op_array, opline->extended_value, 1);
+	}
+	if (opline->opcode == ZEND_SEND_PLACEHOLDER && opline->op2_type == IS_CONST) {
+		envelock_fc_check_cache_slot(op_array, opline->result.num, 2);
+	}
+#endif
 	if (UNEXPECTED(!envelock_fc_optype_ok(opline->op1_type) || !envelock_fc_optype_ok(opline->op2_type))) {
 		ENVELOCK_FC_FAIL("invalid operand type");
 	}
@@ -530,6 +573,182 @@ static zend_always_inline void envelock_fc_note_opline(zend_op *opline)
 		envelock_fc_push(&envelock_fc_fcalls, Z_STR_P(fname));
 	}
 }
+
+#ifdef ZEND_CALLABLE_CONVERT_PARTIAL
+/* PHP 8.6 partial application (audit 2026-11-29), after its constants are relocated. The handler
+ * takes op1 as the closure's name (a string), op2 as the named placeholders' positions (a hash
+ * name => 0..n-1; or op2.num, the bitset of arguments the optimizer proved constant, when unused)
+ * and extended_value as a runtime-cache slot pair plus flags, and checks none of it: a forged image
+ * could have a number used as a string, a named position index past the parameter array, a
+ * non-scalar burnt in as a "constant" argument, or the cache read and written out of bounds. The
+ * compiler emits exactly the shapes accepted here; the optimizer, which alone sets constant
+ * arguments, never runs on an image. (The shared-memory flag was cleared just before.) */
+static zend_always_inline void envelock_fc_check_partial(const zend_op_array *op_array, const zend_op *opline)
+{
+	/* A named placeholder's name is used as a string, unchecked. */
+	if (opline->opcode == ZEND_SEND_PLACEHOLDER && opline->op2_type == IS_CONST
+		&& UNEXPECTED(Z_TYPE_P(RT_CONSTANT(opline, opline->op2)) != IS_STRING)) {
+		ENVELOCK_FC_FAIL("named placeholder without a name");
+	}
+	if (opline->opcode != ZEND_CALLABLE_CONVERT_PARTIAL) {
+		return;
+	}
+	if (UNEXPECTED(opline->op1_type != IS_CONST || Z_TYPE_P(RT_CONSTANT(opline, opline->op1)) != IS_STRING)) {
+		ENVELOCK_FC_FAIL("partial application without a name");
+	}
+	if (opline->op2_type == IS_UNUSED) {
+		if (UNEXPECTED(opline->op2.num != 0)) {
+			ENVELOCK_FC_FAIL("partial application constant arguments");
+		}
+	} else if (opline->op2_type == IS_CONST) {
+		const zval *named = RT_CONSTANT(opline, opline->op2);
+		zend_string *key;
+		zval *position;
+		zend_long expected = 0;
+
+		if (UNEXPECTED(Z_TYPE_P(named) != IS_ARRAY || Z_EXTRA_P(named) != 0
+			|| HT_IS_PACKED(Z_ARRVAL_P(named)))) {
+			ENVELOCK_FC_FAIL("partial application named positions");
+		}
+		ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(named), key, position) {
+			if (UNEXPECTED(key == NULL || Z_TYPE_P(position) != IS_LONG || Z_LVAL_P(position) != expected)) {
+				ENVELOCK_FC_FAIL("partial application named positions");
+			}
+			expected++;
+		} ZEND_HASH_FOREACH_END();
+	} else {
+		ENVELOCK_FC_FAIL("partial application operand");
+	}
+	if (UNEXPECTED(opline->extended_value & ZEND_PARTIAL_FLAGS & ~ZEND_PARTIAL_USES_VARIADIC_PLACEHOLDER)) {
+		ENVELOCK_FC_FAIL("partial application flags");
+	}
+	envelock_fc_check_cache_slot(op_array, opline->extended_value & ~ZEND_PARTIAL_FLAGS, 2);
+}
+#endif
+
+#if PHP_VERSION_ID >= 80500
+/* The node of a call in a constant expression (PHP 8.5+: first-class callables, 8.6: partial
+ * application), once its children are relocated (audit 2026-11-29). The evaluator takes the
+ * argument child as a callable node and the name children as strings, checking neither (an ASSERT
+ * only): any other node there is read as a callable node it is not -- a function pointer from the
+ * image. The compiler only ever puts a ZEND_AST_CALLABLE_CONVERT there, and names as strings. */
+static zend_always_inline bool envelock_fc_ast_is_string(const zend_ast *ast)
+{
+	return ast != NULL && ast->kind == ZEND_AST_ZVAL
+		&& Z_TYPE_P(zend_ast_get_zval((zend_ast *) ast)) == IS_STRING;
+}
+
+static zend_always_inline void envelock_fc_check_call_ast(const zend_ast *ast)
+{
+	const zend_ast *args;
+
+	if (ast->kind == ZEND_AST_CALL) {
+		if (UNEXPECTED(!envelock_fc_ast_is_string(ast->child[0]))) {
+			ENVELOCK_FC_FAIL("constant-expression call without a name");
+		}
+		args = ast->child[1];
+	} else if (ast->kind == ZEND_AST_STATIC_CALL) {
+		if (UNEXPECTED(!envelock_fc_ast_is_string(ast->child[0]) || !envelock_fc_ast_is_string(ast->child[1]))) {
+			ENVELOCK_FC_FAIL("constant-expression call without a name");
+		}
+		args = ast->child[2];
+	} else {
+		return;
+	}
+	if (UNEXPECTED(args == NULL || args->kind != ZEND_AST_CALLABLE_CONVERT)) {
+		ENVELOCK_FC_FAIL("constant-expression call that is not a callable");
+	}
+}
+#endif
+
+#if PHP_VERSION_ID >= 80600
+/* PHP 8.6: a callable node's argument list, once relocated. The evaluator turns it into a list and
+ * reads its first child without checking, and a partial application (anything but the plain
+ * `f(...)` form) uses the node's file and name: a list of at least one non-empty argument, and both
+ * names present unless it is that plain form. */
+static zend_always_inline void envelock_fc_check_fcc(const zend_ast_fcc *fcc)
+{
+	const zend_ast_list *args;
+	uint32_t i;
+	bool plain;
+
+	if (UNEXPECTED(fcc->args == NULL || fcc->args->kind != ZEND_AST_ARG_LIST)) {
+		ENVELOCK_FC_FAIL("callable without its arguments");
+	}
+	args = zend_ast_get_list(fcc->args);
+	if (UNEXPECTED(args->children == 0)) {
+		ENVELOCK_FC_FAIL("callable without its arguments");
+	}
+	for (i = 0; i < args->children; i++) {
+		if (UNEXPECTED(args->child[i] == NULL)) {
+			ENVELOCK_FC_FAIL("callable without its arguments");
+		}
+	}
+	plain = args->children == 1 && args->child[0]->attr == ZEND_PLACEHOLDER_VARIADIC;
+	if (UNEXPECTED(plain && args->child[0]->kind != ZEND_AST_PLACEHOLDER_ARG)) {
+		ENVELOCK_FC_FAIL("callable arguments");
+	}
+	if (UNEXPECTED(!plain && (fcc->filename == NULL || fcc->name == NULL))) {
+		ENVELOCK_FC_FAIL("partial application without its name");
+	}
+}
+
+/* PHP 8.6: an enum case is a ZEND_AST_CONST_ENUM_INIT holding its class name, its number, its name
+ * and its value, and the engine trusts every part: it builds an enum object of whatever class the
+ * name finds (an object of a class that is no enum is freed through the wrong offset) and code
+ * indexes the cases with the number (audit 2026-11-29). Such a node is accepted only as the root of
+ * a case constant's value (envelock_fc_enum_root, set by the constant walk), and each case is then
+ * checked against the class it belongs to. */
+static bool envelock_fc_enum_root;
+
+static zend_always_inline const zval *envelock_fc_ast_zval_of(const zend_ast *ast, uint8_t type)
+{
+	if (ast == NULL || ast->kind != ZEND_AST_ZVAL || Z_TYPE_P(zend_ast_get_zval((zend_ast *) ast)) != type) {
+		return NULL;
+	}
+	return zend_ast_get_zval((zend_ast *) ast);
+}
+
+static void envelock_fc_check_enum_cases(const zend_class_entry *ce)
+{
+	zend_string *key;
+	zval *entry;
+	zend_long number = 0;
+
+	ZEND_HASH_FOREACH_STR_KEY_VAL(&ce->constants_table, key, entry) {
+		const zend_class_constant *c = Z_PTR_P(entry);
+		const zend_ast *ast;
+		const zval *class_name, *case_number, *case_name;
+
+		if (!(ZEND_CLASS_CONST_FLAGS(c) & ZEND_CLASS_CONST_IS_CASE)) {
+			continue;
+		}
+		number++;
+		if (UNEXPECTED(!(ce->ce_flags & ZEND_ACC_ENUM) || c->ce != ce || key == NULL
+			|| Z_TYPE(c->value) != IS_CONSTANT_AST)) {
+			ENVELOCK_FC_FAIL("enum case");
+		}
+		ast = Z_ASTVAL(c->value);
+		if (UNEXPECTED(ast->kind != ZEND_AST_CONST_ENUM_INIT)) {
+			ENVELOCK_FC_FAIL("enum case");
+		}
+		class_name = envelock_fc_ast_zval_of(ast->child[0], IS_STRING);
+		case_number = envelock_fc_ast_zval_of(ast->child[1], IS_LONG);
+		case_name = envelock_fc_ast_zval_of(ast->child[2], IS_STRING);
+		if (UNEXPECTED(class_name == NULL || !zend_string_equals(Z_STR_P(class_name), ce->name)
+			|| case_number == NULL || Z_LVAL_P(case_number) != number
+			|| case_name == NULL || !zend_string_equals(Z_STR_P(case_name), key))) {
+			ENVELOCK_FC_FAIL("enum case");
+		}
+		/* A backed enum's case has a value (of the backing type when it is a literal), a pure enum's none. */
+		if (UNEXPECTED((ce->enum_backing_type == IS_UNDEF) != (ast->child[3] == NULL)
+			|| (ast->child[3] != NULL && ast->child[3]->kind == ZEND_AST_ZVAL
+				&& Z_TYPE_P(zend_ast_get_zval(ast->child[3])) != ce->enum_backing_type))) {
+			ENVELOCK_FC_FAIL("enum case value");
+		}
+	} ZEND_HASH_FOREACH_END();
+}
+#endif
 
 /* C-05: DO_UCALL and DO_ICALL hard-code the callee's kind (user or internal) as the COMPILER judged
  * it, and the VM trusts that: DO_UCALL enters the callee's op_array, DO_ICALL calls its handler. Inside

@@ -1,8 +1,11 @@
 name: Release build (PIE loaders, tested and attested)
-# Builds the 13 PIE loaders of a release from its source on GitHub's runners, tests each one against its
+# Builds the 21 PIE loaders of a release (Linux x86-64, Windows x64, macOS arm64) and the macOS assistant
+# from its source on GitHub's runners, tests each one against its
 # PHP, packs the PIE assets and ATTESTS every binary and every asset: a signed record of the workflow,
 # commit and run that produced the file, checkable by anyone with
-#   gh attestation verify <file> --repo miguelenred/envelock
+#   gh attestation verify <file> --repo miguelenred/envelock \
+#     --signer-workflow miguelenred/envelock/.github/workflows/release.yml \
+#     --source-ref refs/tags/<version> --deny-self-hosted-runners
 # Linux: the portable build of docs/PLATAFORMAS.md (AlmaLinux 8 = glibc 2.28, gcc 8.5, OpenSSL 3.5.9 linked
 # in, PHP from the php.net tarball; every download checked against its published SHA-256). Windows:
 # scripts/build-windows.ps1 with the pinned official builder. It runs on every release tag and by hand;
@@ -39,6 +42,10 @@ jobs:
           - variant: 8.5-nts
             php: '8.5.13'
             sha256: 607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f
+            zts: ''
+          - variant: 8.6-nts
+            php: '8.6.0'
+            sha256: 5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
             zts: ''
     runs-on: ubuntu-24.04
     container: almalinux:8.10@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
@@ -109,9 +116,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.2', '8.3', '8.4', '8.5']
+        php: ['8.2', '8.3', '8.4', '8.5', '8.6']
         thread: [nts, ts]
-    runs-on: windows-2022
+    # PHP 8.6 is built with Visual Studio 2026 (vs18), which windows-2025 has preinstalled; 8.2-8.5 with
+    # VS 2022 (vs17), which windows-2025 no longer carries. The builder then finds its compiler on the
+    # image instead of downloading one mid-job (audit 2026-11-29).
+    runs-on: ${{ matrix.php == '8.6' && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -128,6 +138,11 @@ jobs:
           ref: 5f63433eb2bda2ca8d0d970fe487be84f7ab195c
           path: _builder
       - run: python -m pip install --require-hashes -r requirements.lock
+      - name: Record the compiler the DLL is built with
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -format value -property installationVersion
+          Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Tools\MSVC", "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Tools\MSVC" -Directory -ErrorAction SilentlyContinue | Get-ChildItem -Directory | ForEach-Object { "MSVC toolset: $($_.FullName)" }
       - name: Build the DLL and run tests/test_native.py on it (throwaway identity)
         shell: pwsh
         run: |
@@ -147,8 +162,126 @@ jobs:
           path: out/
           if-no-files-found: error
 
+  macos:
+    # Apple silicon loaders, built like the Linux ones: OpenSSL 3.5.9 and PHP from their tarballs
+    # (SHA-256 checked), OpenSSL linked in, then tests/test_native.py against each loader.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: 8.2-nts
+            php: '8.2.36'
+            sha256: df50a00d2b453096608bf2bd98a9fab9a3df8678a77b93011b65c3cfe9a018fa
+          - variant: 8.3-nts
+            php: '8.3.37'
+            sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
+          - variant: 8.4-nts
+            php: '8.4.28'
+            sha256: 0c8ec360e5dd8154f270b2fd50cd44ecc824e6ee39c85f911312b80d4daecd72
+          - variant: 8.5-nts
+            php: '8.5.13'
+            sha256: 607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f
+          - variant: 8.6-nts
+            php: '8.6.0'
+            sha256: 5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Toolchain (Xcode's clang; autoconf, pkgconf and Homebrew's OpenSSL for PHP itself)
+        run: |
+          brew list autoconf pkgconf openssl@3 >/dev/null 2>&1 || brew install autoconf pkgconf openssl@3
+          # Outside the home folder: a static OpenSSL compiles its prefix in, and build-unix.sh
+          # refuses a module that carries a path of the build machine's user.
+          sudo mkdir -p /opt/envelock-openssl /opt/php
+          sudo chown "$USER" /opt/envelock-openssl /opt/php
+      - name: OpenSSL 3.5.9, static and position-independent
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz
+          echo "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a  openssl.tar.gz" | shasum -a 256 -c -
+          tar -xzf openssl.tar.gz
+          cd openssl-3.5.9
+          ./Configure darwin64-arm64-cc no-shared no-module no-engine no-autoload-config no-tests no-docs -fPIC \
+            --prefix=/opt/envelock-openssl --openssldir=/etc/envelock-openssl --libdir=lib > /dev/null
+          make -j4 build_libs > /dev/null
+          make install_dev > /dev/null
+      - name: PHP ${{ matrix.php }} from the php.net tarball
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o php.tar.xz "https://www.php.net/distributions/php-${{ matrix.php }}.tar.xz"
+          echo "${{ matrix.sha256 }}  php.tar.xz" | shasum -a 256 -c -
+          tar -xf php.tar.xz
+          cd "php-${{ matrix.php }}"
+          PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig" ./configure --prefix=/opt/php \
+            --disable-all --enable-cli --disable-cgi --enable-fpm --disable-phpdbg --enable-opcache \
+            --disable-opcache-jit --enable-tokenizer --enable-ctype --enable-posix --enable-pcntl \
+            --enable-filter --with-openssl > /dev/null
+          make -j4 > /dev/null
+          make install > /dev/null
+          /opt/php/bin/php -v
+      - name: Loader (OpenSSL linked in; refused if it needs a system OpenSSL or exports anything but get_module)
+        run: >-
+          PHP=/opt/php/bin/php PHPIZE=/opt/php/bin/phpize PHP_CONFIG=/opt/php/bin/php-config
+          ENVELOCK_OPENSSL_STATIC=/opt/envelock-openssl ENVELOCK_JOBS=4
+          bash scripts/build-unix.sh "out/macos-arm64/php-${{ matrix.variant }}/envelock.so"
+      - name: tests/test_native.py against the built loader (throwaway identity)
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q --require-hashes -r requirements.lock
+          mkdir -p "$RUNNER_TEMP/keys"
+          "$RUNNER_TEMP/venv/bin/python" encoder/envelock.py init-owner --no-encrypt --out "$RUNNER_TEMP/keys/owner.json"
+          "$RUNNER_TEMP/venv/bin/python" encoder/envelock.py init-recipient --no-encrypt --label ci-release --out "$RUNNER_TEMP/keys/recipient.json"
+          export PATH="/opt/php/bin:$PATH" ENVELOCK_REQUIRE_NATIVE=1 \
+            ENVELOCK_TEST_EXTENSION="$PWD/out/macos-arm64/php-${{ matrix.variant }}/envelock.so" \
+            ENVELOCK_TEST_OWNER="$RUNNER_TEMP/keys/owner.json" ENVELOCK_TEST_RECIPIENT="$RUNNER_TEMP/keys/recipient.json"
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests/test_native.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: loader-macos-${{ matrix.variant }}
+          path: out/
+          if-no-files-found: error
+
+  assistant-macos:
+    # The graphical assistant as a macOS application (Apple silicon), built with PyInstaller from its
+    # hash lock, started once with --selftest, and zipped with ditto (which keeps the bundle intact).
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build Envelock Assistant.app
+        run: |
+          python -m venv .venv-gui
+          bash scripts/build-gui.sh
+      - name: Start it once (--selftest builds the window and exits)
+        run: '"dist/Envelock Assistant.app/Contents/MacOS/envelock-assistant" --selftest'
+      - name: Zip the application
+        run: |
+          version=$(sed -nE 's/^#define PHP_ENVELOCK_VERSION "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' extension/php_envelock.h)
+          mkdir -p out/assistant
+          ditto -c -k --keepParent "dist/Envelock Assistant.app" "out/assistant/envelock-assistant-${version}-macos-arm64.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: assistant-macos-arm64
+          path: out/assistant/
+          if-no-files-found: error
+
   package:
-    needs: [linux, windows]
+    needs: [linux, windows, macos, assistant-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -166,6 +299,10 @@ jobs:
           pattern: loader-*
           path: stage/prebuilt/loader
           merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: assistant-macos-arm64
+          path: dist/assistant
       - name: Check the version and stage the loaders (prebuilt/ layout and SHA256SUMS)
         run: |
           version=$(sed -nE 's/^#define PHP_ENVELOCK_VERSION "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' extension/php_envelock.h)
@@ -176,25 +313,32 @@ jobs:
           cd stage/prebuilt
           find loader -type f | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
-          [ "$(wc -l < SHA256SUMS)" -eq 13 ] || { echo "expected 13 loaders"; exit 1; }
+          [ "$(wc -l < SHA256SUMS)" -eq 21 ] || { echo "expected 21 loaders (6 Linux, 10 Windows, 5 macOS)"; exit 1; }
           while read -r _ file; do
             grep -aqF "$version / offline" "$file" || { echo "$file does not carry version $version"; exit 1; }
           done < SHA256SUMS
+      - name: The tree is releasable (no private material, evidence regenerated for these sources)
+        run: python scripts/check_release.py . --require-complete
       - name: Pack the PIE assets
         run: |
           python scripts/package-pie-assets.py --version "$VERSION" --prebuilt stage/prebuilt --out dist/pie
           ( cd dist/pie && sha256sum -c SHA256SUMS )
+      # Attested only for a release tag: a by-hand run from a branch builds the same files for
+      # inspection, but nothing it makes can pass `gh attestation verify --source-ref refs/tags/...`.
       - name: Attest every loader and every PIE asset
+        if: github.ref_type == 'tag'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             stage/prebuilt/loader/**/envelock.so
             stage/prebuilt/loader/**/php_envelock.dll
             dist/pie/*.zip
+            dist/assistant/*.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: envelock-${{ env.VERSION }}-release
           path: |
             dist/pie/
+            dist/assistant/
             stage/prebuilt/
           if-no-files-found: error

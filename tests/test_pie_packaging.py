@@ -34,8 +34,8 @@ def test_composer_json_describes_the_loader_for_pie():
     assert (build / "config.m4").is_file() and (build / "config.w32").is_file()
     assert 'PHP_ARG_ENABLE([envelock]' in (build / "config.m4").read_text(encoding="utf-8")
     assert ext["download-url-method"] == ["pre-packaged-binary", "composer-default"]
-    # Supported engines only: the range must admit 8.2-8.5 and nothing outside them.
-    assert data["require"]["php"] == ">=8.2.0 <8.6.0"
+    # Supported engines only: the range must admit 8.2-8.6 and nothing outside them.
+    assert data["require"]["php"] == ">=8.2.0 <8.7.0"
     # No configure option may expose the bytecode emitter or the unsafe runner (ENV-2026-02).
     assert not any("bc" in option.get("name", "") for option in ext.get("configure-options", []))
 
@@ -161,3 +161,48 @@ def test_refuses_a_binary_that_is_not_the_listed_one(tmp_path):
     assert result.returncode != 0 and "SHA256SUMS" in result.stderr
     assert not (tmp_path / "out").exists()
     shutil.rmtree(fake)
+
+
+@pytest.mark.parametrize("linker_minor, compiler", [(29, "vs16"), (44, "vs17"), (49, "vs17"), (50, "vs18")])
+def test_the_windows_compiler_tag_follows_the_linker_version(linker_minor, compiler):
+    """VS16 = MSVC 14.2x, VS17 = 14.3x-14.4x, VS18 (Visual Studio 2026) = 14.5x: PHP 8.6's official
+    Windows builds are VS18, so a PIE asset for 8.6 must say vs18 (PIE matches the name exactly)."""
+    assert pie.pe_compiler(_fake_pe(b"API20261112,NTS,VS18", linker_minor)) == compiler
+    assert pie.OFFICIAL_COMPILER["8.6"] == "vs18" and pie.MODULE_API["8.6"] == "20261112"
+
+
+def _fake_macho(build_id, cpu=0x0100000C):
+    import struct
+    head = bytearray(32)
+    head[0:4] = b"\xcf\xfa\xed\xfe"                        # 64-bit little-endian Mach-O
+    struct.pack_into("<I", head, 4, cpu)                  # CPU_TYPE_ARM64
+    struct.pack_into("<I", head, 12, 8)                   # MH_BUNDLE, what phpize builds
+    return bytes(head) + b"\0module\0" + build_id + b"\0"
+
+
+def test_macos_loaders_are_packaged_under_pies_darwin_name(tmp_path):
+    """PIE looks for php_<ext>-<ver>_php<8.x>-arm64-darwin-bsdlibc-nts.zip (its LibcFlavour for every
+    macOS is bsdlibc) holding <ext>.so, as on Linux."""
+    assert pie.macos_asset("1.2.0", "8.4", "nts") == "php_envelock-1.2.0_php8.4-arm64-darwin-bsdlibc-nts"
+    fake = tmp_path / "prebuilt"
+    rel = "loader/macos-arm64/php-8.6-nts/envelock.so"
+    data = _fake_macho(b"API20261112,NTS")
+    (fake / rel).parent.mkdir(parents=True)
+    (fake / rel).write_bytes(data)
+    (fake / "SHA256SUMS").write_text(f"{hashlib.sha256(data).hexdigest()}  {rel}\n")
+    result = _run("--version", "1.2.0", "--prebuilt", fake, "--out", tmp_path / "out")
+    assert result.returncode == 0, result.stderr
+    import zipfile
+    with zipfile.ZipFile(tmp_path / "out" / "php_envelock-1.2.0_php8.6-arm64-darwin-bsdlibc-nts.zip") as z:
+        assert z.read("envelock.so") == data
+
+
+def test_an_x86_64_mach_o_is_refused_for_the_arm64_folder(tmp_path):
+    fake = tmp_path / "prebuilt"
+    rel = "loader/macos-arm64/php-8.4-nts/envelock.so"
+    data = _fake_macho(b"API20240924,NTS", cpu=0x01000007)
+    (fake / rel).parent.mkdir(parents=True)
+    (fake / rel).write_bytes(data)
+    (fake / "SHA256SUMS").write_text(f"{hashlib.sha256(data).hexdigest()}  {rel}\n")
+    result = _run("--version", "1.2.0", "--prebuilt", fake, "--out", tmp_path / "out")
+    assert result.returncode != 0 and "not an arm64 Mach-O" in result.stderr

@@ -1,5 +1,7 @@
 # Contributing
 
+**English** · [Español](docs/es/CONTRIBUTING.md)
+
 This is a prototype security implementation. Changes must include a threat model, regression tests and explicit limits; claims of absolute protection are not accepted.
 
 ## Environment

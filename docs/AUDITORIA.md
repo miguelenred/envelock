@@ -1,5 +1,7 @@
 # Code and security reviews — v2 format (1.0.0)
 
+**English** · [Español](es/AUDITORIA.md)
+
 **Date:** October 24, 2026. **Type:** internal review by the team that implemented the code, with tools and tests executed, **plus independent reviews** by agents who did not write the code (one per large change, a comprehensive one, and a second full audit with verification of its fixes). **It is not an accredited external audit, a certification, or a guarantee of zero bugs.**
 
 The results cover the files and the environment described. They do not prove advanced resistance to reverse engineering, confidentiality against root, or the security of untested systems. The measured evidence is in `docs/reports/` (regenerated with `scripts/regen-reports.sh`, not hand-edited).

@@ -44,26 +44,31 @@ PY
 else
   "$py" -m pip install --quiet --require-hashes -r "$root/requirements.lock"
 fi
-# PyInstaller is a build tool (not shipped). Install it with pinned hashes when a per-OS lock is
-# present, so the executable that will carry your signing keys is not built with a tampered build
-# tool (ENV-AUD-16). Generate the lock on each OS with:
-#   pip download pyinstaller==6.22.3 -d /tmp/pi && \
-#   (cd /tmp/pi && for f in *; do printf '%s \\\n    --hash=sha256:%s\n' \
-#     "${f%%-*}==<ver>" "$(sha256sum "$f" | cut -d' ' -f1)"; done) > scripts/pyinstaller-<os>.lock
-# (or: pip-compile --generate-hashes). The lock is per-OS/arch because PyInstaller ships platform
-# wheels; it is optional, and its absence only drops hash verification of the build tool.
+# PyInstaller is a build tool (not shipped), but its code goes into the executable that will handle
+# your private keys and their passwords: it is installed only from the per-OS lock, every wheel
+# checked against its SHA-256 (ENV-AUD-16; audit 2026-11-29: a missing lock used to fall back to an
+# unchecked install). The locks are scripts/pyinstaller-<OS>-<arch>.lock; docs/BUILDING.md
+# ("Build-tool locks") says how to regenerate them. ENVELOCK_ALLOW_UNHASHED_BUILD_TOOLS=1 builds a
+# throwaway assistant on another platform without one, never one for real keys.
 pi_lock="$root/scripts/pyinstaller-$(uname -s)-$(uname -m).lock"
 if [ -f "$pi_lock" ]; then
   "$py" -m pip install --quiet --require-hashes -r "$pi_lock"
-else
-  echo "WARNING: $pi_lock not found; installing PyInstaller==6.22.3 WITHOUT hash verification." >&2
-  echo "         PyInstaller's code goes into the executable, and the assistant handles your owner and" >&2
-  echo "         recipient private keys and their passwords: a tampered build tool could leak them." >&2
-  echo "         Create the lock (see the comment above) before building an assistant for real keys." >&2
+elif [ "${ENVELOCK_ALLOW_UNHASHED_BUILD_TOOLS:-}" = 1 ]; then
+  echo "WARNING: $pi_lock not found; installing PyInstaller==6.22.3 WITHOUT hash verification" >&2
+  echo "         (ENVELOCK_ALLOW_UNHASHED_BUILD_TOOLS=1). Do not use this assistant with real keys." >&2
   "$py" -m pip install --quiet pyinstaller==6.22.3
+else
+  echo "ERROR: $pi_lock not found: PyInstaller is installed only with its hashes checked." >&2
+  echo "       Create the lock for this platform (docs/BUILDING.md, 'Build-tool locks'), or set" >&2
+  echo "       ENVELOCK_ALLOW_UNHASHED_BUILD_TOOLS=1 for a throwaway build." >&2
+  exit 1
 fi
 cd "$root"
 rm -rf "build/gui-$(uname -s)" "dist"
 "$py" -m PyInstaller --clean --noconfirm \
   --distpath dist --workpath "build/gui-$(uname -s)" gui/envelock-assistant.spec
-echo "Built: $root/dist/envelock-assistant (run it; it needs no Python installed)."
+if [ "$(uname -s)" = Darwin ]; then
+  echo "Built: $root/dist/Envelock Assistant.app (open it; it needs no Python installed)."
+else
+  echo "Built: $root/dist/envelock-assistant (run it; it needs no Python installed)."
+fi

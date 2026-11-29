@@ -110,6 +110,13 @@ int envelock_unwrap_key(const unsigned char *blob, size_t length,
 int envelock_decrypt_with_key_into(const unsigned char *blob, size_t length,
     const unsigned char content_key[32], unsigned char *out, size_t capacity, size_t *out_length);
 int envelock_sha256(const unsigned char *data, size_t length, unsigned char out[32]);
+/* The per-worker verification caches' key: a 32-byte collision-resistant digest of the whole
+ * container, SHA-256 or BLAKE2b depending on the CPU (see envelock_crypto.c). select: 0 = auto,
+ * 1 = SHA-256, 2 = BLAKE2b; after envelock_crypto_init(), before any thread runs. */
+int envelock_cache_digest(const unsigned char *data, size_t length, unsigned char out[32]);
+void envelock_cache_digest_select(int mode);
+int envelock_cache_digest_is_sha256(void);
+const char *envelock_cache_digest_name(void);
 /* AES-256-GCM decrypt into a caller buffer of at least `ciphertext_length` bytes. Objective O7:
  * the literal vault decrypts one entry per access, so it needs the primitive on its own rather
  * than the whole-container path. `aad`/`aad_length` may be NULL/0. Returns 1 iff the tag

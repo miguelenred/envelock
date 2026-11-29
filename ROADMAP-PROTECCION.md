@@ -1,12 +1,14 @@
 # Envelock — source-protection roadmap
 
+**English** · [Español](docs/es/ROADMAP-PROTECCION.md)
+
 Goal: raise the cost of reading or extracting the protected PHP source as high as possible while the
 application keeps working unchanged on a real web server. Reliability is part of the strength, not a
 brake: a protector that breaks the app protects nothing.
 
 > **Version note.** The anti-root architecture this roadmap calls "2.0" is the internal **codename** for
 > the work, not a released version number. It shipped in Envelock's first release, 1.0.0 (2026-11-12), and is part of the current
-> **1.1.2** release (all of it opt-in and off by default). "2.0" throughout this file means that codename.
+> **1.2.0** release (all of it opt-in and off by default). "2.0" throughout this file means that codename.
 
 **Honest threat model.** Envelock does not fully defeat the administrator/root of the server that
 runs the application: with full control, root can still read process memory. No tool in this class

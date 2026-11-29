@@ -1,4 +1,6 @@
-# Native builders: PHP 8.2, 8.3, 8.4, and 8.5
+# Native builders: PHP 8.2, 8.3, 8.4, 8.5 and 8.6
+
+**English** · [Español](es/PLATAFORMAS.md)
 
 The encrypted format is common, but you must build one loader per **OS + CPU + PHP minor + TS/NTS + toolchain/ABI**. A Linux `.so` does not work on macOS or Windows. The binary is generic: it contains no keys, and the same module serves any identity file.
 
@@ -236,8 +238,8 @@ Check dependencies and ABI. Do not deliver `.pdb`, `.obj`, identity files (`iden
 
 `.github/workflows/checks.yml` defines:
 
-- Linux/macOS: PHP 8.2–8.5, native NTS build and tests on the selected runner.
-- Windows x64: PHP 8.2–8.5, NTS and TS, official builder and external PHP tests.
+- Linux/macOS: PHP 8.2–8.6, native NTS build and tests on the selected runner.
+- Windows x64: PHP 8.2–8.6, NTS and TS, official builder and external PHP tests.
 - `DEMO-*` artifacts, with public deterministic identities, not production.
 
 The workflow is ready to be run in a repository, but **it has not been run remotely from this release**. Its future results must be reviewed before changing the support matrix. The pinned actions also download tools/dependencies: review that supply chain, not just their names.

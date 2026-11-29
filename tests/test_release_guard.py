@@ -800,3 +800,48 @@ def test_loader_version_is_defined_once_and_is_the_newest_release():
     newest = re.search(r"^## ([0-9]+\.[0-9]+\.[0-9]+)\b", changelog, re.M)
     assert newest and newest.group(1) == version, (version, newest and newest.group(1))
 
+
+
+BSD_HEADER = """/*
+  +----------------------------------------------------------------------+
+  | Envelock header: (c) The PHP Group, PHP License 3.01 (not upstream)  |
+  +----------------------------------------------------------------------+
+*/
+/*
+   +----------------------------------------------------------------------+
+   | Zend OPcache                                                         |
+   +----------------------------------------------------------------------+
+   | Copyright \u00a9 The PHP Group and Contributors.                          |
+   +----------------------------------------------------------------------+
+   | SPDX-License-Identifier: BSD-3-Clause                                |
+   +----------------------------------------------------------------------+
+   | Authors: Someone <{address}>                                    |
+   +----------------------------------------------------------------------+
+*/
+
+int main(void) {{ return 0; }}
+"""
+
+
+def test_vendored_php86_bsd_header_keeps_its_authors(tmp_path):
+    """PHP 8.6 relicensed php-src under the Modified BSD License: its OPcache header keeps the
+    authors' addresses too (audit 2026-11-29: the 8.6 layer failed the guard and CI)."""
+    vendored = tmp_path / "extension" / "opcache" / "php86"
+    vendored.mkdir(parents=True)
+    address = "author" + chr(64) + "php.net"
+    (vendored / "envelock_persist.c").write_text(BSD_HEADER.format(address=address), encoding="utf-8")
+    result = guard(tmp_path)
+    assert result.returncode == 0, result.stdout
+
+
+def test_licence_words_outside_the_upstream_block_do_not_count(tmp_path):
+    """The markers must be inside the Zend OPcache block: the licence named in Envelock's own
+    header above it no longer satisfies the check."""
+    vendored = tmp_path / "extension" / "opcache" / "php86"
+    vendored.mkdir(parents=True)
+    address = "author" + chr(64) + "php.net"
+    text = BSD_HEADER.format(address=address).replace("SPDX-License-Identifier: BSD-3-Clause",
+                                                      "No licence notice here                 ")
+    (vendored / "envelock_persist.c").write_text(text, encoding="utf-8")
+    result = guard(tmp_path)
+    assert result.returncode == 1 and "real email address" in result.stdout

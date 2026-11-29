@@ -1,5 +1,7 @@
 # Verification (v2 format)
 
+**English** · [Español](es/VERIFICACION.md)
+
 > **Current checkout, November 2026:** the matrix below is a historical record, not a fresh
 > cross-platform validation. The complete distribution ships, under `prebuilt/` (all in
 > `prebuilt/SHA256SUMS`), the five Linux loaders, the eight Windows loaders, the Linux and Windows

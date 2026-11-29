@@ -19,9 +19,19 @@ php_ver="$(php -r 'echo PHP_VERSION;')"
 ossl="OpenSSL $(pkg-config --modversion libcrypto)"
 php_ossl="$(php -r 'echo OPENSSL_VERSION_TEXT;' 2>/dev/null || echo 'none (PHP without ext/openssl)')"
 
-echo "[1/7] ruff";      ruff check --output-format json encoder gui tests scripts/demo_material.py scripts/check_release.py scripts/bench.py scripts/fpm_smoke.py > "$out/ruff.json" 2>/dev/null || true
-echo "[2/7] bandit";    bandit -q -f json -r encoder gui scripts/demo_material.py scripts/check_release.py scripts/bench.py scripts/fpm_smoke.py > "$out/bandit.json" 2>/dev/null || true
-echo "[3/7] pip-audit"; pip-audit --require-hashes -r requirements.lock -f json > "$out/dependencies.json" 2>/dev/null || true
+# Every tool must be there and must write a report: a missing tool used to leave an empty file that was
+# then published as evidence (audit 2026-11-29). They still exit non-zero on findings, which the
+# reports record, so their exit status is not the test; an empty or missing report is.
+for tool in ruff bandit pip-audit clang php pkg-config; do
+  command -v "$tool" >/dev/null || { echo "regen-reports: $tool is not installed" >&2; exit 1; }
+done
+nonempty() { [ -s "$1" ] || { echo "regen-reports: $1 is empty" >&2; exit 1; }; }
+echo "[1/7] ruff";      ruff check --output-format json encoder gui tests scripts > "$out/ruff.json" || true
+nonempty "$out/ruff.json"
+echo "[2/7] bandit";    bandit -q -f json -r encoder gui scripts > "$out/bandit.json" || true
+nonempty "$out/bandit.json"
+echo "[3/7] pip-audit"; pip-audit --require-hashes -r requirements.lock -f json > "$out/dependencies.json" || true
+nonempty "$out/dependencies.json"
 echo "[4/7] clang analyzer"
 clang --analyze -Xanalyzer -analyzer-output=text extension/envelock_crypto.c \
   $(pkg-config --cflags libcrypto) > "$out/clang-crypto.txt" 2>&1 || true

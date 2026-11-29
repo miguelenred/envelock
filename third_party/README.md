@@ -1,5 +1,7 @@
 # Third-party source code
 
+**English** · [Español](../docs/es/THIRD-PARTY.md)
+
 Envelock ships the source code of every external library it uses and of CPython, so the project
 can be audited and rebuilt without downloading anything. (The libraries compiled into the portable
 Python — OpenSSL 3.5, SQLite, Tcl/Tk… — are referenced, not copied: see

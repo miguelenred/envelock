@@ -483,30 +483,32 @@ def _read_store(identity: Path) -> bytes | None:
 
 def identity_add_recipient(identity: Path, recipient: Path, recipient_password: bytes | None,
                            owner: Path, owner_password: bytes | None) -> None:
+    existing = _read_store(identity)
     data = a.add_recipient_to_store(
-        _read_store(identity),
+        existing,
         _read_config(Path(recipient), "envelock-recipient", recipient_password),
         _read_config(Path(owner), "envelock-owner", owner_password),
     )
-    a.write_store(Path(identity), data)
+    a.write_store(Path(identity), data, existing)
 
 
 def identity_remove_recipient(identity: Path, recipient: Path) -> None:
-    data = a.remove_recipient(_require_store(identity),
-                              recipient_public_descriptor(recipient)["x25519_public"])
-    a.write_store(Path(identity), data)
+    existing = _require_store(identity)
+    data = a.remove_recipient(existing, recipient_public_descriptor(recipient)["x25519_public"])
+    a.write_store(Path(identity), data, existing)
 
 
 def identity_set_developer(identity: Path, developer: Path, remove_recovery: bool = False) -> None:
-    data = a.set_developer(_require_store(identity),
-                           a.read_config(Path(developer), "envelock-developer-public"),
+    existing = _require_store(identity)
+    data = a.set_developer(existing, a.read_config(Path(developer), "envelock-developer-public"),
                            remove_recovery)
-    a.write_store(Path(identity), data)
+    a.write_store(Path(identity), data, existing)
 
 
 def identity_remove_developer(identity: Path, developer_id: str) -> None:
-    data = a.remove_developer(_require_store(identity), developer_id.strip())
-    a.write_store(Path(identity), data)
+    existing = _require_store(identity)
+    data = a.remove_developer(existing, developer_id.strip())
+    a.write_store(Path(identity), data, existing)
 
 
 def identity_set_minimum(identity: Path, package: Path | None = None,
@@ -517,15 +519,14 @@ def identity_set_minimum(identity: Path, package: Path | None = None,
     if package is not None:
         # ENV-09: take project/serial from the SIGNED header verified against the identity's
         # trusted developers, not from the unsigned envelock-package.json.
-        header, signer = a.verified_header_and_signer(
-            a.first_protected_file(Path(package)), a.identity_signers(store))
+        header, signer = a.package_release_header(Path(package), store)
         project, serial = str(uuid.UUID(bytes=header["project"])), header["serial"]
         # ENV-AUD-14: bind the minimum to the developer that signed the package.
         developer_pub = a.developer_primary_for_signer(store, signer)
     elif project is None or serial is None:
         raise ValueError("Give a package folder, or a project and a serial")
     data = a.set_minimum(store, project, int(serial), developer_pub, allow_downgrade=allow_downgrade)
-    a.write_store(Path(identity), data)
+    a.write_store(Path(identity), data, store)
     return project, int(serial)
 
 

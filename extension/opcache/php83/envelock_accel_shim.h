@@ -243,8 +243,9 @@ void envelock_accel_error(int level, const char *format, ...);
 #define ACCEL_LOG_DEBUG   6
 
 /* Process-local script bookkeeping. OPcache keeps restored file-cache scripts in a per-process
- * map so a second request does not deserialize them again; Envelock keeps the same idea in the
- * per-worker cache of objective O9, with the mapping keyed by the blob's SHA-256. */
+ * map so a second request does not deserialize them again. Envelock does NOT (objective O9, a
+ * per-worker cache of images, was dropped: it would keep decrypted code between requests); this
+ * type is unused and kept only so the shim stays a faithful subset of OPcache's. */
 typedef struct _envelock_script_entry {
     envelock_persistent_script *script;
     void *region;      /* mapping that owns script->mem; never freed while cached */
