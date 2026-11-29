@@ -1,5 +1,5 @@
 {
-  "generated": "2026-11-29T18:38:45Z",
+  "generated": "2026-11-29T20:08:03Z",
   "format": "ENVLK02",
   "identity": "ENVLKID4",
   "environment": {
@@ -14,7 +14,7 @@
     "CMakeLists.txt": "sha256:95b648548c56440a521ece18f189d23d9e36ca2b5f44701f2574b7ad752237a4",
     "Dockerfile": "sha256:6e11a81c3cdea131253a4d389f0d3505df5e9a6af56f6b5ec7468136e899df47",
     "docker/envelock-entrypoint": "sha256:af8b0ad463e48c52a5ee21bafe5cbdad47af3784a9654c90298baf5d41f3f271",
-    "encoder/envelock.py": "sha256:abd4c11e51dce86c5b891835c6f94224a82d86552cf328a69b6645e2fedbba82",
+    "encoder/envelock.py": "sha256:673781bb76bc8ad591a47ac03eb503b6f7462d46e68351a16f451a20901212e5",
     "encoder/virtualize.php": "sha256:44d2fbe597e813458ba601b928a61ebb2c87e98f550da50eeec80b6005261b31",
     "extension/config.m4": "sha256:fe7bcf26af625cd0973434253f739693bfecc1fd9bcbd3edd96793f290bba91d",
     "extension/config.w32": "sha256:2a0aaa46c12f0ecbab543a9b26b1ac3fc3d73b5b03466a20724eab6e3ecbe2c8",
@@ -111,7 +111,7 @@
     "tests/test_encoder.py": "sha256:ac5e14f4241ec2ce1e3d0239ec05a559e4139c8f5ce3d3cc44573ddc5721bb75",
     "tests/test_encoder_audit.py": "sha256:4e78d46b765aea7af05849e50c927ca267c07223199c3f574162f5a2c1adfce6",
     "tests/test_frameworks.py": "sha256:4c84ced6cd65a580d51e7171e30298dc3d135ee85ad76fdae7400b1c9e83524a",
-    "tests/test_gui_actions.py": "sha256:851092a50de3b6748748f7fae54c32ac47f478bf91ab64429a07f0451ed0d186",
+    "tests/test_gui_actions.py": "sha256:14a3168b9123a9220951d8c1c07fbdf8882f1dafa552181a58341f962736acf9",
     "tests/test_gui_smoke.py": "sha256:4846f8a63b6fbb91d42fb1a2b89ac70402769ea11969b1c23d97e9a9e8205977",
     "tests/test_hardening.py": "sha256:e695a185b5c5236ce3e2cacf9d18286870321dd98ab8dafcde4e38cab839f77a",
     "tests/test_keys_cli.py": "sha256:688fc075346f2077a741f7d094e96047576940ed63eb13362e0dc4fdc67dadea",
@@ -120,7 +120,7 @@
     "tests/test_pie_packaging.py": "sha256:482345c0f19c8d88d198c5546a0feab5b04d06d21028080bb03d320bb0d1f108",
     "tests/test_prebuilt.py": "sha256:beb4e958f5917be1bf3545b6c298bddc96db333df6edfa78574d2704c6e7df98",
     "tests/test_release_guard.py": "sha256:594ced8faf7b9be4a1377e37234eefaab7a73e8fe66362f1d794de02d21d45f2",
-    "tests/test_store.py": "sha256:46d68c1f8018850d9f4f31653db1a157ae7d1e0e542ff135975aa2d83fcb09ce",
+    "tests/test_store.py": "sha256:bdf9a568f0e096a168395694476519d99486fe15f1b5e08cf42e8c417efec6b5",
     "tests/test_tooling_build_scripts.py": "sha256:88eb470d4b77e732cb6cb369c81192203650f40b2e32879b2c4b3a66416e7ef1",
     "tests/test_tooling_launchers.py": "sha256:b9af7674f72bf341eab18ab6c3f9ce85864c960e9f6ac7ad817b37ddcbf7237d",
     "tests/test_transform.py": "sha256:6e0f667804ccdcba1ee8f51f268bb8db967a997af7ae3dca23b28594538c608d",

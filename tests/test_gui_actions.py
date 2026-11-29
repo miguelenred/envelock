@@ -713,6 +713,8 @@ def test_gui_builder_falls_back_to_hashed_requirements_when_wheels_are_absent(tm
         assert "pyinstaller-" in calls and "pyinstaller==" not in calls     # never an unhashed PyInstaller
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX build script; on Windows 'bash' may be WSL's, "
+                                            "which cannot open a Windows path")
 def test_gui_builder_refuses_pyinstaller_without_its_hash_lock(tmp_path):
     """Audit 2026-11-29: a missing lock used to fall back to an unchecked PyInstaller install."""
     root = tmp_path / "project"

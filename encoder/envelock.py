@@ -8473,7 +8473,8 @@ def _store_command(args) -> int:
 
 
 def _add_store_parsers(sub, pack_parser) -> None:
-    store_help = ("Per-user SQLite store (default: %LOCALAPPDATA%\\Envelock\\store.sqlite, or "
+    # argparse formats help text with %, so a literal one is written %% ("store --help" crashed).
+    store_help = ("Per-user SQLite store (default: %%LOCALAPPDATA%%\\Envelock\\store.sqlite, or "
                   "~/.local/share/Envelock/store.sqlite; ENVELOCK_STORE overrides)")
     s = sub.add_parser("store", help="The per-user store: keys, master password, backups")
     s.add_argument("--store", type=Path, default=None, help=store_help)

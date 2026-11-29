@@ -612,3 +612,36 @@ def test_cli_project_pack_says_what_pack_says(cli, tmp_path, source):
     r = cli("project", "pack", "Demo")
     assert r.returncode == 0, r.stderr
     assert "Note: --sealed refuses plain PHP" in r.stderr and "Tip: for third-party" in r.stderr
+
+
+def test_every_command_help_renders(monkeypatch):
+    """Release check 2026-11-29: "store --help" and "project --help" crashed, because a help text held
+    a bare % (%LOCALAPPDATA%) that argparse reads as a format. Renders the help of the real parser and
+    of every command and subcommand under it."""
+    import argparse
+
+    class Captured(Exception):
+        pass
+
+    def capture(self, *args, **kwargs):
+        raise Captured(self)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", capture)
+    monkeypatch.setattr(sys, "argv", ["envelock"])
+    umask = os.umask(0o077)                  # main() sets the umask; give the test's back afterwards
+    try:
+        with pytest.raises(Captured) as caught:
+            a.main()
+    finally:
+        os.umask(umask)
+    seen, todo = [], [("envelock", caught.value.args[0])]
+    while todo:
+        name, parser = todo.pop()
+        assert parser.format_help().startswith("usage:"), name
+        seen.append(name)
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                todo.extend((f"{name} {sub}", child) for sub, child in action.choices.items())
+    assert {"envelock store", "envelock project", "envelock store backup", "envelock project pack",
+            "envelock pack"} <= set(seen)
+    assert len(seen) > 40, seen
