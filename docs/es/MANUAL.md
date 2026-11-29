@@ -72,14 +72,14 @@ Encrypted and signed files ------------------> application installation
 ### Máquina del owner
 
 - Python 3.10+ y los paquetes fijados por hash de `requirements.lock` (sección 4). Esta copia del repositorio no incluye Python portable ni lotes de wheels para instalar sin conexión.
-- Para compilar: las herramientas y cabeceras del PHP de destino, un compilador de C y OpenSSL 3.x.
+- Para compilar: las herramientas y cabeceras del PHP de destino, un compilador de C y OpenSSL 3.x (en Windows, el de la compilación de PHP: 4.x para PHP 8.6).
 - Un código fuente original y un árbol de entrada de confianza, sin modificaciones concurrentes.
 - Una carpeta de trabajo y una carpeta padre de destino privadas, no compartidas con usuarios hostiles.
 
 ### Servidor del cliente
 
 - PHP 8.2, 8.3, 8.4, 8.5 u 8.6 con un loader de la misma ABI, arquitectura y TS/NTS.
-- Las dependencias nativas del binario: en Windows solo lo que ya incluye la compilación oficial de PHP (`libcrypto-3-x64.dll` y el runtime de Visual C++); en Linux solo glibc 2.28 o posterior para los loaders precompilados (OpenSSL va enlazado en ellos); un loader que compiles tú mismo usa el OpenSSL 3 del sistema. Lista exacta, tabla por sistema y comandos de instalación: [HOSTING.md](HOSTING.md) §2.
+- Las dependencias nativas del binario: en Windows solo lo que ya incluye la compilación oficial de PHP (`libcrypto-3-x64.dll`, o `libcrypto-4-x64.dll` con PHP 8.6, y el runtime de Visual C++); en Linux solo glibc 2.28 o posterior para los loaders precompilados (OpenSSL va enlazado en ellos); un loader que compiles tú mismo usa el OpenSSL 3 del sistema. Lista exacta, tabla por sistema y comandos de instalación: [HOSTING.md](HOSTING.md) §2.
 - Permiso para cargar extensiones de PHP y para editar el `php.ini` que se lee al arrancar. Un cliente de hosting compartido no puede hacer ninguna de las dos cosas: tiene que hacerlo el proveedor ([HOSTING.md](HOSTING.md) §4.3).
 - OPcache: desactivado (en `php.ini`, o solo para el sitio protegido por directorio, vhost o pool de FPM — los loaders compilados a partir del 2026-11-11 lo aceptan; los anteriores lo rechazaban), o activado si lo permites explícitamente (`envelock.allow_opcache=1` + `opcache.blacklist_filename` sobre el árbol protegido). La precarga (preloading) y `opcache.file_cache`, desactivados. Ni ionCube Loader ni SourceGuardian en el mismo PHP ([HOSTING.md](HOSTING.md) §3.3–3.4).
 - Para comprobar un servidor antes de instalar nada: `scripts/envelock-preflight.php` ([HOSTING.md](HOSTING.md) §1).
@@ -470,7 +470,7 @@ php --ini
 php -i | Select-String 'PHP API|Thread Safety|extension_dir'
 ```
 
-Copia `php_envelock.dll` a una carpeta privada en la que no puedan escribir usuarios que no son de confianza. Solo necesita lo que ya incluye la compilación oficial de PHP — `php8.dll`/`php8ts.dll`, `libcrypto-3-x64.dll` (en la carpeta de PHP) y el runtime de Visual C++ que usa el propio PHP —, así que si PHP arranca, las dependencias de la DLL están ahí; con Apache y PHP como módulo, la carpeta de PHP debe estar en la ruta de búsqueda de DLL, igual que para la propia extensión `openssl` de PHP ([HOSTING.md](HOSTING.md) §2.1, con el enlace de descarga del runtime de Visual C++).
+Copia `php_envelock.dll` a una carpeta privada en la que no puedan escribir usuarios que no son de confianza. Solo necesita lo que ya incluye la compilación oficial de PHP — `php8.dll`/`php8ts.dll`, `libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` con PHP 8.6; en la carpeta de PHP) y el runtime de Visual C++ que usa el propio PHP —, así que si PHP arranca, las dependencias de la DLL están ahí; con Apache y PHP como módulo, la carpeta de PHP debe estar en la ruta de búsqueda de DLL, igual que para la propia extensión `openssl` de PHP ([HOSTING.md](HOSTING.md) §2.1, con el enlace de descarga del runtime de Visual C++).
 
 ```ini
 extension=C:\private\php_envelock.dll

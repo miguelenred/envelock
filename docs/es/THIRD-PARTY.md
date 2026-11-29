@@ -15,7 +15,7 @@ del Python portátil —OpenSSL 3.5, SQLite, Tcl/Tk…— se referencian, no se 
 | `cffi-2.1.1/` | Interfaz de funciones externas en C para Python (incluye libffi para Windows) | cryptography | MIT-0 (libffi: MIT) |
 | `pycparser-3.11/`, `pycparser-3.12/` | Parser de C usado por cffi (3.11 para Python 3.10, 3.12 para 3.11+) | cffi | BSD-3-Clause |
 | `typing_extensions-4.16.0/` | adaptaciones de funcionalidades de typing para versiones anteriores (solo se necesitan en Python 3.10) | cryptography | PSF-2.0 |
-| `openssl-4.0.3/` | OpenSSL, la versión incluida en las compilaciones oficiales de cryptography 50.0.2 | cryptography (estático). No es el del loader: los loaders de Linux y macOS llevan dentro OpenSSL 3.5.9, compilado desde su tarball oficial (SHA-256 comprobado), y las DLL de Windows usan el `libcrypto-3-x64.dll` del propio PHP | Apache-2.0 |
+| `openssl-4.0.3/` | OpenSSL, la versión incluida en las compilaciones oficiales de cryptography 50.0.2 | cryptography (estático). No es el del loader: los loaders de Linux y macOS llevan dentro OpenSSL 3.5.9, compilado desde su tarball oficial (SHA-256 comprobado), y las DLL de Windows usan el `libcrypto-3-x64.dll` del propio PHP (`libcrypto-4-x64.dll` con PHP 8.6) | Apache-2.0 |
 | `cpython-3.13.15/` | CPython, el intérprete del Python portátil de `prebuilt/python/` (sus bibliotecas incluidas: consulta [prebuilt/README.md](PREBUILT.md#python-portátil-python)) | Python portátil | PSF-2.0 |
 | `php-parser/` | Parser de AST de PHP (nikic/php-parser, serie v5) para el ofuscador de nombres/flujo del encoder | encoder (al empaquetar, objetivo O6) | BSD-3-Clause |
 

@@ -72,14 +72,14 @@ Encrypted and signed files ------------------> application installation
 ### Owner's machine
 
 - Python 3.10+ and the hash-locked packages from `requirements.lock` (section 4). This checkout does not include portable Python or offline wheel bundles.
-- To build: tools and headers of the target PHP, a C compiler, and OpenSSL 3.x.
+- To build: tools and headers of the target PHP, a C compiler, and OpenSSL 3.x (on Windows, the one PHP is built with: 4.x for PHP 8.6).
 - A trusted original source and input tree, with no concurrent modifications.
 - A private working folder and destination parent, not shared with hostile users.
 
 ### Client's server
 
 - PHP 8.2, 8.3, 8.4, 8.5 or 8.6 with a loader of the same ABI, architecture, and TS/NTS.
-- The binary's native dependencies: on Windows only what the official PHP build already ships (`libcrypto-3-x64.dll` and the Visual C++ runtime); on Linux only glibc 2.28 or newer for the prebuilt loaders (OpenSSL is linked into them); a loader you build yourself uses the system's OpenSSL 3. Exact list, per-system table and install commands: [HOSTING.md](HOSTING.md) §2.
+- The binary's native dependencies: on Windows only what the official PHP build already ships (`libcrypto-3-x64.dll`, or `libcrypto-4-x64.dll` for PHP 8.6, and the Visual C++ runtime); on Linux only glibc 2.28 or newer for the prebuilt loaders (OpenSSL is linked into them); a loader you build yourself uses the system's OpenSSL 3. Exact list, per-system table and install commands: [HOSTING.md](HOSTING.md) §2.
 - Permission to load PHP extensions and to edit the `php.ini` read at startup. A shared-hosting customer cannot do either: the provider has to ([HOSTING.md](HOSTING.md) §4.3).
 - OPcache: off (in `php.ini`, or just for the protected site per directory, vhost or FPM pool — loaders built from 2026-11-11 on accept that; earlier ones refused it), or on with the opt-in (`envelock.allow_opcache=1` + `opcache.blacklist_filename` on the protected tree). Preloading and `opcache.file_cache` off. No ionCube Loader or SourceGuardian in the same PHP ([HOSTING.md](HOSTING.md) §3.3–3.4).
 - To check a server before installing anything: `scripts/envelock-preflight.php` ([HOSTING.md](HOSTING.md) §1).
@@ -470,7 +470,7 @@ php --ini
 php -i | Select-String 'PHP API|Thread Safety|extension_dir'
 ```
 
-Copy `php_envelock.dll` to a private folder that untrusted users cannot write. It needs only what the official PHP build already ships — `php8.dll`/`php8ts.dll`, `libcrypto-3-x64.dll` (in PHP's folder) and the Visual C++ runtime PHP itself uses — so if PHP starts, the DLL's dependencies are there; under Apache with PHP as a module, PHP's folder must be on the DLL search path, as for PHP's own `openssl` extension ([HOSTING.md](HOSTING.md) §2.1, with the download link for the Visual C++ runtime).
+Copy `php_envelock.dll` to a private folder that untrusted users cannot write. It needs only what the official PHP build already ships — `php8.dll`/`php8ts.dll`, `libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` for PHP 8.6; in PHP's folder) and the Visual C++ runtime PHP itself uses — so if PHP starts, the DLL's dependencies are there; under Apache with PHP as a module, PHP's folder must be on the DLL search path, as for PHP's own `openssl` extension ([HOSTING.md](HOSTING.md) §2.1, with the download link for the Visual C++ runtime).
 
 ```ini
 extension=C:\private\php_envelock.dll

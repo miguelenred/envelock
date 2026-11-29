@@ -58,7 +58,7 @@ packages.
 
 | System | Loader (server) | Encoder (command line) | Assistant (window) |
 |---|---|---|---|
-| **Windows 10/11, Server 2016+, x64** | Prebuilt DLL. Needs only what the official PHP already has: its `libcrypto-3-x64.dll` and the Visual C++ runtime. **Nothing to install.** | Portable Python included (complete distribution). **Nothing to install.** | Prebuilt `.exe`, self-contained (Python, Tk and the Visual C++ runtime inside). **Nothing to install.** |
+| **Windows 10/11, Server 2016+, x64** | Prebuilt DLL. Needs only what the official PHP already has: its `libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` for PHP 8.6) and the Visual C++ runtime. **Nothing to install.** | Portable Python included (complete distribution). **Nothing to install.** | Prebuilt `.exe`, self-contained (Python, Tk and the Visual C++ runtime inside). **Nothing to install.** |
 | **Linux x86-64, glibc 2.28+** (Ubuntu 20.04+, Debian 11+, RHEL/Alma/Rocky/CloudLinux 8+, Amazon Linux 2023) | Prebuilt portable `.so`: needs only glibc (part of the system); OpenSSL is inside. **Nothing to install.** | Portable Python included (glibc 2.28+). **Nothing to install.** | Prebuilt executable: needs glibc 2.28+, `libxcb.so.1` (on any X11/XWayland desktop) and a graphical desktop; everything else is inside. |
 | **Linux ARM64, glibc 2.28+** | No prebuilt loader: build it on the server (below). Not tested. | Portable Python included. | Run it from source with the portable Python (Tkinter included). |
 | **Alpine and other musl Linux** | No prebuilt loader: build it on the server (below). Not tested. | Install Python 3.10+ and the locked requirements. | Run it from source (needs Python's Tkinter). |
@@ -94,20 +94,18 @@ The details per platform follow.
 
 ### 2.1 Windows x64
 
-Measured in the eight PHP 8.2–8.5 DLLs (`prebuilt/loader/windows-x64/`); the PHP 8.6 DLLs added in
-1.2.0 have the same requirements (the official PHP 8.6 build, with its own `libcrypto-3-x64.dll`, and
-the Visual C++ runtime):
+Measured in the import table of each of the ten DLLs of 1.2.0 (`prebuilt/loader/windows-x64/`):
 
 | Library | What it is | Where it comes from |
 |---|---|---|
 | `php8.dll` / `php8ts.dll` | PHP itself | The PHP installation. |
-| `libcrypto-3-x64.dll` | OpenSSL 3 (encryption) | **Shipped in the folder of every official PHP for Windows build** (measured: 8.2.35, 8.3.36 and 8.4.27 carry OpenSSL 3.0.22, 8.5.12 carries 3.5.9). Any OpenSSL 3.x works. |
+| `libcrypto-3-x64.dll` (PHP 8.2–8.5), `libcrypto-4-x64.dll` (PHP 8.6) | OpenSSL (encryption) | **Shipped in the folder of every official PHP for Windows build** (measured: 8.2.35, 8.3.36 and 8.4.27 carry OpenSSL 3.0.22, 8.5.12 carries 3.5.9; 8.6.0 carries OpenSSL 4 as `libcrypto-4-x64.dll`, which the 8.6 DLLs, built against 4.0.3, import). Any OpenSSL 3.x works for 8.2–8.5, any 4.x for 8.6. |
 | `VCRUNTIME140.dll`, `api-ms-win-crt-*.dll` | Microsoft Visual C++ runtime | The same runtime PHP itself needs. The `api-ms-win-crt-*` part (Universal CRT) is part of Windows 10/11 and Windows Server 2016+. |
 | `KERNEL32.dll`, `ADVAPI32.dll` | Windows | Always present. |
 
 **Nothing to install beyond what PHP already needs.** If `php.exe` starts, everything the DLL
 needs is there, with one exception: Apache loading PHP as a module (`php8apache2_4.dll`) looks for
-`libcrypto-3-x64.dll` on the DLL search path, not in PHP's folder. If PHP's own `openssl`
+`libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` for PHP 8.6) on the DLL search path, not in PHP's folder. If PHP's own `openssl`
 extension works in that Apache, Envelock will too; if Apache says the module "could not be found",
 add PHP's folder to the system `PATH` (or `LoadFile "C:/php/libcrypto-3-x64.dll"` before
 `LoadModule php_module` in `httpd.conf`) and restart Apache.

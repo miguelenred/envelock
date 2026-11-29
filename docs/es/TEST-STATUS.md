@@ -2,11 +2,48 @@
 
 [English](../../TEST-STATUS.md) · **Español** (traducción; si hay diferencias, prevalece el original en inglés)
 
-Instantánea de qué es, en este ZIP completo, código fuente actual de la 1.1.1 + recién compilado, y qué tiene
+Instantánea de qué es, en este ZIP completo, código fuente actual de la 1.2.0 + recién compilado, y qué tiene
 que regenerarse todavía en la CI o en la plataforma de destino. El **código fuente** del repositorio es siempre la
 referencia; los binarios de `prebuilt/` son una comodidad y se pueden reproducir con `docs/BUILDING.md`.
 
-Fecha: 2026-11-19 (código fuente de la 1.1.1 y sus loaders, compilados y probados; los registros de abajo se conservan como historial).
+Fecha: 2026-11-30 (código fuente de la 1.2.0 y sus binarios, compilados y probados; los registros más antiguos de abajo se conservan como historial).
+
+## 1.2.0: compilaciones de la versión y comprobaciones (2026-11-29/30)
+
+El código fuente de la 1.2.0 (tag `1.2.0`, commit `3796216`) y sus binarios. Los loaders y el asistente
+para macOS los compiló, probó y atestó `release.yml` en los runners de GitHub; los asistentes de Linux y
+Windows se compilaron aquí a partir del mismo commit.
+
+| Dónde | Batería | Resultado |
+|---|---|---|
+| Ejecución 46318816852 de `release.yml` en GitHub (tag `1.2.0`), job `linux` ×6: contenedor AlmaLinux 8.10, PHP 8.2.36, 8.3.37, 8.4.28 (NTS y ZTS), 8.5.13, 8.6.0 | `tests/test_native.py` contra cada loader compilado (identidad desechable) | 988 superados, 54 omitidos y 0 fallidos en cada uno |
+| La misma ejecución, job `macos` ×5: `macos-15`, PHP 8.2–8.6 NTS | lo mismo | 983 superados, 59 omitidos y 0 fallidos en cada uno |
+| La misma ejecución, job `windows` ×10: `windows-2022` (VS16/VS17) para 8.2–8.5, `windows-2025` (VS18) para 8.6, NTS y TS | `build-windows.ps1` y después `tests/test_native.py` contra cada DLL | 966 superados, 76 omitidos y 0 fallidos en cada una |
+| La misma ejecución, jobs `assistant-macos` y `package` | la app de macOS compilada y arrancada con `--selftest`; `check_release.py --require-complete`; 21 loaders preparados, versión comprobada, recursos de PIE empaquetados y atestados | todo en verde (24 de 24 jobs) |
+| Windows 11, los ficheros de la ejecución | `gh attestation verify --signer-workflow …/release.yml --source-ref refs/tags/1.2.0 --deny-self-hosted-runners` sobre los 21 loaders, los 21 recursos de PIE y la app de macOS; los dos `SHA256SUMS` | 43 de 43 verificadas; todos los hashes coinciden |
+| Lo mismo, los seis loaders de Linux (`objdump`, `nm`) | dependencias, símbolos de glibc, exportaciones, versión y rutas que contienen | solo `libc`, `libdl`, `libpthread` (ZTS: también el cargador dinámico); como mucho GLIBC_2.25; solo exportan `get_module`; solo "1.2.0 / offline"; ninguna ruta de compilación |
+| Lo mismo, las diez DLL de Windows (cabecera PE y tabla de importaciones) | importaciones, opciones de seguridad, exportaciones, versión y rutas que contienen | `php8.dll`/`php8ts.dll`, `libcrypto-3-x64.dll` (8.2–8.5) o `libcrypto-4-x64.dll` (8.6, como la que traen los zip oficiales de PHP 8.6.0), el runtime de Visual C++, `KERNEL32`, `ADVAPI32`; DYNAMICBASE, HIGHENTROPYVA, NXCOMPAT y CFG en las diez; solo exportan `get_module`; solo "1.2.0 / offline"; ninguna ruta de compilación |
+| Ejecución 46317107430 de `checks.yml` en GitHub sobre `main` (el mismo commit) | análisis estático, fuzzing (núcleo criptográfico y deserializador de bytecode con ASan/UBSan), Linux y macOS PHP 8.2–8.6, Linux ARM64 8.3/8.4, PHP-FPM, Windows 8.2–8.6 NTS/TS, Laravel/Symfony, PHP estático, medición de rendimiento | 34 de 34 jobs en verde |
+| AlmaLinux 8 (WSL1), PHP 8.4.27 | `scripts/regen-reports.sh` → `docs/reports/junit-php-8.4.27.xml` | 1892 tests, 0 fallidos, 0 errores, 53 omitidos; ruff, bandit y pip-audit limpios; analizador de clang con 0 diagnósticos; `scripts/check_release.py --require-complete` pasa |
+| AlmaLinux 8, PHP 8.6.0 | `tests/test_bytecode_guard.py` y después `scripts/fuzz_bytecode.py --seconds 600` (tras el arreglo del valor de cadena sin cadena, abajo) | 31 superados, 1 omitido; 47.276 imágenes mutadas, 0 fallos |
+| Windows 11, CPython 3.12 | `tests/test_store.py`, `tests/test_gui_actions.py`, `tests/test_gui_smoke.py` | 103 superados, 2 omitidos (los dos tests del script de compilación POSIX), 0 fallidos |
+| Lo mismo, un almacén desechable | el flujo del almacén del QUICKSTART (claves, `project new --recommend`, `set`, `pack`, exportación, fichero de identidad, contraseña maestra, copia, cambio de contraseña, restauración) tal como está escrito | todos los pasos documentados funcionan; las únicas negativas fueron las esperadas (una etiqueta ya usada, un proyecto que ya estaba en el almacén, una clave todavía en uso) |
+| Windows 11, CPython 3.12.10, PyInstaller 6.22.3 (desde su fichero de bloqueo con hashes) | el asistente de Windows, compilado a partir del commit `3796216`: `--selftest`, `--e2e` con el PHP 8.3 oficial, revisión de cada entrada incluida | superado; 0 de 1594 entradas contienen una ruta de compilación |
+| AlmaLinux 8.10 (WSL1), CPython 3.12.15, PyInstaller 6.22.3 (desde su fichero de bloqueo, entorno virtual nuevo) | el asistente de Linux, el mismo commit: `--selftest` con Xvfb, `--e2e` con PHP 8.4, cada fichero ELF incluido | superado; como mucho GLIBC_2.28 en 67 ficheros ELF; del sistema solo glibc y `libxcb.so.1`; ninguna ruta de compilación |
+| Windows 11 | el paquete de PyPI `envelock` 1.2.0 (wheel y sdist del mismo commit): `twine check`, una instalación limpia, los comandos del README | superado; el encoder instalado es idéntico byte a byte al del commit |
+
+**Encontrado y corregido por estas comprobaciones antes de la publicación** (cada uno con su test de
+regresión cuando es código): el fuzzer del deserializador encontró en PHP 8.6 un valor de cadena cuyo
+puntero a la cadena era nulo (se rechaza en todas las capas de bytecode); la primera ejecución de la
+release encontró que la lista de exportación de macOS rompía el `configure` de PHP (ahora solo se pasa al
+enlazar el módulo) y que el guardián de la release se ejecutaba después de colocar los loaders dentro del
+checkout (ahora se ejecuta antes); la ayuda de `--store` del almacén tenía un `%` sin escapar, así que
+`store --help` y `project --help` fallaban (un test muestra ahora la ayuda de cada comando); y
+`project new --recommend` (y el botón Recomendar del asistente) activaba `--bytecode`, que necesita una
+raíz de despliegue y un loader de empaquetado que solo tiene el usuario, así que el siguiente
+`project pack` rechazaba el proyecto (una recomendación ahora lo deja desactivado y explica cómo
+activarlo). Un test buscaba un fragmento de 3 bytes en datos cifrados y falló una vez por azar en la CI;
+sus fragmentos tienen ahora 5 bytes o más.
 
 ## Aplicaciones reales: CodeIgniter 4 y Magento 2.4 (2026-11-19, runners de GitHub)
 

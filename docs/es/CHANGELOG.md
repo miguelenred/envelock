@@ -20,7 +20,8 @@ release, el empaquetado de assets de PIE (API 20261112; en Windows VS18, Visual 
 identidad desechable) y atesta todos los loaders de la versión; son los assets de PIE de la Release de
 GitHub y el `prebuilt/loader/` de la distribución completa: Linux x86-64 PHP 8.2–8.6 NTS y 8.4 ZTS (6;
 compilaciones portables en AlmaLinux 8.10 con OpenSSL 3.5.9 enlazado dentro), Windows x64 PHP 8.2–8.6 NTS
-y TS (10; 8.6 con VS18, Visual Studio 2026) y, como novedad, macOS en Apple silicon PHP 8.2–8.6 NTS (5;
+y TS (10; 8.6 con VS18, Visual Studio 2026, y OpenSSL 4: usa el `libcrypto-4-x64.dll` del PHP 8.6
+oficial) y, como novedad, macOS en Apple silicon PHP 8.2–8.6 NTS (5;
 macOS 13+, con OpenSSL 3.5.9 enlazado dentro, así que no hace falta el `openssl@3` de Homebrew; asset de
 PIE `arm64-darwin-bsdlibc`). También es nuevo el asistente gráfico como aplicación de macOS,
 `Envelock Assistant.app` (Apple silicon, macOS 13+), compilado con PyInstaller desde su fichero de

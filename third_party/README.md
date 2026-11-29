@@ -15,7 +15,7 @@ Their compiled forms are in [`prebuilt/`](../prebuilt/README.md).
 | `cffi-2.1.1/` | C foreign-function interface for Python (includes libffi for Windows) | cryptography | MIT-0 (libffi: MIT) |
 | `pycparser-3.11/`, `pycparser-3.12/` | C parser used by cffi (3.11 for Python 3.10, 3.12 for 3.11+) | cffi | BSD-3-Clause |
 | `typing_extensions-4.16.0/` | backports of typing features (needed only on Python 3.10) | cryptography | PSF-2.0 |
-| `openssl-4.0.3/` | OpenSSL, the version bundled in the official cryptography 50.0.2 builds | cryptography (static). Not the loader's: the Linux and macOS loaders link OpenSSL 3.5.9 in, built from its release tarball (SHA-256 checked), and the Windows DLLs use PHP's own `libcrypto-3-x64.dll` | Apache-2.0 |
+| `openssl-4.0.3/` | OpenSSL, the version bundled in the official cryptography 50.0.2 builds | cryptography (static). Not the loader's: the Linux and macOS loaders link OpenSSL 3.5.9 in, built from its release tarball (SHA-256 checked), and the Windows DLLs use PHP's own `libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` for PHP 8.6) | Apache-2.0 |
 | `cpython-3.13.15/` | CPython, the interpreter of the portable Python in `prebuilt/python/` (its bundled libraries: see [prebuilt/README.md](../prebuilt/README.md#portable-python-python)) | portable Python | PSF-2.0 |
 | `php-parser/` | PHP AST parser (nikic/php-parser, v5 series) for the encoder's name/flow obfuscator | encoder (pack-time, objective O6) | BSD-3-Clause |
 

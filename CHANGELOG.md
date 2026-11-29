@@ -18,8 +18,8 @@ container images include 8.6. `NOTICE` now records that the bytecode layers deri
 builds, tests (`tests/test_native.py` against each loader, with a throwaway identity) and attests every
 loader of the release; they are the PIE assets of the GitHub Release and the `prebuilt/loader/` of the
 complete distribution: Linux x86-64 PHP 8.2–8.6 NTS and 8.4 ZTS (6; portable builds on AlmaLinux 8.10
-with OpenSSL 3.5.9 linked in), Windows x64 PHP 8.2–8.6 NTS and TS (10; 8.6 with VS18, Visual Studio 2026)
-and, new, macOS on Apple silicon PHP 8.2–8.6 NTS (5; macOS 13+, OpenSSL 3.5.9 linked in, so Homebrew's
+with OpenSSL 3.5.9 linked in), Windows x64 PHP 8.2–8.6 NTS and TS (10; 8.6 with VS18, Visual Studio
+2026, and OpenSSL 4: it uses the official PHP 8.6's `libcrypto-4-x64.dll`) and, new, macOS on Apple silicon PHP 8.2–8.6 NTS (5; macOS 13+, OpenSSL 3.5.9 linked in, so Homebrew's
 `openssl@3` is not needed; PIE asset `arm64-darwin-bsdlibc`). Also new: the graphical assistant as a
 macOS application, `Envelock Assistant.app` (Apple silicon, macOS 13+), built with PyInstaller from its
 hash lock and started once with `--selftest` (Release asset `envelock-assistant-1.2.0-macos-arm64.zip`).
