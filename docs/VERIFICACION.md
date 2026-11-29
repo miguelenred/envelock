@@ -6,7 +6,7 @@
 > cross-platform validation. The complete distribution ships, under `prebuilt/` (all in
 > `prebuilt/SHA256SUMS`), the 21 loaders of 1.2.0 (six Linux x86-64, ten Windows x64, five macOS
 > Apple silicon; each built and run through `tests/test_native.py` by `.github/workflows/release.yml`
-> on GitHub's runners), the Linux, Windows and macOS assistants, the portable Python distributions
+> on GitHub's runners), the Linux and Windows assistants (the macOS one is a Release asset), the portable Python distributions
 > and the wheel bundle; the source-only distribution ships none of them. The macOS loaders and
 > assistant have been tested by CI only, not on a real Mac. See [prebuilt/README.md](../prebuilt/README.md) and the project
 > [roadmap](../ROADMAP-PROTECCION.md) for current, scoped test results and open objectives.

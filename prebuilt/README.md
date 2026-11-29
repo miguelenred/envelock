@@ -2,8 +2,7 @@
 
 **English** · [Español](../docs/es/PREBUILT.md)
 
-Compiled forms of the Envelock loader (Linux, Windows and macOS), of the assistant (Linux, Windows and
-macOS), of the Python libraries the encoder and the assistant use, and a portable Python ready to run
+Compiled forms of the Envelock loader (Linux, Windows and macOS), of the assistant (Linux and Windows), of the Python libraries the encoder and the assistant use, and a portable Python ready to run
 the commands, so nothing has to be compiled, downloaded or installed. Their source code is in this
 repository (`extension/` and [`third_party/`](../third_party/README.md)); how to compile them
 yourself: [docs/BUILDING.md](../docs/BUILDING.md).
@@ -135,7 +134,6 @@ and thread safety (`php -i | findstr /C:"PHP Extension Build"` on Windows,
 |---|---|
 | `assistant/linux-x86_64/envelock-assistant` | Linux x86-64, glibc 2.28+ (measured over everything it bundles), with a desktop session; from the system it needs only glibc and `libxcb.so.1` (present on any X11/XWayland desktop) |
 | `assistant/windows-x64/envelock-assistant.exe` | Windows 10/11 x64 |
-| `assistant/macos-arm64/envelock-assistant-1.2.0-macos-arm64.zip` | macOS 13+ on Apple silicon: `Envelock Assistant.app`, zipped with `ditto` (open the zip in Finder) |
 
 Self-contained (Python, Tkinter and cryptography inside), built with PyInstaller 6.22.3 from
 `gui/envelock-assistant.spec`, PyInstaller itself installed only from its hash lock
@@ -143,7 +141,7 @@ Self-contained (Python, Tkinter and cryptography inside), built with PyInstaller
 (`chmod +x`) if your copy lost the bit; on Windows double-click it; on macOS open the app (it is not
 notarized: the first time, right-click → *Open*, or remove the quarantine flag as in
 [docs/PLATAFORMAS.md](../docs/PLATAFORMAS.md#signing-quarantine-and-the-gatekeeper-exception)). Usage:
-[docs/ASSISTANT.md](../docs/ASSISTANT.md). All three were built on 2026-11-29 from the 1.2.0 source
+[docs/ASSISTANT.md](../docs/ASSISTANT.md). The three (with the macOS app below) were built on 2026-11-29 from the 1.2.0 source
 (commit `3796216`); the encoder, the actions layer and the vendored PHP parser each carries are
 byte-identical to that source.
 
@@ -156,9 +154,10 @@ byte-identical to that source.
   ELF files it needs GLIBC_2.28 at most, and from the system only glibc (`libc`, `libm`, `libdl`,
   `libpthread`, `libutil`, the dynamic loader) and `libxcb.so.1`. It passed `--selftest` (under a virtual
   X display) and `--e2e` with PHP 8.4; no bundled file carries the build folder.
-- **macOS:** built by `release.yml` (job `assistant-macos`, run 46318816852) on GitHub's `macos-15`
-  runners with CPython 3.12 and `MACOSX_DEPLOYMENT_TARGET=13.0`, and started once with `--selftest`
-  there; attested like the loaders. Not signed with a developer identity nor notarized; **tested by CI
+- **macOS** (not in this folder: a GitHub Release asset, `envelock-assistant-1.2.0-macos-arm64.zip`,
+  `Envelock Assistant.app` zipped with `ditto`; open the zip in Finder): built by `release.yml` (job
+  `assistant-macos`, run 46318816852) on GitHub's `macos-15` runners with CPython 3.12 and
+  `MACOSX_DEPLOYMENT_TARGET=13.0`, and started once with `--selftest` there; attested like the loaders. Not signed with a developer identity nor notarized; **tested by CI
   only**.
 
 ## Python libraries (`python-wheels/`)

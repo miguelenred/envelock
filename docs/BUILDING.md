@@ -314,8 +314,8 @@ way on 2026-11-16/17. *Not run:* macOS.
 *Built for 1.2.0:* the macOS application, `Envelock Assistant.app` (Apple silicon, macOS 13+), by the
 `assistant-macos` job of `.github/workflows/release.yml` on a `macos-15` runner, with PyInstaller from its
 hash lock `scripts/pyinstaller-Darwin-arm64.lock`, started there once with `--selftest` and published as
-`envelock-assistant-1.2.0-macos-arm64.zip` (a GitHub Release asset; `prebuilt/assistant/macos-arm64/` in
-the complete distribution). It is not signed with a developer identity nor notarized: open it the first
+`envelock-assistant-1.2.0-macos-arm64.zip`, a GitHub Release asset (the release guard keeps `prebuilt/assistant/`
+to the two single-file executables). It is not signed with a developer identity nor notarized: open it the first
 time with right-click → Open, or remove the quarantine flag with
 `xattr -dr com.apple.quarantine "Envelock Assistant.app"`. Not run on a real Mac by the authors.
 

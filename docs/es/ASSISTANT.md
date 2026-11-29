@@ -12,7 +12,7 @@ Todos los nombres de ficheros y carpetas de abajo son solo ejemplos (los sugiere
 
 | Cómo | Comando |
 |---|---|
-| Ejecutable independiente | Incluido en la distribución completa bajo `prebuilt/assistant/` (Linux x86-64, Windows x64 y macOS en Apple silicon; la app de macOS también es un asset de la Release de GitHub, `envelock-assistant-<version>-macos-arm64.zip`); la distribución solo de código fuente no lo trae, compílalo primero. Ejecuta `envelock-assistant` (Linux) o `envelock-assistant.exe` (Windows), o abre `Envelock Assistant.app` (macOS 13+) |
+| Ejecutable independiente | Incluido en la distribución completa bajo `prebuilt/assistant/` (Linux x86-64, Windows x64); la app de macOS (Apple silicon) es un asset de la Release de GitHub, `envelock-assistant-<version>-macos-arm64.zip`, atestado como los loaders; la distribución solo de código fuente no lo trae, compílalo primero. Ejecuta `envelock-assistant` (Linux) o `envelock-assistant.exe` (Windows), o abre `Envelock Assistant.app` (macOS 13+) |
 | Desde el código fuente | `python gui/envelock_gui.py` (tras instalar el encoder, consulta [MANUAL](MANUAL.md) §4; en Linux también `python3-tk`) |
 | Compilar el ejecutable | `bash scripts/build-gui.sh` (uno por sistema operativo; en macOS compila `dist/Envelock Assistant.app`; Windows se puede compilar bajo Wine, consulta [BUILDING](BUILDING.md) §5) |
 

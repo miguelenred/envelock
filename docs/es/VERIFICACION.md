@@ -6,7 +6,7 @@
 > validación multiplataforma reciente. La distribución completa incluye, bajo `prebuilt/` (todo en
 > `prebuilt/SHA256SUMS`), los 21 loaders de la 1.2.0 (seis de Linux x86-64, diez de Windows x64, cinco
 > de macOS en Apple silicon; cada uno compilado y pasado por `tests/test_native.py` por
-> `.github/workflows/release.yml` en los runners de GitHub), los asistentes de Linux, Windows y macOS,
+> `.github/workflows/release.yml` en los runners de GitHub), los asistentes de Linux y Windows (el de macOS es un asset de la Release),
 > las distribuciones portables de Python y el paquete de wheels; la distribución solo con código fuente
 > no incluye ninguno. Los loaders y el asistente de macOS solo los ha probado la CI, no un Mac real. Consulta [prebuilt/README.md](PREBUILT.md) y la
 > [hoja de ruta](ROADMAP-PROTECCION.md) del proyecto para ver los resultados de tests actuales y

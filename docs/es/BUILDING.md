@@ -332,8 +332,8 @@ incluye), superando `--selftest` bajo una pantalla virtual (Xvfb) y `--e2e` con 
 *Compilado para la 1.2.0:* la aplicación de macOS, `Envelock Assistant.app` (Apple silicon, macOS 13+),
 por el job `assistant-macos` de `.github/workflows/release.yml` en un runner `macos-15`, con PyInstaller
 desde su fichero de bloqueo con hashes `scripts/pyinstaller-Darwin-arm64.lock`, arrancada allí una vez con
-`--selftest` y publicada como `envelock-assistant-1.2.0-macos-arm64.zip` (un asset de la Release de GitHub;
-`prebuilt/assistant/macos-arm64/` en la distribución completa). No está firmada con una identidad de
+`--selftest` y publicada como `envelock-assistant-1.2.0-macos-arm64.zip` (un asset de la Release de GitHub; el
+guardián de la release limita `prebuilt/assistant/` a los dos ejecutables de un solo fichero). No está firmada con una identidad de
 desarrollador ni notarizada: ábrela la primera vez con clic derecho → Abrir, o quita la marca de
 cuarentena con `xattr -dr com.apple.quarantine "Envelock Assistant.app"`. Los autores no la han ejecutado
 en un Mac real.
