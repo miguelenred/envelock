@@ -1,4 +1,6 @@
-# Complete Envelock 1.1.2 manual
+# Complete Envelock 1.2.0 manual
+
+**English** · [Español](es/MANUAL.md)
 
 ## Table of contents
 
@@ -31,12 +33,14 @@ The system does not automatically convert PHP to C, assembly, or Zend-independen
 
 The protection does prevent direct reading of the source in the distributed files and can be an additional barrier for users without control of the environment. If another person must not even access the loader or the files, you must also restrict permissions and separate processes. Encryption is not a substitute for isolation.
 
+Envelock is provided "AS IS", without warranties and without liability for what a malicious party may do to the applications, servers or data it is used with: see the [Disclaimer](../README.md#disclaimer).
+
 ## 2. Architecture and identities
 
 ```text
 OWNER'S PRIVATE MACHINE                        CLIENT'S SERVER
 
-Signing identity (Ed25519)                     PHP 8.2–8.5 + GENERIC loader
+Signing identity (Ed25519)                     PHP 8.2–8.6 + GENERIC loader
   private key: do NOT distribute               identity file (secret):
   public key -> identity file                    x25519_priv + trusted signer
         |                                             |
@@ -74,7 +78,7 @@ Encrypted and signed files ------------------> application installation
 
 ### Client's server
 
-- PHP 8.2, 8.3, 8.4, or 8.5 with a loader of the same ABI, architecture, and TS/NTS.
+- PHP 8.2, 8.3, 8.4, 8.5 or 8.6 with a loader of the same ABI, architecture, and TS/NTS.
 - The binary's native dependencies: on Windows only what the official PHP build already ships (`libcrypto-3-x64.dll` and the Visual C++ runtime); on Linux only glibc 2.28 or newer for the prebuilt loaders (OpenSSL is linked into them); a loader you build yourself uses the system's OpenSSL 3. Exact list, per-system table and install commands: [HOSTING.md](HOSTING.md) §2.
 - Permission to load PHP extensions and to edit the `php.ini` read at startup. A shared-hosting customer cannot do either: the provider has to ([HOSTING.md](HOSTING.md) §4.3).
 - OPcache: off (in `php.ini`, or just for the protected site per directory, vhost or FPM pool — loaders built from 2026-11-11 on accept that; earlier ones refused it), or on with the opt-in (`envelock.allow_opcache=1` + `opcache.blacklist_filename` on the protected tree). Preloading and `opcache.file_cache` off. No ionCube Loader or SourceGuardian in the same PHP ([HOSTING.md](HOSTING.md) §3.3–3.4).
@@ -135,7 +139,7 @@ For a less technical user there is a window-based assistant that does everything
   xvfb-run script -qefc "wine dist/win/envelock-assistant.exe --selftest" /dev/null
   ```
 
-  The executable bundles Python and `cryptography`, so the end user installs nothing. The assistant has tabs for the whole flow: **Encrypt a project**, **Recommend** (suggests protection options for a project), **Keys**, **Server identity**, **Key rotation**, **Licence**, **Inspect** and **Verify**.
+  The executable bundles Python and `cryptography`, so the end user installs nothing. The assistant has tabs for the whole flow: **Projects** and **Store** (your projects, keys, master password and backups, section 7.1), **Encrypt a project**, **Recommend** (suggests protection options for a project), **Keys**, **Server identity**, **Key rotation**, **Licence**, **Inspect** and **Verify**.
 
   *Remove comments* and *Obfuscate local variables* run your own PHP 8 CLI (they use PHP's tokenizer so the code is never misparsed). The assistant runs only a PHP it downloaded itself or one found through the absolute folders in `PATH` (never one in the current folder) and fills the *PHP 8* field; PHP installs in the usual folders (WampServer, XAMPP, Laragon, `C:\php`, Homebrew, `/usr/bin`) are only *listed* for you to pick with *Browse*, because folders such as `C:\php*` can be created by any local user. It checks that PHP before starting and says what is wrong (not found, older than 8, no `tokenizer`). If there is no usable PHP, on Windows it offers to download the official PHP 8 from php.net into a `php` folder next to the assistant — over HTTPS only (a redirect away from HTTPS is refused), with its SHA-256 checked against the same official index, which proves the download is complete and unaltered but is not a signature — and to install Microsoft's Visual C++ runtime if PHP needs it (only if Microsoft's signature is valid); on Linux/macOS it shows the install command. You can also choose a `php.exe` with *Browse*, or untick those two options.
 
@@ -306,6 +310,30 @@ Each protected file carries its relative path inside the package (signed): the l
 
 The destination is reserved exclusively. **Its publication is not an atomic transaction of the deployment:** during the move a partial tree may exist, and an abrupt shutdown can leave it incomplete. Package outside the served directory and deploy only after success and review. `envelock-package.json` is diagnostic information, not a license or a signed global manifest.
 
+### 7.1 Projects and keys in the store (SQLite)
+
+Instead of loose key files and a UUID you note down, you can keep everything in a per-user store: your keys, and each project with its UUID, folders, signing key, server keys, every pack option and its release history. The assistant's **Projects** and **Store** tabs use it, and so do the `store` and `project` commands. It is developer-side only: a server never reads it (it reads `identity.bin`).
+
+- Where: `%LOCALAPPDATA%\Envelock\store.sqlite` on Windows, `~/.local/share/Envelock/store.sqlite` elsewhere; `ENVELOCK_STORE` or `--store` choose another file. It is created with mode `0600` (an owner-only ACL on Windows), and its folder must be yours alone: SQLite writes a journal next to it, which takes the folder's permissions, so a folder other accounts can read or write is refused (one the store creates is made private). Only the commands that add something (a key, a project) create a store; the others say there is none yet.
+- Keys made before import as they are: `envelock.py store import-key owner.enc.json recipient.json cliente-001.pub.json` (owner, recipient, public key or developer descriptor; encrypted files ask their password). A package packed before becomes a project with its UUID and the options its `envelock-package.json` records: `envelock.py project import release/cliente-001/proyecto-a`. Keys export back to the same files (`store export-key`, a private key always encrypted).
+- Projects: `project new NAME --source DIR --output DIR --owner-key LABEL --recipient-key LABEL` (`--recommend` starts from what `recommend` suggests, its file exclusions included), `project set NAME` with any pack option (`--strip-comments`, `--exclude 'vendor/*'`…; `--clear OPTION`, by the pack flag's name such as `strip-comments` or `no-manifest`, turns one off again), `project show`, `project pack NAME` (packs exactly what `pack` with the same flags does, prints the same notes and warnings, and records the release; `--output` sends one release to another new folder). Folders are stored as absolute paths. A name or label cannot be only digits (it would read as an id). The step-by-step version is in [QUICKSTART.md](QUICKSTART.md) ("The same flow with projects") and, for the assistant, in [ASSISTANT.md](ASSISTANT.md).
+
+```bash
+python encoder/envelock.py store add-owner --label me --with-recovery
+python encoder/envelock.py store add-recipient --label cliente-001
+python encoder/envelock.py project new "Proyecto A" --source examples/project-a \
+  --output release/cliente-001/proyecto-a --owner-key me --recipient-key cliente-001
+python encoder/envelock.py project pack "Proyecto A"
+```
+
+**Nothing secret is kept in clear.** Without a master password, every private key in the store keeps its own envelope, the same scrypt + AES-256-GCM as a key file, and is asked for when used; project options are not secret (paths and flags) and are stored as they are. With a master password (`store set-master-password`, or *Set master password* in the assistant), a random data key encrypts **every** row — names, options, keys — with AES-256-GCM, each row bound to the store and to its own place (a row moved or pasted from another store does not open), an HMAC under that key covers the whole set of rows, and the assistant asks for it when it starts. Changing the password or the recovery code, or recovering, replaces the data key and re-encrypts every row: an older copy of the store, opened with a password that leaked, reveals nothing written since. Every change is one SQLite transaction, so two assistant windows or commands on one store take turns, and an operation that was prepared while another changed the store is refused instead of overwriting it.
+
+**If the master password is forgotten.** Turning it on shows a **recovery code** once (25 characters, 125 random bits; the assistant asks you to type it back). The code opens the store and sets a new password (`store recover`); `store new-recovery-code` replaces it. It is as strong as a very long random password, so keeping it on paper or in a password manager, away from the computer, does not weaken the store. **Lose both the password and the code and nothing in the store can be recovered, by you or by anyone**: there is no back door. Keep backups.
+
+**Backups.** `store backup --out FILE` writes the whole store encrypted again under a backup password (scrypt + AES-256-GCM, so not even project names leave the machine in clear); `store restore --in FILE` checks it (password, integrity, that it is an Envelock store) and copies it into the store under SQLite's own locking (an assistant that has it open sees the change), keeping a copy of the store it replaces next to it as `store.sqlite.before-restore-<date>-<random>`. A restored store keeps the master password and recovery code it had when the backup was made. Without a terminal, the passwords come from files, like `ENVELOCK_PASSWORD_FILE`: `ENVELOCK_MASTER_PASSWORD_FILE`, `ENVELOCK_NEW_MASTER_PASSWORD_FILE`, `ENVELOCK_BACKUP_PASSWORD_FILE` and `ENVELOCK_RECOVERY_CODE_FILE`.
+
+Limits: without a master password the store's options and public keys are not authenticated, exactly like loose `.pub.json` files today, so whoever can write your user folder could change a project's server keys; with one, a row changed, added, removed, moved or put back from an older copy is detected. What no file can prove about itself is that it was not replaced **as a whole** by an older copy or by another store: keep the store in its private folder (checked) and keep backups. Deleting the file loses its contents: that is what backups are for.
+
 ## 8. Build loaders
 
 See [PLATAFORMAS.md](PLATAFORMAS.md) and, for everything else that can be compiled (OpenSSL, cryptography, the assistant executables), [BUILDING.md](BUILDING.md). To summarize these rules:
@@ -327,7 +355,7 @@ bash scripts/build-unix.sh release/linux-php85/envelock.so
 
 The resulting module carries no keys. On each server, create its identity file with `export-identity` (section 6) and point to it with `envelock.identity`.
 
-The extension has a guard that rejects versions earlier than 8.2 or later than 8.5. Simply removing it is not enough to support another version: you must review Zend and run the tests.
+The extension has a guard that rejects versions earlier than 8.2 or later than 8.6. Simply removing it is not enough to support another version: you must review Zend and run the tests.
 ### 8.1 Static single-binary distribution (objective O10)
 
 For an appliance there is no directory of modules to install into: everything ships as one
@@ -347,7 +375,7 @@ your extensions through `static-php-cli`; the step above is the Envelock half of
 
 Because the script copies the whole `extension/` tree into `ext/envelock`, the static build picks
 up the per-version bytecode layer automatically: `config.m4` selects `opcache/php<MM>/` for the PHP
-being compiled, so an appliance built on 8.2, 8.3, 8.4 or 8.5 ships the matching bytecode layer with
+being compiled, so an appliance built on 8.2, 8.3, 8.4, 8.5 or 8.6 ships the matching bytecode layer with
 no extra step (a version without a layer builds a source-only loader). A git checkout rather than a
 release tarball also needs `bison` and `re2c` for `./buildconf`.
 
@@ -377,9 +405,9 @@ the module is still what you want unless you are shipping an appliance.
 
 The loader module is **generic**: the same `envelock.so`/`.dll` (per ABI/OS/architecture/TS) serves any identity. The keys are not in the binary, but in the server identity file.
 
-The complete distribution ships prebuilt loaders for every supported engine and platform — Linux x86-64 PHP 8.2/8.3/8.4/8.5 NTS and 8.4 ZTS, and Windows x64 PHP 8.2–8.5 in NTS and TS — under `prebuilt/loader/`; see [`prebuilt/README.md`](../prebuilt/README.md). The source-only distribution ships none of them. Check the recorded hashes with `cd prebuilt && sha256sum -c SHA256SUMS`. macOS and ARM64 require separately built and tested loaders; for macOS see [PLATAFORMAS.md](PLATAFORMAS.md), including signing and the Gatekeeper exception.
+The complete distribution ships 21 prebuilt loaders under `prebuilt/loader/` — Linux x86-64 PHP 8.2–8.6 NTS and 8.4 ZTS, Windows x64 PHP 8.2–8.6 in NTS and TS, and macOS on Apple silicon PHP 8.2–8.6 NTS (macOS 13+) — all built and tested by the release workflow (`.github/workflows/release.yml`); see [`prebuilt/README.md`](../prebuilt/README.md). The source-only distribution ships none of them. Check the recorded hashes with `cd prebuilt && sha256sum -c SHA256SUMS` (`shasum -a 256 -c SHA256SUMS` on macOS). Linux ARM64, musl, macOS on Intel and FreeBSD require separately built and tested loaders. The macOS loaders are tested by CI only and are not notarized: see section 12 and [PLATAFORMAS.md](PLATAFORMAS.md), including signing and the Gatekeeper exception.
 
-Once a release is published, the loader can also be installed with PIE, which picks the right file for the server's PHP and enables it: `pie install envelock/loader` ([HOSTING.md](HOSTING.md) §4.1; publishing: [BUILDING.md](BUILDING.md) §8). The identity file and its `php.ini` line stay manual.
+Once a release is published, the loader can also be installed with PIE, which picks the right file for the server's PHP and enables it: `pie install miguelenred/envelock` ([HOSTING.md](HOSTING.md) §4.1; publishing: [BUILDING.md](BUILDING.md) §8). The identity file and its `php.ini` line stay manual.
 
 To deploy:
 
@@ -500,11 +528,13 @@ Restart IIS/FastCGI or Apache according to your deployment. Apply ACLs that allo
 
 ## 12. Install on macOS
 
-Build on macOS for Intel or Apple Silicon according to the target PHP. The PHP extension is normally called `envelock.so`. Verify with `file`, `php -v`, and the dependencies with `otool -L`.
+**Apple silicon, macOS 13 or newer:** use the prebuilt loader for your PHP's minor version (NTS only, PHP 8.2–8.6): `pie install miguelenred/envelock` picks it and downloads it without the quarantine flag (section 9), or copy `prebuilt/loader/macos-arm64/php-8.x-nts/envelock.so` from the complete distribution. OpenSSL is linked into it, so it needs nothing else (not Homebrew's `openssl@3`); it works with an NTS PHP of that version, such as Homebrew's `php`. A copy downloaded with a browser carries the quarantine flag and Gatekeeper refuses it: check its hash and remove the flag as in [PLATAFORMAS.md](PLATAFORMAS.md#signing-quarantine-and-the-gatekeeper-exception). These loaders are built and tested by CI only (GitHub's macOS 15 runners); the authors have not run them on a real Mac, so test yours before serving traffic.
+
+**Intel Macs, a ZTS PHP or your own build:** build on macOS according to the target PHP ([PLATAFORMAS.md](PLATAFORMAS.md), macOS). The PHP extension is normally called `envelock.so`. Verify with `file`, `php -v`, and the dependencies with `otool -L`.
 
 Do not assume that an OpenSSL library linked to a Homebrew path on the build machine exists on the client. Review load paths, dependency distribution, and code signing. Do not force the global removal of system protections in order to load it.
 
-Test and configure the same as on Unix, with macOS-specific paths and OPcache/preload disabled. If there is an FPM service managed by Homebrew or another manager, restart only that service. The macOS builds and tests are still pending native execution in this release.
+Test and configure the same as on Unix, with macOS-specific paths and OPcache/preload disabled. If there is an FPM service managed by Homebrew or another manager, restart only that service. Machine-bound licences are refused on macOS (section 14.1).
 
 ## 13. Multiple projects and clients
 
@@ -605,7 +635,7 @@ Review:
   - Every check here is advisory by nature: an attacker who owns the process owns the checks. What it buys is that a protected package fails closed in a process that is being traced or instrumented instead of quietly handing over its source.
   - The tracer check works on Linux (`TracerPid`) and, since 2026-11-17, on Windows (a debugger attached to the process; before, Windows answered "could not determine"). Elsewhere (macOS) it reports "could not determine" and does not refuse.
 - **`envelock.licence`** (empty by default; objective O8): path of the signed deployment license issued by the vendor. Empty means the deployment is unlicensed and unrestricted. Once it names a file, that license is mandatory: a missing or unusable file fails closed, so deleting the *file* does not lift its restrictions. Removing the *directive* does: `php.ini` belongs to whoever administers the server (see "What a license is, and is not" in 14.1).
-- **Read once, when PHP starts.** `envelock.identity`, `envelock.licence`, `envelock.clock_state`, `envelock.trusted_time` and `envelock.trusted_time_timeout`, `envelock.secret_memory` and `envelock.harden_memory` are read at module start-up — under PHP-FPM in the master, before it forks its workers — and never again. A per-pool `php_admin_value` for any of them is therefore **ignored**, and a change (or a new license file at the same path) takes effect only after PHP is restarted. The other directives (`envelock.paranoid`, `allow_opcache`, `allow_debuggers`, `allow_bytecode`, `manifest_fastpath`, `sealed_cleartext`, `clock_tolerance`) are read each time a protected file is compiled.
+- **Read once, when PHP starts.** `envelock.identity`, `envelock.licence`, `envelock.clock_state`, `envelock.trusted_time` and `envelock.trusted_time_timeout`, `envelock.secret_memory`, `envelock.harden_memory` and `envelock.cache_digest` (the digest of the verification cache, `auto` by default: SHA-256 on a CPU with SHA instructions, BLAKE2b otherwise; [RENDIMIENTO.md](RENDIMIENTO.md)) are read at module start-up — under PHP-FPM in the master, before it forks its workers — and never again. A per-pool `php_admin_value` for any of them is therefore **ignored**, and a change (or a new license file at the same path) takes effect only after PHP is restarted. The other directives (`envelock.paranoid`, `allow_opcache`, `allow_debuggers`, `allow_bytecode`, `manifest_fastpath`, `sealed_cleartext`, `clock_tolerance`) are read each time a protected file is compiled.
 
 ### 14.1 Deployment licenses (objective O8)
 
@@ -859,13 +889,14 @@ If the **primary** signer is compromised (the owner must have been created with 
 python encoder/envelock.py owner promote-recovery --owner private/owner.enc.json --out private/owner-2.enc.json
 # 2. Sign new releases with owner-2: they already run on every server (the old recovery
 #    key was trusted), so packages can be shipped before any server is updated.
-# 3. On each server identity file: trust the new developer, then remove the stolen key.
+# 3. On each server identity file: promote the recovery key. `developer set` sees that the new
+#    primary key is the recovery key of a trusted developer and replaces that developer's keys in
+#    place: the stolen key is no longer trusted, and the project minimums carry over.
 python encoder/envelock.py export-developer --owner private/owner-2.enc.json --out release/developer-2.json
 python encoder/envelock.py developer set --identity /private/folder/identity.bin --developer release/developer-2.json
-python encoder/envelock.py developer remove --identity /private/folder/identity.bin --developer-id <old developer_id>
 ```
 
-After step 3 **and a PHP restart**, packages signed with the stolen key are refused. The old owner file still holds the stolen primary key and the new primary (as its recovery key): once `owner-2` works, destroy it or keep it offline with the same care as `owner-2`. `developer remove` refuses to remove the last trusted developer. `inspect` on the identity file lists the `developer_id` of each developer.
+After step 3 **and a PHP restart**, packages signed with the stolen key are refused. The old owner file still holds the stolen primary key and the new primary (as its recovery key): once `owner-2` works, destroy it or keep it offline with the same care as `owner-2`. One signing key belongs to one developer: the identity file never trusts a key for two developers (the loader refuses a file that does, written by an older Envelock), so `recipient add` with `owner-2` on a server not yet updated asks you to run `developer set` first. `developer remove` (by the `developer_id` that `inspect` lists) removes a developer you no longer trust at all; it refuses to remove the last one.
 
 To **replace only the recovery key** (lost, or suspected exposed), keeping the primary:
 

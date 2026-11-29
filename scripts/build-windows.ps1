@@ -1,8 +1,8 @@
 <# Native Windows builder. Requires imported official BuildPhpExtension module.
-   Run natively on Windows 11 x64 for PHP 8.2-8.5 NTS/TS (docs/WINDOWS-VALIDATION.md). #>
+   Run natively on Windows 11 x64 for PHP 8.2-8.6 NTS/TS (docs/WINDOWS-VALIDATION.md). #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('8.2','8.3','8.4','8.5')][string]$PhpVersion,
+    [Parameter(Mandatory=$true)][ValidateSet('8.2','8.3','8.4','8.5','8.6')][string]$PhpVersion,
     [ValidateSet('nts','ts')][string]$ThreadSafety = 'nts',
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
     # Optional: run the native integration tests (tests/test_native.py) against the built DLL with

@@ -1,17 +1,21 @@
 # Verification (v2 format)
 
+**English** · [Español](es/VERIFICACION.md)
+
 > **Current checkout, November 2026:** the matrix below is a historical record, not a fresh
 > cross-platform validation. The complete distribution ships, under `prebuilt/` (all in
-> `prebuilt/SHA256SUMS`), the five Linux loaders, the eight Windows loaders, the Linux and Windows
-> assistants, the portable Python distributions and the wheel bundle; the source-only distribution
-> ships none of them. See [prebuilt/README.md](../prebuilt/README.md) and the project
+> `prebuilt/SHA256SUMS`), the 21 loaders of 1.2.0 (six Linux x86-64, ten Windows x64, five macOS
+> Apple silicon; each built and run through `tests/test_native.py` by `.github/workflows/release.yml`
+> on GitHub's runners), the Linux, Windows and macOS assistants, the portable Python distributions
+> and the wheel bundle; the source-only distribution ships none of them. The macOS loaders and
+> assistant have been tested by CI only, not on a real Mac. See [prebuilt/README.md](../prebuilt/README.md) and the project
 > [roadmap](../ROADMAP-PROTECCION.md) for current, scoped test results and open objectives.
 
 **Historical environment:** October 24, 2026 (updated November 1). Ubuntu 24.04 x86-64 (glibc 2.39), OpenSSL 3.0.13, Python 3.13, gcc/clang 18. PHP 8.3.6 from the distribution, and PHP 8.2.35, 8.4.27 (NTS and ZTS) and 8.5.12 compiled from php-src.
 
 All the evidence in `docs/reports/` is **regenerated** by running `scripts/regen-reports.sh` (it is not hand-edited). What this machine produces and what corresponds to CI is in `docs/reports/README.md`.
 
-**Released-artifact provenance.** Every released loader and PIE asset attached to a GitHub Release carries a GitHub artifact **attestation**, produced by `.github/workflows/release.yml` (which also builds a portable Linux loader). Check a downloaded binary's provenance against the repository with `gh attestation verify <file> --repo miguelenred/envelock` before trusting it; this is in addition to the per-file hashes in `prebuilt/SHA256SUMS` and the assets' own `SHA256SUMS`.
+**Released-artifact provenance.** Every released loader and PIE asset attached to a GitHub Release carries a GitHub artifact **attestation**, produced by `.github/workflows/release.yml` (which also builds and tests the 21 loaders — Linux x86-64, Windows x64, macOS arm64 — and the macOS assistant app, whose ZIP it attests too). Check a downloaded binary's provenance against the repository with `gh attestation verify <file> --repo miguelenred/envelock` before trusting it; this is in addition to the per-file hashes in `prebuilt/SHA256SUMS` and the assets' own `SHA256SUMS`.
 
 ## Anti-root architecture verification (November 5, 2026)
 
@@ -168,7 +172,8 @@ Protecting only the application's code costs nothing measurable. Encrypting `ven
 | Scope | Status |
 |---|---|
 | Windows x64 NTS/TS DLL | **CI** (cannot be built in this environment). The loader's Windows ACL check was compiled with mingw-w64 and partially exercised under Wine (which synthesises DACLs from Unix permissions). The encoder's Windows code ran with CPython for Windows under Wine (3.12 on October 29, 3.13.15 re-run October 31 after the `--no-ffi` change: 143 encoder/hardening tests pass, 5 skipped, the 2 symlink/junction tests fail) and identity-file replacement works; Wine does not emulate NTFS reparse points or real DACLs, so those two symlink/junction tests and the ACL tests are left to the Windows CI job |
-| macOS, Linux ARM64, musl | **CI**/pending; no binaries built here |
+| macOS on Apple silicon | **CI only**: the 1.2.0 loaders (PHP 8.2–8.6 NTS) are built and pass `tests/test_native.py`, and the assistant app passes `--selftest`, in `.github/workflows/release.yml` on GitHub's macOS 15 runners; not run on a real Mac, no binaries built here |
+| Linux ARM64, musl, macOS on Intel | **CI**/pending; no binaries built here |
 | ZTS under real concurrent threads (threaded web server) | not verified; the ZTS build passes the suite in the single-threaded CLI |
 | Apache SAPI, concurrent production load | not verified |
 | Real third-party commercial applications | not verified |

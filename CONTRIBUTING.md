@@ -1,5 +1,7 @@
 # Contributing
 
+**English** · [Español](docs/es/CONTRIBUTING.md)
+
 This is a prototype security implementation. Changes must include a threat model, regression tests and explicit limits; claims of absolute protection are not accepted.
 
 ## Environment
@@ -21,7 +23,7 @@ Do not use production identities in tests. `scripts/demo_material.py` generates 
 - Do not introduce `eval`, homemade cryptography, universal production secrets or networking in the loader.
 - Do not silently change format/AAD/signatures: version them and document compatibility.
 - Do not treat obfuscation, anti-debug or permissions as a guarantee against root.
-- Run the PHP 8.2–8.5 matrix and the affected systems. Declare any pending target.
+- Run the PHP 8.2–8.6 matrix and the affected systems. Declare any pending target.
 - Review artifacts, not just tests: avoid source, headers, PDBs, passwords and private logs.
 - Update the manual, changelog, results and threat model.
 

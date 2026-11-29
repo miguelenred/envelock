@@ -187,17 +187,19 @@ def test_cli_rotation_flow(cli, tmp_path):
     new = a.read_config(promoted, "envelock-owner", cli.password)
     assert new["signing_public"] == after["recovery_public"]
 
-    # Remove the old developer; removing the last one is refused.
+    # Removing the last developer is refused.
     old_id = a.developer_id(before["signing_public"])
     result = cli("developer", "remove", "--identity", identity, "--developer-id", old_id)
     assert result.returncode == 1 and "last trusted developer" in result.stderr
+    # `developer set` with the promoted owner replaces the old developer in place (audit 2026-11-29:
+    # one signing key belongs to one developer), so the stolen key is gone in that one step.
     developer2 = tmp_path / "developer-2.json"
     assert cli("export-developer", "--owner", promoted, "--out", developer2).returncode == 0
     assert cli("developer", "set", "--identity", identity, "--developer", developer2).returncode == 0
-    result = cli("developer", "remove", "--identity", identity, "--developer-id", old_id)
-    assert result.returncode == 0, result.stderr
     info = json.loads(cli("inspect", identity).stdout)
     assert [d["developer_id"] for d in info["developers"]] == [a.developer_id(new["signing_public"])]
+    result = cli("developer", "remove", "--identity", identity, "--developer-id", old_id)
+    assert result.returncode == 1 and "not in the identity file" in result.stderr
 
 
 # --- Review fixes ---

@@ -11,11 +11,14 @@ package; the packaged executables bundle both so nothing needs installing.
 
 from __future__ import annotations
 
+import os
 import queue
+import sqlite3
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 try:
     from . import actions  # when imported as a package
@@ -402,6 +405,177 @@ STRINGS = {
     "lic_inspect": ("Inspect a licence", "Inspeccionar una licencia"),
     "licence_file": ("Licence file (.bin)", "Fichero de licencia (.bin)"),
     "lic_inspect_btn": ("Inspect licence", "Inspeccionar licencia"),
+    # --- projects and the store (SQLite) ---
+    "tab_projects": ("Projects", "Proyectos"),
+    "tab_store": ("Store", "Almacén"),
+    "projects_help": (
+        "Your projects, saved with every option and the keys they are encrypted with. Choose one, "
+        "change what you need, Save, and Encrypt. Keys come from the Store tab.",
+        "Tus proyectos, guardados con todas sus opciones y las claves con las que se cifran. Elige "
+        "uno, cambia lo que necesites, Guarda y Cifra. Las claves salen de la pestaña Almacén."),
+    "store_locked": ("The store is locked: unlock it with the master password.",
+                     "El almacén está bloqueado: desbloquéalo con la contraseña maestra."),
+    "store_state_none": ("Store: {path} (no master password)", "Almacén: {path} (sin contraseña maestra)"),
+    "store_state_locked": ("Store: {path} (locked)", "Almacén: {path} (bloqueado)"),
+    "store_state_open": ("Store: {path} (unlocked)", "Almacén: {path} (desbloqueado)"),
+    "store_state_new": ("Store: {path} (not created yet)", "Almacén: {path} (aún no creado)"),
+    "unlock": ("Unlock", "Desbloquear"),
+    "lock": ("Lock", "Bloquear"),
+    "master_password": ("Master password", "Contraseña maestra"),
+    "unlock_title": ("Unlock the Envelock store", "Desbloquear el almacén de Envelock"),
+    "unlock_help": ("This store is protected with a master password.",
+                    "Este almacén está protegido con una contraseña maestra."),
+    "use_recovery": ("Use the recovery code", "Usar el código de recuperación"),
+    "skip": ("Not now", "Ahora no"),
+    "recovery_code": ("Recovery code", "Código de recuperación"),
+    "recovery_title": ("Recovery code: save it now", "Código de recuperación: guárdalo ahora"),
+    "recovery_text": (
+        "This is your RECOVERY CODE. It is shown only now. Write it down or keep it in a password "
+        "manager, away from this computer. If you forget the master password it is the only way back "
+        "into the store: lose both and the keys and projects in it cannot be recovered by anyone.\n\n"
+        "Type it again below to confirm you saved it.",
+        "Este es tu CÓDIGO DE RECUPERACIÓN. Solo se muestra ahora. Anótalo o guárdalo en un gestor de "
+        "contraseñas, lejos de este ordenador. Si olvidas la contraseña maestra es la única forma de "
+        "volver a entrar en el almacén: si pierdes los dos, nadie podrá recuperar las claves ni los "
+        "proyectos que contiene.\n\nEscríbelo otra vez abajo para confirmar que lo has guardado."),
+    "recovery_retype": ("Type the code again", "Escribe el código otra vez"),
+    "recovery_mismatch": ("That is not the code shown above.", "Ese no es el código de arriba."),
+    "master_set_warn": (
+        "A master password protects every key, project and option in the store, and is asked when "
+        "the assistant starts. If you forget it, only the recovery code shown next opens the store; "
+        "with neither, nothing in it can be recovered. Continue?",
+        "Una contraseña maestra protege todas las claves, proyectos y opciones del almacén, y se pide "
+        "al abrir el asistente. Si la olvidas, solo el código de recuperación que verás a continuación "
+        "abre el almacén; sin ninguno de los dos, nada de lo que contiene se puede recuperar. ¿Continuar?"),
+    "master_set": ("Set master password", "Activar contraseña maestra"),
+    "master_change": ("Change master password", "Cambiar contraseña maestra"),
+    "master_remove": ("Remove master password", "Quitar contraseña maestra"),
+    "master_new_code": ("New recovery code", "Nuevo código de recuperación"),
+    "master_recover": ("Forgot it: use the recovery code", "La olvidé: usar el código de recuperación"),
+    "master_remove_help": (
+        "Without a master password each private key is kept under its own password again. "
+        "Give that password now (one for all the keys).",
+        "Sin contraseña maestra cada clave privada vuelve a guardarse con su propia contraseña. "
+        "Escríbela ahora (una para todas las claves)."),
+    "keys_password_for": ("key {label}", "clave {label}"),
+    "new_master_password": ("the new master password", "la nueva contraseña maestra"),
+    "master_done": ("Done. The master password is now in force.", "Hecho. La contraseña maestra ya está activa."),
+    "master_removed": ("Done. The store has no master password now.", "Hecho. El almacén ya no tiene contraseña maestra."),
+    "store_keys": ("Stored keys", "Claves guardadas"),
+    "store_create_owner": ("New signing key", "Nueva clave de firma"),
+    "store_create_recipient": ("New server key", "Nueva clave de servidor"),
+    "store_import": ("Import a key file…", "Importar fichero de clave…"),
+    "store_export_public": ("Export public key…", "Exportar clave pública…"),
+    "store_export_private": ("Export key (encrypted)…", "Exportar clave (cifrada)…"),
+    "store_remove_key": ("Delete key", "Borrar clave"),
+    "store_key_label": ("Label for the new key", "Etiqueta de la nueva clave"),
+    "store_backups": ("Backups", "Copias de seguridad"),
+    "backup_create": ("Create backup…", "Crear copia de seguridad…"),
+    "backup_restore": ("Restore backup…", "Restaurar copia de seguridad…"),
+    "backup_password": ("the backup", "la copia de seguridad"),
+    "backup_done": ("Backup written to:\n{path}", "Copia de seguridad guardada en:\n{path}"),
+    "restore_confirm": (
+        "Replace the current store with this backup? The current one is kept next to it as "
+        "'.before-restore-<date>'. The restored store keeps the master password and recovery code it "
+        "had when the backup was made.",
+        "¿Sustituir el almacén actual por esta copia? El actual se conserva a su lado como "
+        "'.before-restore-<fecha>'. El almacén restaurado conserva la contraseña maestra y el código "
+        "de recuperación que tenía al hacer la copia."),
+    "restore_done": ("Store restored. The previous one was kept as:\n{path}",
+                     "Almacén restaurado. El anterior se conservó como:\n{path}"),
+    "delete_confirm": ("Delete {name}?", "¿Borrar {name}?"),
+    "project_new": ("New project", "Nuevo proyecto"),
+    "project_name": ("Project name", "Nombre del proyecto"),
+    "project_rename": ("Rename", "Renombrar"),
+    "project_import": ("Import from a package…", "Importar desde un paquete…"),
+    "password_short": ("Use a password of at least {n} characters.",
+                       "Usa una contraseña de al menos {n} caracteres."),
+    "store_state_closed": ("Store: {path}", "Almacén: {path}"),
+    "project_delete": ("Delete", "Borrar"),
+    "project_save": ("Save", "Guardar"),
+    "project_encrypt": ("Encrypt now", "Cifrar ahora"),
+    "project_recommend": ("Recommended options", "Opciones recomendadas"),
+    "project_owner": ("Signing key", "Clave de firma"),
+    "project_recipients": ("Server keys (select one or more)", "Claves de servidor (elige una o varias)"),
+    "project_saved": ("Project saved.", "Proyecto guardado."),
+    "project_none": ("Choose or create a project first.", "Elige o crea primero un proyecto."),
+    "project_last": ("Last release: {date} → {output}", "Última versión: {date} → {output}"),
+    "project_never": ("Not encrypted yet.", "Aún no se ha cifrado."),
+    "project_uuid": ("Project ID: {uuid}", "ID del proyecto: {uuid}"),
+    "recommend_applied": (
+        "The recommended options were applied (bytecode mode is left for you to set up). Review them "
+        "and Save.",
+        "Se aplicaron las opciones recomendadas (el modo bytecode lo configuras tú). Revísalas y "
+        "Guarda."),
+    "project_changed": (
+        "Another project was chosen while this was running; nothing was changed. Try again.",
+        "Se eligió otro proyecto mientras esto se ejecutaba; no se ha cambiado nada. Vuelve a "
+        "intentarlo."),
+    "project_hidden": (
+        "Also set (from the command line or an imported package): {names}",
+        "También activado (desde la línea de comandos o un paquete importado): {names}"),
+    "project_hidden_clear": ("Clear these", "Quitar estas"),
+    "project_hidden_cleared": (
+        "They will be removed from the project when you Save (or Encrypt now).",
+        "Se quitarán del proyecto al Guardar (o al Cifrar ahora)."),
+    "project_bytecode": (
+        "This project uses bytecode mode, which needs a deploy root (--deploy-root) the assistant "
+        "cannot set. Pack it with 'envelock project pack' from the command line, or clear those "
+        "options here.",
+        "Este proyecto usa el modo bytecode, que necesita una ruta de despliegue (--deploy-root) que "
+        "el asistente no puede configurar. Empaquétalo con 'envelock project pack' desde la línea de "
+        "comandos, o quita esas opciones aquí."),
+    "project_name_taken": ("{detail}\n\nChoose another name for the project:",
+                           "{detail}\n\nElige otro nombre para el proyecto:"),
+    "store_pick_key": ("Choose a key in the list first.", "Elige primero una clave de la lista."),
+    "store_not_a_key": ("{name} is not an Envelock key file (it looks like {got}).",
+                        "{name} no es un fichero de clave de Envelock (parece {got})."),
+    "store_label_taken": ("{name}: {detail}\n\nChoose another label for this key:",
+                          "{name}: {detail}\n\nElige otra etiqueta para esta clave:"),
+    "store_import_short": (
+        "{name} is encrypted with a password shorter than the store accepts: choose a new password "
+        "(at least 16 characters) to keep it under.",
+        "{name} está cifrado con una contraseña más corta de lo que admite el almacén: elige una "
+        "contraseña nueva (de al menos 16 caracteres) para guardarla."),
+    "import_ok": ("Imported: {names}", "Importadas: {names}"),
+    "import_failed": ("Not imported:\n{items}", "No importadas:\n{items}"),
+    "store_key_created": (
+        "The key \"{label}\" was created inside the store, which is now its ONLY copy. Make a "
+        "backup of the store now (Backups, below) and keep it somewhere safe: without it, losing "
+        "this computer loses the key.",
+        "La clave \"{label}\" se ha creado dentro del almacén, que ahora es su ÚNICA copia. Haz ya "
+        "una copia de seguridad del almacén (Copias de seguridad, abajo) y guárdala en un lugar "
+        "seguro: sin ella, si pierdes este ordenador pierdes la clave."),
+    "restore_done_new": ("Store restored.", "Almacén restaurado."),
+    "recovery_done": ("Done. The new recovery code is in force; the previous one no longer works.",
+                      "Hecho. El nuevo código de recuperación ya está activo; el anterior ya no sirve."),
+    "master_none": ("This store has no master password.", "Este almacén no tiene contraseña maestra."),
+    "master_already": ("This store already has a master password (use Change).",
+                       "Este almacén ya tiene contraseña maestra (usa Cambiar)."),
+    "master_current": ("this store (your current master password)",
+                       "este almacén (tu contraseña maestra actual)"),
+    "err_wrong_master": ("Wrong master password.", "La contraseña maestra no es correcta."),
+    "err_wrong_code": ("Wrong recovery code.", "El código de recuperación no es correcto."),
+    "err_wrong_key_password": ("Wrong password for the key.", "La contraseña de la clave no es correcta."),
+    "err_changed_elsewhere": (
+        "The master password or the recovery code was changed in another window or command: lock "
+        "the store and unlock it again.",
+        "La contraseña maestra o el código de recuperación se cambiaron en otra ventana u orden: "
+        "bloquea el almacén y vuelve a desbloquearlo."),
+    "err_tampered": (
+        "The store was changed outside Envelock (damaged or tampered with). Restore a backup.",
+        "El almacén se ha cambiado fuera de Envelock (dañado o manipulado). Restaura una copia de "
+        "seguridad."),
+    "err_changed_retry": (
+        "The store changed meanwhile (another window or command); nothing was changed. Try again.",
+        "El almacén cambió mientras tanto (otra ventana u orden); no se ha cambiado nada. Vuelve a "
+        "intentarlo."),
+    "err_folder_private": (
+        "The store's folder can be used by other accounts. Keep the store in a folder only yours.",
+        "Otras cuentas pueden usar la carpeta del almacén. Guarda el almacén en una carpeta solo tuya."),
+    "err_not_code": ("That is not a recovery code (25 letters and digits, in five groups).",
+                     "Eso no es un código de recuperación (25 letras y cifras, en cinco grupos)."),
+    "err_name_taken": ("That name is already in use.", "Ese nombre ya está en uso."),
 }
 
 
@@ -445,17 +619,46 @@ KIND_STRING = {
 }
 
 
+# Project options shown as checkboxes in the Projects tab: (pack_tree option, label key).
+PROJECT_CHECKS = (("strip_comments", "opt_strip"), ("obfuscate", "opt_obf"), ("compact", "opt_compact"),
+                  ("encode_strings", "opt_encstr"), ("obfuscate_methods", "opt_methods"),
+                  ("obfuscate_properties", "opt_props"), ("obfuscate_flow", "opt_flow"),
+                  ("vault_strings", "opt_vault"), ("include_protection", "opt_inc"),
+                  ("no_prepend", "opt_prepend"), ("no_ffi", "opt_ffi"), ("sealed", "opt_sealed"),
+                  ("enforce_manifest", "opt_enforce_manifest"), ("manifest", "opt_manifest"))
+# A project option's pack flag, for options the Projects tab lists without a control of its own.
+OPTION_FLAG = {option: "--" + actions.a.OPTION_CLI_NAMES.get(option, option).replace("_", "-")
+               for option in actions.a.PROJECT_OPTION_TYPES}
+# Store messages (English, from the encoder) shown in the user's language: (prefix, string key).
+STORE_ERRORS = (
+    ("Wrong master password", "err_wrong_master"), ("Wrong recovery code", "err_wrong_code"),
+    ("Wrong password for the key", "err_wrong_key_password"), ("The store is locked", "store_locked"),
+    ("The master password or the recovery code was changed elsewhere", "err_changed_elsewhere"),
+    ("Damaged or tampered store", "err_tampered"), ("The store changed while", "err_changed_retry"),
+    ("The store's folder", "err_folder_private"), ("That is not a recovery code", "err_not_code"),
+    ("A key labelled", "err_name_taken"), ("A project called", "err_name_taken"),
+)
+
+
 class Assistant(tk.Tk):
-    def __init__(self):
+    def __init__(self, unlock_store: bool = False):
         super().__init__()
         self.lang = 0                       # 0 = English, 1 = Spanish
         self._php = None                    # detected PHP 8 CLI, kept across language switches
         self._php_var = None                # the "PHP 8" field of the current Encrypt tab
         self._busy = False                  # one operation at a time (ENV-18: no concurrent runs)
+        self._closing = False               # the window was closed while an operation ran
         self._queue: queue.Queue = queue.Queue()
         self._worker: threading.Thread | None = None
+        # The per-user store (projects, keys). Opened on first use; kept across language switches.
+        self._store_path = actions.a.default_store_path()
+        self._store = None
+        self._project_id = None             # the project open in the Projects tab
+        self._store_views = []              # refresh callbacks of the tabs that show the store
         self._build()
         self.after(100, self._drain)
+        if unlock_store:                    # the real application, not --selftest / the tests
+            self.after(200, self._startup_unlock)
         # Closing mid-operation must not kill a worker writing keys or a package (T-13).
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         # Look once for a PHP 8 CLI (the assistant's own download, else PATH) without blocking the
@@ -464,11 +667,26 @@ class Assistant(tk.Tk):
         self._detector.start()
 
     def _on_close(self):
-        """Close the window; while an operation runs, only after the user confirms. The worker is
-        not a daemon thread, so it still completes (and cleans up its temporary files) before the
-        program exits instead of being killed halfway."""
-        if self._busy and not messagebox.askyesno(self.t("warning"), self.t("close_busy")):
+        """Close the window; while an operation runs, only after the user confirms. The window is
+        hidden at once, and the store is closed and the program ends only once the operation has
+        finished: closing the store under a running worker used to abort it (a master password
+        never set, a release never recorded, audit 2026-11-29)."""
+        if self._busy:
+            if not messagebox.askyesno(self.t("warning"), self.t("close_busy")):
+                return
+            self._closing = True
+            self.withdraw()
+            self._finish_close()
             return
+        self._close_store()
+        self.destroy()
+
+    def _finish_close(self):
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            self.after(200, self._finish_close)
+            return
+        self._close_store()
         self.destroy()
 
     def _idle(self) -> bool:
@@ -510,13 +728,15 @@ class Assistant(tk.Tk):
         choice = ttk.Combobox(top, values=["English", "Español"], state="readonly", width=12)
         choice.current(self.lang)
         choice.pack(side="left", padx=6)
-        choice.bind("<<ComboboxSelected>>", lambda e: self._switch_language(choice.current()))
+        choice.bind("<<ComboboxSelected>>", lambda e: self._switch_language(choice.current(), choice))
         # Project page (Apache-2.0; "Powered by Envelock" acknowledgements appreciated).
         ttk.Label(top, text="Envelock · miguelenred.es/envelock").pack(side="right")
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=8, pady=4)
-        for name, builder in (("tab_pack", self._tab_pack), ("tab_recommend", self._tab_recommend),
+        self._store_views = []
+        for name, builder in (("tab_projects", self._tab_projects), ("tab_store", self._tab_store),
+                              ("tab_pack", self._tab_pack), ("tab_recommend", self._tab_recommend),
                               ("tab_keys", self._tab_keys),
                               ("tab_identity", self._tab_identity), ("tab_rotate", self._tab_rotate),
                               ("tab_licence", self._tab_licence), ("tab_inspect", self._tab_inspect),
@@ -527,6 +747,7 @@ class Assistant(tk.Tk):
 
         self.status = ttk.Label(self, relief="sunken", anchor="w", padding=4)
         self.status.pack(fill="x", side="bottom")
+        self._refresh_store_views()        # once the whole window exists (it reports in the status bar)
 
         # Size the window to fit its tallest tab, so nothing is cut off, with sensible minimums.
         self.update_idletasks()
@@ -535,7 +756,14 @@ class Assistant(tk.Tk):
         self.geometry(f"{width}x{height}")
         self.minsize(min(width, 700), min(height, 600))
 
-    def _switch_language(self, index: int):
+    def _switch_language(self, index: int, choice=None):
+        # Not while an operation runs: rebuilding the window would destroy the widgets its result
+        # goes to, and read the store its worker is using (audit 2026-11-29).
+        if self._busy:
+            if choice is not None:
+                choice.current(self.lang)
+            messagebox.showinfo(self.t("working"), self.t("busy"))
+            return
         self.lang = index
         for widget in list(self.children.values()):
             widget.destroy()
@@ -680,6 +908,9 @@ class Assistant(tk.Tk):
                 except queue.Empty:
                     break
                 try:
+                    if self._closing:                # the window is gone: only let the work end
+                        self._busy = False
+                        continue
                     if status == "silent":           # background result, no status change
                         on_ok(payload)
                     elif status == "ok":
@@ -762,6 +993,944 @@ class Assistant(tk.Tk):
                 raise ValueError("cancelled")
             return pw
         return None
+
+    # --- the store (projects, keys, master password, backups) -------------------------------------
+    def _open_store(self, create: bool = True):
+        """The store, opened on first use (created only when create). None if there is none yet."""
+        if self._store is None:
+            if not create and not self._store_path.exists():
+                return None
+            self._store = actions.a.Store(self._store_path, create=create)
+        return self._store
+
+    def _close_store(self):
+        if self._store is not None:
+            try:
+                self._store.close()      # zeroes the data key it holds (best effort, see Store.lock)
+            except Exception:  # nosec B110 # closing at exit: nothing left to report to
+                pass
+            self._store = None
+
+    def _store_error(self, error) -> str:
+        """A store error for the user, in their language when it is one of the common ones (the
+        store's own messages are English)."""
+        text = str(error)
+        if self.lang == 0:
+            return text
+        for prefix, key in STORE_ERRORS:
+            if text.startswith(prefix):
+                return self.t(key) + "\n\n" + text
+        return text
+
+    def _store_ready(self) -> bool:
+        """The store, unlocked; else ask to unlock it and return False."""
+        try:
+            store = self._open_store()
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror(self.t("error"), self._store_error(error))
+            return False
+        if store.locked:
+            messagebox.showinfo(self.t("tab_store"), self.t("store_locked"))
+            self._unlock_dialog()
+            return False
+        return True
+
+    def _store_state_text(self) -> str:
+        path = str(self._store_path)
+        store = self._store
+        if store is None:
+            return self.t("store_state_closed" if self._store_path.exists() else "store_state_new", path=path)
+        if store.locked:
+            return self.t("store_state_locked", path=path)
+        return self.t("store_state_open" if store.has_master else "store_state_none", path=path)
+
+    def _refresh_store_views(self):
+        """Redraw what shows the store. Never while an operation runs (its worker uses the same
+        connection, maybe inside a transaction), and a store that cannot be read is reported in the
+        status bar instead of breaking the window (audit 2026-11-29)."""
+        if self._busy or self._closing:
+            return
+        for refresh in list(self._store_views):
+            try:
+                refresh()
+            except tk.TclError:                       # a tab rebuilt meanwhile
+                pass
+            except (OSError, ValueError, sqlite3.Error) as error:
+                if getattr(self, "status", None) is not None:
+                    self.status.config(text=self.t("error") + ": " + self._store_error(error))
+                break
+
+    def _startup_unlock(self):
+        """On start: a store with a master password asks for it (or the recovery code)."""
+        try:
+            store = self._open_store(create=False)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror(self.t("error"), self._store_error(error))
+            return
+        if store is not None and store.locked:
+            self._unlock_dialog()           # refreshes the views when the unlock ends
+            return
+        self._refresh_store_views()
+
+    def _modal(self, title: str) -> tk.Toplevel:
+        dialog = tk.Toplevel(self)
+        dialog.title(title)
+        dialog.transient(self)
+        dialog.wait_visibility()            # a grab before the window is mapped fails on X11
+        dialog.grab_set()
+        return dialog
+
+    def _unlock_dialog(self):
+        if not self._idle():
+            return
+        try:
+            store = self._open_store(create=False)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror(self.t("error"), self._store_error(error))
+            return
+        if store is None or not store.locked:
+            return
+        dialog = self._modal(self.t("unlock_title"))
+        ttk.Label(dialog, text=self.t("unlock_help"), padding=8).pack()
+        ttk.Label(dialog, text=self.t("master_password")).pack()
+        value = tk.StringVar()
+        entry = ttk.Entry(dialog, textvariable=value, show="•", width=34)
+        entry.pack(padx=10, pady=2)
+        entry.focus_set()
+        choice = {"action": None}
+
+        def pick(action):
+            choice["action"] = action
+            dialog.destroy()
+        buttons = ttk.Frame(dialog, padding=8)
+        buttons.pack()
+        ttk.Button(buttons, text=self.t("unlock"), command=lambda: pick("unlock")).pack(side="left", padx=3)
+        ttk.Button(buttons, text=self.t("use_recovery"), command=lambda: pick("recover")).pack(side="left", padx=3)
+        ttk.Button(buttons, text=self.t("skip"), command=lambda: pick(None)).pack(side="left", padx=3)
+        dialog.bind("<Return>", lambda e: pick("unlock"))
+        self.wait_window(dialog)
+        if choice["action"] == "unlock":
+            password = value.get().encode()
+            value.set("")
+
+            def failed_retry(message):
+                messagebox.showerror(self.t("error"), message)
+                self._unlock_dialog()
+            self._run_store_op(lambda: store.unlock(password), lambda _: None, on_error=failed_retry)
+        elif choice["action"] == "recover":
+            self._recover_with_code()
+
+    def _run_store_op(self, work, on_ok, on_error=None):
+        """_run_async for a store operation. The views are refreshed afterwards, success or not
+        (a failed operation may have changed part of what they show), and a failure goes to
+        on_error, or to an error dialog."""
+        def guarded():
+            try:
+                return ("ok", work())
+            except Exception as error:                   # reported to the user below
+                return ("error", error)
+
+        def done(result):
+            kind, payload = result
+            if kind == "error":
+                self.status.config(text=self.t("error"))
+            self._refresh_store_views()
+            if kind == "ok":
+                on_ok(payload)
+            elif on_error is not None:
+                on_error(self._store_error(payload))
+            else:
+                messagebox.showerror(self.t("error"), self._store_error(payload))
+        self._run_async(guarded, done)
+
+    def _ask_text(self, title: str, prompt: str, initial: str = "") -> str | None:
+        return simpledialog.askstring(title, prompt, initialvalue=initial, parent=self)
+
+    def _ask_secret(self, title: str, prompt: str) -> str | None:
+        """A one-line secret typed masked (the recovery code, as the command line reads it)."""
+        dialog = self._modal(title)
+        ttk.Label(dialog, text=prompt, padding=8).pack()
+        value = tk.StringVar()
+        entry = ttk.Entry(dialog, textvariable=value, show="•", width=34)
+        entry.pack(padx=10, pady=2)
+        entry.focus_set()
+        result = {"value": None}
+
+        def ok():
+            result["value"] = value.get()
+            value.set("")
+            dialog.destroy()
+        ttk.Button(dialog, text="OK", command=ok).pack(pady=8)
+        dialog.bind("<Return>", lambda e: ok())
+        self.wait_window(dialog)
+        return result["value"]
+
+    def _ask_new_password(self, name: str) -> bytes | None:
+        """A new password (asked twice), at least 16 characters; None if cancelled."""
+        while True:
+            password = self._ask_password(name, True)
+            if password is None:
+                return None
+            if len(password.decode("utf-8", "replace")) >= actions.MIN_PASSWORD:
+                return password
+            messagebox.showerror(self.t("error"), self.t("password_short", n=actions.MIN_PASSWORD))
+
+    def _show_recovery_code(self, code: str) -> bool:
+        """Show a new recovery code once; True only when the user typed it back (so it was saved)."""
+        dialog = self._modal(self.t("recovery_title"))
+        ttk.Label(dialog, text=self.t("recovery_text"), wraplength=460, padding=10).pack()
+        shown = tk.StringVar(value=code)
+        ttk.Entry(dialog, textvariable=shown, state="readonly", width=34,
+                  font=("Courier", 13)).pack(padx=10, pady=4)
+        ttk.Label(dialog, text=self.t("recovery_retype")).pack()
+        typed = tk.StringVar()
+        ttk.Entry(dialog, textvariable=typed, width=34).pack(padx=10, pady=4)
+        result = {"ok": False}
+
+        def ok():
+            try:
+                same = actions.a.normalize_recovery_code(typed.get()) == actions.a.normalize_recovery_code(code)
+            except ValueError:
+                same = False
+            if not same:
+                messagebox.showerror(self.t("error"), self.t("recovery_mismatch"), parent=dialog)
+                return
+            result["ok"] = True
+            dialog.destroy()
+        ttk.Button(dialog, text="OK", command=ok).pack(pady=8)
+        self.wait_window(dialog)
+        shown.set("")
+        typed.set("")
+        return result["ok"]
+
+    def _recover_with_code(self):
+        try:
+            store = self._open_store(create=False)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror(self.t("error"), self._store_error(error))
+            return
+        if store is None or not store.has_master:
+            messagebox.showinfo(self.t("tab_store"), self.t("master_none"))
+            return
+        code = self._ask_secret(self.t("recovery_code"), self.t("recovery_code") + ":")
+        if not code:
+            return
+        password = self._ask_new_password(self.t("new_master_password"))
+        if password is None:
+            return
+        self._run_store_op(lambda: store.recover(code, password),
+                           lambda _: messagebox.showinfo(self.t("done"), self.t("master_done")))
+
+    def _with_master_confirmed(self, then):
+        """Before a change that weakens or replaces the protection (change or remove the master
+        password, export a private key): the master password again, checked off the UI thread,
+        then then(). The store may have stayed unlocked for hours (audit 2026-11-29)."""
+        store = self._store
+        if store is None or not store.has_master:
+            then()
+            return
+        password = self._ask_password(self.t("master_current"), False)
+        if password is None:
+            return
+        self._run_store_op(lambda: store.check_master_password(password), lambda _: then())
+
+    def _replace_after(self, out: Path, write):
+        """write(path) into a new file next to out, then put it in place of out: the save dialog
+        already asked whether to replace an existing file, and a failure leaves out as it was
+        (the store never overwrites a file itself)."""
+        tmp = out.with_name(f".{out.name}.new-{actions.a.secrets.token_hex(4)}")
+        try:
+            write(tmp)
+            actions.a.replace_file(tmp, out)
+        finally:
+            if os.path.lexists(tmp):
+                actions.a._unlink_secret(tmp)
+
+    def _store_header(self, f):
+        """The store's path and state, with Unlock / Lock (shared by the two store tabs)."""
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(0, 6))
+        label = ttk.Label(bar, text=self._store_state_text(), foreground="#555")
+        label.pack(side="left")
+
+        def lock():
+            if self._idle() and self._store is not None:
+                self._store.lock()
+                self._refresh_store_views()
+        ttk.Button(bar, text=self.t("lock"), command=lock).pack(side="right")
+        ttk.Button(bar, text=self.t("unlock"), command=self._unlock_dialog).pack(side="right", padx=4)
+        self._store_views.append(lambda: label.config(text=self._store_state_text()))
+
+    def _tab_projects(self, f):
+        ttk.Label(f, text=self.t("projects_help"), wraplength=700, foreground="#555").pack(anchor="w", pady=(0, 6))
+        self._store_header(f)
+        body = ttk.Frame(f)
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="y")
+        plist = tk.Listbox(left, height=16, width=28, exportselection=False)
+        plist.pack(fill="y", expand=True)
+        right = ttk.Frame(body, padding=(10, 0, 0, 0))
+        right.pack(side="left", fill="both", expand=True)
+        id_label = ttk.Label(right, text="", foreground="#555")
+        id_label.pack(anchor="w")
+        source = self._row(right, "source", "dir")
+        output = self._row(right, "output", "dir")
+        row = ttk.Frame(right)
+        row.pack(fill="x", pady=3)
+        ttk.Label(row, text=self.t("project_owner"), width=38, anchor="w").pack(side="left")
+        owner = ttk.Combobox(row, state="readonly")
+        owner.pack(side="left", fill="x", expand=True)
+        ttk.Label(right, text=self.t("project_recipients")).pack(anchor="w")
+        recipients = tk.Listbox(right, height=4, selectmode="multiple", exportselection=False)
+        recipients.pack(fill="x")
+        opts = ttk.LabelFrame(right, text=self.t("options"), padding=6)
+        opts.pack(fill="x", pady=4)
+        checks = {}
+        grid = ttk.Frame(opts)
+        grid.pack(fill="x")
+        for i, (option, key) in enumerate(PROJECT_CHECKS):
+            checks[option] = tk.BooleanVar(value=option == "enforce_manifest")
+            ttk.Checkbutton(grid, text=self.t(key), variable=checks[option]).grid(
+                row=i // 2, column=i % 2, sticky="w", padx=(0, 12))
+        exclude = self._row(opts, "exclude")
+        assets = self._row(opts, "assets")
+        php = self._row(opts, "php_path", "file")
+        # Options the command line or an imported package set and this editor has no control for
+        # (bytecode, flattening, name obfuscation...): shown, kept on Save, and clearable here.
+        hidden_row = ttk.Frame(opts)
+        hidden_row.pack(fill="x", pady=(4, 0))
+        hidden_label = ttk.Label(hidden_row, text="", foreground="#8a5a00", wraplength=520, justify="left")
+        hidden_label.pack(side="left", fill="x", expand=True)
+        last = ttk.Label(right, text="", foreground="#555")
+        last.pack(anchor="w", pady=2)
+        # shown: the (id, updated) of the project in the editor; extra: on/off choices for hidden
+        # options not saved yet (from Recommended options).
+        state = {"projects": [], "owners": [], "servers": [], "shown": None, "extra": {}}
+
+        def hidden_options(options):
+            shown = {option for option, _ in PROJECT_CHECKS} | {"exclude", "assets", "php"}
+            return {k: v for k, v in options.items() if k not in shown and v not in (None, False, [], "")}
+
+        def show_hidden(options):
+            extra = hidden_options(options)
+            hidden_label.config(text=self.t("project_hidden", names=", ".join(
+                OPTION_FLAG.get(k, k) for k in sorted(extra))) if extra else "")
+            clear_hidden.pack_forget()
+            if extra:
+                clear_hidden.pack(side="right")
+
+        def keys_view():
+            store = self._store
+            keys = store.keys() if store is not None and not store.locked else []
+            state["owners"] = [k for k in keys if k["kind"] == "envelock-owner"]
+            state["servers"] = [k for k in keys if k["kind"] in ("envelock-recipient", "envelock-recipient-public")]
+            owner.config(values=[k["label"] for k in state["owners"]])
+            recipients.delete(0, "end")
+            for k in state["servers"]:
+                recipients.insert("end", k["label"])
+
+        def choose_keys(owner_id, server_ids):
+            owner.set(next((k["label"] for k in state["owners"] if k["id"] == owner_id), ""))
+            recipients.selection_clear(0, "end")
+            for i, k in enumerate(state["servers"]):
+                if k["id"] in server_ids:
+                    recipients.selection_set(i)
+
+        def current_project():
+            return next((p for p in state["projects"] if p["id"] == self._project_id), None)
+
+        def fill(project):
+            self._project_id = project["id"] if project else None
+            state["shown"] = (project["id"], project.get("updated")) if project else None
+            state["extra"] = {}
+            id_label.config(text=self.t("project_uuid", uuid=project["uuid"]) if project else "")
+            source.set((project.get("source") or "") if project else "")
+            output.set((project.get("output") or "") if project else "")
+            stored = project.get("options", {}) if project else {}
+            options = dict(actions.a.PROJECT_OPTION_DEFAULTS, **stored)
+            for option, var in checks.items():
+                var.set(bool(options.get(option, False)))
+            exclude.set(", ".join(options.get("exclude", [])))
+            assets.set(", ".join(options.get("assets", [])))
+            # The project's own PHP if it names one; else the one detected on this computer, shown
+            # but never saved into the project (it is a path of this machine, audit 2026-11-29).
+            php.set(stored.get("php") or self._php or "php")
+            show_hidden(stored)
+            choose_keys(project.get("owner_key") if project else None,
+                        project.get("recipient_keys", []) if project else [])
+            history = (project or {}).get("history") or []
+            last.config(text=self.t("project_last", date=history[-1].get("date", ""), output=history[-1].get("output", ""))
+                        if history else (self.t("project_never") if project else ""))
+
+        def refresh():
+            store = self._store
+            # What the user chose in the editor and has not saved yet survives a refresh (going to the
+            # Store tab to create a key used to drop every unsaved change, audit 2026-11-29).
+            chosen_owner = next((k["id"] for k in state["owners"] if k["label"] == owner.get()), None)
+            chosen_servers = [state["servers"][i]["id"] for i in recipients.curselection()
+                              if i < len(state["servers"])]
+            state["projects"] = store.projects() if store is not None and not store.locked else []
+            keys_view()
+            plist.delete(0, "end")
+            for p in state["projects"]:
+                plist.insert("end", p["name"])
+            current = current_project()
+            if current is not None:
+                plist.selection_set(state["projects"].index(current))
+            shown = (current["id"], current.get("updated")) if current is not None else None
+            if current is None or shown != state["shown"]:
+                fill(current)
+            else:
+                choose_keys(chosen_owner, chosen_servers)
+        self._store_views.append(refresh)
+
+        def selected(_event=None):
+            if self._busy:                     # an operation runs on the project shown: keep it
+                plist.selection_clear(0, "end")
+                current = current_project()
+                if current is not None:
+                    plist.selection_set(state["projects"].index(current))
+                return
+            if plist.curselection():
+                fill(state["projects"][plist.curselection()[0]])
+        plist.bind("<<ListboxSelect>>", selected)
+
+        def collect():
+            """The editor's values as project changes (read on the UI thread)."""
+            project = current_project()
+            options = dict(project.get("options", {}))
+            options.update(state["extra"])
+            for option, var in checks.items():
+                # enforce_manifest is on by default: store it only when turned off.
+                on = var.get()
+                if on == (option == "enforce_manifest"):
+                    options.pop(option, None)
+                else:
+                    options[option] = on
+            for option, var in (("exclude", exclude), ("assets", assets)):
+                values = _split(var.get())
+                if values:
+                    options[option] = values
+                else:
+                    options.pop(option, None)
+            cmd = php.get().strip()
+            if cmd in ("", "php") or (cmd == self._php and "php" not in project.get("options", {})):
+                options.pop("php", None)
+            else:
+                options["php"] = cmd
+            owner_key = next((k["id"] for k in state["owners"] if k["label"] == owner.get()), None)
+            servers = [state["servers"][i]["id"] for i in recipients.curselection()]
+            return {"source": source.get().strip() or None, "output": output.get().strip() or None,
+                    "owner_key": owner_key, "recipient_keys": servers, "options": options}
+
+        def clear_hidden_options():
+            if not self._idle() or current_project() is None:
+                return
+            project = current_project()
+            for option in hidden_options(project.get("options", {})):
+                state["extra"][option] = None
+            show_hidden({k: v for k, v in dict(project.get("options", {}), **state["extra"]).items()
+                         if v is not None})
+            messagebox.showinfo(self.t("tab_projects"), self.t("project_hidden_cleared"))
+        clear_hidden = ttk.Button(hidden_row, text=self.t("project_hidden_clear"), command=clear_hidden_options)
+
+        def chosen() -> bool:
+            if not self._idle() or not self._store_ready():
+                return False
+            if current_project() is None:
+                messagebox.showinfo(self.t("tab_projects"), self.t("project_none"))
+                return False
+            return True
+
+        def still(pid) -> bool:
+            """The project an operation started on is still the one in the editor."""
+            if self._project_id != pid:
+                messagebox.showerror(self.t("error"), self.t("project_changed"))
+                return False
+            return True
+
+        def new():
+            if not self._idle() or not self._store_ready():
+                return
+            name = self._ask_text(self.t("project_new"), self.t("project_name") + ":")
+            if not name:
+                return
+            store = self._store
+
+            def created(project):
+                self._project_id = project["id"]
+                self._refresh_store_views()
+
+            def failed(message):
+                messagebox.showerror(self.t("error"), message)
+            self._run_store_op(lambda: store.create_project(name), created, failed)
+
+        def import_package(name=None, folder=None):
+            if not self._idle() or not self._store_ready():
+                return
+            folder = folder or filedialog.askdirectory()
+            if not folder:
+                return
+            store = self._store
+
+            def imported(project):
+                self._project_id = project["id"]
+                self._refresh_store_views()
+
+            def work():
+                try:
+                    return ("ok", store.import_project_from_package(Path(folder), name))
+                except actions.a.StoreConflict as error:
+                    return ("conflict", str(error))
+
+            def done(result):
+                kind, payload = result
+                if kind == "ok":
+                    imported(payload)
+                    return
+                # A project with that name exists already: ask for another name and try again.
+                other = self._ask_text(self.t("project_import"), self.t("project_name_taken", detail=payload))
+                if other:
+                    import_package(other, folder)
+            self._run_store_op(work, done)
+
+        def rename():
+            if not chosen():
+                return
+            current = current_project()
+            name = self._ask_text(self.t("project_rename"), self.t("project_name") + ":", current["name"])
+            if name:
+                store, pid = self._store, current["id"]
+                self._run_store_op(lambda: store.update_project(pid, name=name), lambda _: None)
+
+        def delete():
+            if not chosen():
+                return
+            current = current_project()
+            if messagebox.askyesno(self.t("warning"), self.t("delete_confirm", name=current["name"])):
+                store, pid = self._store, current["id"]
+
+                def removed(_):
+                    self._project_id = None
+                    self._refresh_store_views()
+                self._run_store_op(lambda: store.remove_project(pid), removed)
+
+        def save():
+            if not chosen():
+                return
+            changes, store, pid = collect(), self._store, self._project_id
+            self._run_store_op(lambda: store.update_project(pid, **changes),
+                               lambda _: messagebox.showinfo(self.t("done"), self.t("project_saved")))
+
+        def recommend():
+            if not chosen():
+                return
+            folder = source.get().strip()
+            if not folder:
+                messagebox.showerror(self.t("error"), self.t("field_required", name=self.t("source")))
+                return
+            pid = self._project_id
+
+            def apply(result):
+                if not still(pid):
+                    return
+                rec = result["recommendation"]
+                switches = actions.a.recommendation_switches(rec)
+                shown = {option for option, _ in PROJECT_CHECKS}
+                for option, value in switches.items():
+                    if option in checks:
+                        checks[option].set(bool(value))
+                    elif option not in shown:
+                        state["extra"][option] = value or None
+                excluded = actions.a.recommendation_exclude(rec)
+                if excluded:
+                    exclude.set(", ".join(dict.fromkeys(_split(exclude.get()) + excluded)))
+                project = current_project()
+                show_hidden({k: v for k, v in dict(project.get("options", {}), **state["extra"]).items()
+                             if v is not None})
+                messagebox.showinfo(self.t("project_recommend"), self.t("recommend_applied"))
+            self._run_async(lambda: actions.recommend(Path(folder)), apply)
+
+        def encrypt():
+            if not chosen():
+                return
+            pid = self._project_id
+            changes = collect()
+            if not changes["owner_key"] or not changes["recipient_keys"] or not changes["source"] \
+                    or not changes["output"]:
+                messagebox.showerror(self.t("error"), self.t("field_required", name=", ".join(
+                    self.t(k) for k in ("project_owner", "project_recipients", "source", "output"))))
+                return
+            options = changes["options"]
+            if options.get("bytecode") and not options.get("deploy_root"):
+                messagebox.showerror(self.t("error"), self.t("project_bytecode"))
+                return
+            needs_php = any(options.get(o) for o in actions.a.PHP_PARSING_OPTIONS)
+            cmd = options.get("php") or php.get().strip() or self._php or "php"
+
+            def go():
+                if not self._idle() or not still(pid):     # nothing may have started meanwhile
+                    return
+                store = self._store
+                password = None
+                if store.key_needs_password(changes["owner_key"]):
+                    label = next(k["label"] for k in state["owners"] if k["id"] == changes["owner_key"])
+                    password = self._ask_password(label, False)
+                    if password is None:
+                        return
+                if not self._idle() or not still(pid):     # checked again before the folder is touched
+                    return
+                out_path = Path(changes["output"])
+                if out_path.exists():
+                    try:
+                        out_path.rmdir()               # an existing EMPTY folder, as in the Encrypt tab
+                    except OSError:
+                        messagebox.showerror(self.t("error"), self.t("out_exists_not_empty"))
+                        return
+                warn_prepend = bool(options.get("include_protection") and not options.get("no_prepend"))
+
+                def work():
+                    store.update_project(pid, **changes)
+                    return store.pack_project(pid, password, php=cmd if needs_php else None)
+
+                def report(info):
+                    text, warned = self._pack_summary(info, warn_prepend)
+                    (messagebox.showwarning if warned else messagebox.showinfo)(self.t("done"), text)
+                self._run_store_op(work, report)
+
+            if needs_php:
+                def php_checked(reason, detail):
+                    if reason != "ok":
+                        # Offer a download / runtime install (it re-runs Encrypt now when ready).
+                        if not self._fix_php(reason, cmd, php, encrypt):
+                            hint = self._known_php_hint() if reason == "not_found" else ""
+                            messagebox.showerror(self.t("error"), self.t("php_" + reason, cmd=cmd, detail=detail) + hint)
+                        return
+                    go()
+                self._check_php_async(cmd, php_checked)
+                return
+            go()
+
+        buttons = ttk.Frame(left)
+        buttons.pack(fill="x", pady=4)
+        for key, command in (("project_new", new), ("project_import", import_package),
+                             ("project_rename", rename), ("project_delete", delete)):
+            ttk.Button(buttons, text=self.t(key), command=command).pack(fill="x", pady=1)
+        actions_row = ttk.Frame(right)
+        actions_row.pack(fill="x", pady=6)
+        ttk.Button(actions_row, text=self.t("project_save"), command=save).pack(side="left")
+        ttk.Button(actions_row, text=self.t("project_recommend"), command=recommend).pack(side="left", padx=6)
+        ttk.Button(actions_row, text=self.t("project_encrypt"), command=encrypt).pack(side="right")
+
+    def _tab_store(self, f):
+        self._store_header(f)
+        master = ttk.LabelFrame(f, text=self.t("master_password"), padding=6)
+        master.pack(fill="x", pady=4)
+        keys_frame = ttk.LabelFrame(f, text=self.t("store_keys"), padding=6)
+        keys_frame.pack(fill="both", expand=True, pady=4)
+        tree = ttk.Treeview(keys_frame, columns=("kind",), height=7, selectmode="browse")
+        tree.heading("#0", text=self.t("label"))
+        tree.heading("kind", text="")
+        tree.pack(side="left", fill="both", expand=True)
+        key_buttons = ttk.Frame(keys_frame)
+        key_buttons.pack(side="left", padx=6, fill="y")
+        backups = ttk.LabelFrame(f, text=self.t("store_backups"), padding=6)
+        backups.pack(fill="x", pady=4)
+        kinds = {"envelock-owner": "kind_owner", "envelock-recipient": "kind_recipient",
+                 "envelock-recipient-public": "kind_public", "envelock-developer-public": "kind_developer"}
+        listed = {"keys": []}
+
+        def refresh():
+            tree.delete(*tree.get_children())
+            store = self._store
+            listed["keys"] = store.keys() if store is not None and not store.locked else []
+            for k in listed["keys"]:
+                tree.insert("", "end", iid=str(k["id"]), text=k["label"], values=(self.t(kinds[k["kind"]]),))
+        self._store_views.append(refresh)
+
+        def selected_key():
+            chosen = tree.selection()
+            if not chosen:
+                messagebox.showinfo(self.t("tab_store"), self.t("store_pick_key"))
+                return None
+            key_id = int(chosen[0])
+            return next((k for k in listed["keys"] if k["id"] == key_id), None)
+
+        def ready_with(need_master):
+            """Idle, unlocked, and the store has (need_master=True) or has not (False) a master
+            password; else say why the button does nothing now."""
+            if not self._idle() or not self._store_ready():
+                return None
+            store = self._store
+            if need_master is not None and store.has_master != need_master:
+                messagebox.showinfo(self.t("master_password"),
+                                    self.t("master_none" if need_master else "master_already"))
+                return None
+            return store
+
+        # master password
+        def set_master():
+            store = ready_with(False)
+            if store is None:
+                return
+            if not messagebox.askyesno(self.t("master_password"), self.t("master_set_warn")):
+                return
+            password = self._ask_new_password(self.t("master_password"))
+            if password is None:
+                return
+            passwords = {}
+            for k in store.keys():
+                if store.key_needs_password(k["id"]):
+                    pw = self._ask_password(self.t("keys_password_for", label=k["label"]), False)
+                    if pw is None:
+                        return
+                    passwords[k["id"]] = (k["label"], pw)
+
+            def verified(_):
+                # Every key password is right: only now is a recovery code shown (a wrong one used to
+                # be found after the user had written down a code that never took effect).
+                code = actions.a.new_recovery_code()
+                if not self._show_recovery_code(code):
+                    return
+                by_label = {label: pw for label, pw in passwords.values()}
+                changed = self.t("err_changed_retry")
+
+                def key_password(label):
+                    if label not in by_label:      # a key added meanwhile, by another window
+                        raise ValueError(changed)
+                    return by_label[label]
+                self._run_store_op(lambda: store.set_master_password(password, key_password, code),
+                                   lambda _: messagebox.showinfo(self.t("done"), self.t("master_done")))
+            self._run_store_op(lambda: [store.private_key(key_id, pw) for key_id, (_, pw) in passwords.items()],
+                               verified)
+
+        def change_master():
+            store = ready_with(True)
+            if store is None:
+                return
+
+            def go():
+                password = self._ask_new_password(self.t("new_master_password"))
+                if password is not None:
+                    self._run_store_op(lambda: store.change_master_password(password),
+                                       lambda _: messagebox.showinfo(self.t("done"), self.t("master_done")))
+            self._with_master_confirmed(go)
+
+        def remove_master():
+            store = ready_with(True)
+            if store is None:
+                return
+
+            def go():
+                messagebox.showinfo(self.t("master_remove"), self.t("master_remove_help"))
+                password = self._ask_new_password(self.t("store_keys"))
+                if password is not None:
+                    self._run_store_op(lambda: store.remove_master_password(password),
+                                       lambda _: messagebox.showinfo(self.t("done"), self.t("master_removed")))
+            self._with_master_confirmed(go)
+
+        def new_code():
+            store = ready_with(True)
+            if store is None:
+                return
+            code = actions.a.new_recovery_code()
+            if self._show_recovery_code(code):
+                self._run_store_op(lambda: store.new_recovery_code(code),
+                                   lambda _: messagebox.showinfo(self.t("done"), self.t("recovery_done")))
+
+        def recover():
+            if self._idle():
+                self._recover_with_code()
+        for key, command in (("master_set", set_master), ("master_change", change_master),
+                             ("master_remove", remove_master), ("master_new_code", new_code),
+                             ("master_recover", recover)):
+            ttk.Button(master, text=self.t(key), command=command).pack(side="left", padx=2)
+
+        # keys
+        def create(kind):
+            store = ready_with(None)
+            if store is None:
+                return
+            label = self._ask_text(self.t("store_key_label"), self.t("store_key_label") + ":")
+            if not label:
+                return
+            password = None
+            if not store.has_master:
+                password = self._ask_new_password(label)
+                if password is None:
+                    return
+            make = (lambda: actions.a.make_owner(with_recovery=True)) if kind == "owner" else \
+                (lambda: actions.a.make_recipient(label))
+            # The store is now the key's only copy: say so, as the Keys tab does for a key file.
+            self._run_store_op(lambda: store.add_key(make(), label, password),
+                               lambda _: messagebox.showwarning(self.t("key_created_title"),
+                                                                self.t("store_key_created", label=label)))
+
+        def import_files():
+            store = ready_with(None)
+            if store is None:
+                return
+            jobs = []
+            for path in filedialog.askopenfilenames(filetypes=_JSON):
+                path = Path(path)
+                kind = actions.file_kind(path)
+                if kind not in ("envelock-encrypted", *actions.a.STORE_KEY_KINDS):
+                    messagebox.showerror(self.t("error"), self.t(
+                        "store_not_a_key", name=path.name, got=self.t(KIND_STRING.get(kind, "kind_unknown"))))
+                    return
+                file_pw = store_pw = None
+                if kind == "envelock-encrypted":
+                    file_pw = self._ask_password(path.name, False)
+                    if file_pw is None:
+                        return
+                    # Kept under the file's own password in a store without a master password: a
+                    # password shorter than the store allows needs a new one.
+                    if not store.has_master and \
+                            len(file_pw.decode("utf-8", "replace")) < actions.MIN_PASSWORD:
+                        messagebox.showinfo(self.t("store_import"), self.t("store_import_short", name=path.name))
+                        store_pw = self._ask_new_password(path.name)
+                        if store_pw is None:
+                            return
+                elif kind in actions.a.STORE_PRIVATE_KINDS and not store.has_master:
+                    store_pw = self._ask_new_password(path.name)
+                    if store_pw is None:
+                        return
+                jobs.append((path, None, file_pw, store_pw))
+            if jobs:
+                import_jobs(store, jobs)
+
+        def import_jobs(store, jobs):
+            """Import file by file: one failing does not stop the rest, and the report names which
+            went in and which did not (and why); a label already taken asks for another one."""
+            def work():
+                results = []
+                for job in jobs:
+                    path, label, file_pw, store_pw = job
+                    try:
+                        store.import_key_file(path, label, file_pw, store_pw)
+                        results.append((job, None, False))
+                    except actions.a.StoreConflict as error:
+                        results.append((job, str(error), True))
+                    except (OSError, ValueError, sqlite3.Error) as error:
+                        results.append((job, self._store_error(error), False))
+                return results
+
+            def report(results):
+                good = [job[0].name for job, error, _ in results if error is None]
+                bad = [f"{job[0].name}: {error}" for job, error, conflict in results if error and not conflict]
+                lines = []
+                if good:
+                    lines.append(self.t("import_ok", names=", ".join(good)))
+                if bad:
+                    lines.append(self.t("import_failed", items="\n".join(bad)))
+                if lines:
+                    (messagebox.showwarning if bad else messagebox.showinfo)(self.t("store_import"), "\n\n".join(lines))
+                retry = []
+                for job, error, conflict in results:
+                    if conflict:
+                        label = self._ask_text(self.t("store_key_label"),
+                                               self.t("store_label_taken", name=job[0].name, detail=error))
+                        if label:
+                            retry.append((job[0], label, job[2], job[3]))
+                if retry:
+                    import_jobs(store, retry)
+            self._run_store_op(work, report)
+
+        def export(public):
+            store = ready_with(None)
+            if store is None:
+                return
+            key = selected_key()
+            if key is None:
+                return
+            key_id, label = key["id"], key["label"]
+            private = key["kind"] in actions.a.STORE_PRIVATE_KINDS
+            if public or not private:
+                # An owner's public half is a developer descriptor (Identity tab, Verify tab), not a
+                # server .pub.json, and is named so (audit 2026-11-29).
+                is_dev = key["kind"] in ("envelock-owner", "envelock-developer-public")
+                suggested = label + (".developer.json" if is_dev else ".pub.json")
+            else:
+                suggested = label + ".enc.json"
+
+            def go():
+                out = filedialog.asksaveasfilename(defaultextension=".json", initialfile=suggested, filetypes=_JSON)
+                if not out:
+                    return
+                key_pw = file_pw = None
+                if private and not public:
+                    if store.key_needs_password(key_id):
+                        key_pw = self._ask_password(label, False)
+                        if key_pw is None:
+                            return
+                    file_pw = self._ask_new_password(Path(out).name)
+                    if file_pw is None:
+                        return
+                target = Path(out)
+                self._run_store_op(
+                    lambda: self._replace_after(target, lambda tmp: store.export_key(
+                        key_id, tmp, file_pw, key_pw, public=public)),
+                    lambda _: messagebox.showinfo(self.t("done"), self.t("saved_at", path=out)))
+            if private and not public:
+                self._with_master_confirmed(go)
+            else:
+                go()
+
+        def remove():
+            store = ready_with(None)
+            if store is None:
+                return
+            key = selected_key()
+            if key is not None and messagebox.askyesno(
+                    self.t("warning"), self.t("delete_confirm", name=key["label"])):
+                key_id = key["id"]
+                self._run_store_op(lambda: store.remove_key(key_id), lambda _: None)
+        for key, command in (("store_create_owner", lambda: create("owner")),
+                             ("store_create_recipient", lambda: create("recipient")),
+                             ("store_import", import_files),
+                             ("store_export_public", lambda: export(True)),
+                             ("store_export_private", lambda: export(False)),
+                             ("store_remove_key", remove)):
+            ttk.Button(key_buttons, text=self.t(key), command=command).pack(fill="x", pady=1)
+
+        # backups
+        def backup():
+            store = ready_with(None)
+            if store is None:
+                return
+            out = filedialog.asksaveasfilename(
+                defaultextension=".backup", filetypes=[("Envelock backup", "*.backup")] + ANY_FILES,
+                initialfile=time.strftime("envelock-store-%Y%m%d.backup"))
+            if not out:
+                return
+            password = self._ask_new_password(self.t("backup_password"))
+            if password is not None:
+                target = Path(out)
+                self._run_store_op(lambda: self._replace_after(target, lambda tmp: store.backup(tmp, password)),
+                                   lambda _: messagebox.showinfo(self.t("done"), self.t("backup_done", path=out)))
+
+        def restore():
+            if not self._idle():
+                return
+            path = filedialog.askopenfilename(filetypes=[("Envelock backup", "*.backup")] + ANY_FILES)
+            if not path or not messagebox.askyesno(self.t("backup_restore"), self.t("restore_confirm")):
+                return
+            password = self._ask_password(self.t("backup_password"), False)
+            if password is None:
+                return
+            self._close_store()
+            self._project_id = None
+            target = self._store_path
+
+            def done(info):
+                kept = info.get("previous_store_kept_as")
+                messagebox.showinfo(self.t("done"), self.t("restore_done", path=kept) if kept
+                                    else self.t("restore_done_new"))
+                self._startup_unlock()
+            self._run_store_op(lambda: actions.a.Store.restore(Path(path), password, target), done)
+        ttk.Button(backups, text=self.t("backup_create"), command=backup).pack(side="left", padx=2)
+        ttk.Button(backups, text=self.t("backup_restore"), command=restore).pack(side="left", padx=2)
 
     # --- tabs ---------------------------------------------------------------------------------
     def _tab_pack(self, f):
@@ -886,18 +2055,22 @@ class Assistant(tk.Tk):
                     messagebox.showerror(self.t("error"), self.t("out_exists_not_empty"))
                     return
 
+            # Every field is read here, on the UI thread: a worker must not touch Tk variables.
+            args = (Path(owner.get()), owner_pw, [Path(r) for r in recipients], project.get().strip(),
+                    Path(source.get()), Path(output.get()))
+            kwargs = dict(
+                recipient_passwords=recipient_pws,
+                assets=_split(assets.get()), exclude=_split(exclude.get()),
+                strip_comments=strip.get(), obfuscate=obf.get(), compact=comp.get(),
+                encode_strings=enc.get(), obfuscate_methods=meth.get(),
+                obfuscate_properties=prop.get(),
+                obfuscate_flow=flow.get(), vault_strings=vault.get(),
+                include_protection=inc.get(), no_prepend=prep.get(), no_ffi=ffi.get(),
+                sealed=seal.get(), enforce_manifest=enfman.get(), manifest=man.get(),
+                php=php.get() or "php")
+
             def work():
-                return actions.pack(
-                    Path(owner.get()), owner_pw, [Path(r) for r in recipients], project.get().strip(),
-                    Path(source.get()), Path(output.get()), recipient_passwords=recipient_pws,
-                    assets=_split(assets.get()), exclude=_split(exclude.get()),
-                    strip_comments=strip.get(), obfuscate=obf.get(), compact=comp.get(),
-                    encode_strings=enc.get(), obfuscate_methods=meth.get(),
-                    obfuscate_properties=prop.get(),
-                    obfuscate_flow=flow.get(), vault_strings=vault.get(),
-                    include_protection=inc.get(), no_prepend=prep.get(), no_ffi=ffi.get(),
-                    sealed=seal.get(), enforce_manifest=enfman.get(), manifest=man.get(),
-                    php=php.get() or "php")
+                return actions.pack(*args, **kwargs)
 
             warn_prepend = inc.get() and not prep.get()
 
@@ -1001,8 +2174,8 @@ class Assistant(tk.Tk):
             pw = self._encrypt_password(enc, Path(out.get()).name)
         except ValueError:
             return
-        path, encrypted = out.get(), enc.get()
-        self._run_async(lambda: actions.create_owner(Path(path), recovery.get(), pw, encrypted),
+        path, encrypted, with_recovery = out.get(), enc.get(), recovery.get()
+        self._run_async(lambda: actions.create_owner(Path(path), with_recovery, pw, encrypted),
                         lambda r: self._key_saved("owner_created", path, encrypted))
 
     def _do_create_recipient(self, out, label, enc):
@@ -1014,8 +2187,8 @@ class Assistant(tk.Tk):
             pw = self._encrypt_password(enc, Path(out.get()).name)
         except ValueError:
             return
-        path, encrypted = out.get(), enc.get()
-        self._run_async(lambda: actions.create_recipient(Path(path), label.get(), pw, encrypted),
+        path, encrypted, name = out.get(), enc.get(), label.get()
+        self._run_async(lambda: actions.create_recipient(Path(path), name, pw, encrypted),
                         lambda r: self._key_saved("recipient_created", path, encrypted))
 
     def _key_saved(self, key, path, encrypted):
@@ -1033,8 +2206,8 @@ class Assistant(tk.Tk):
             pw = self._password_for(rec_in.get())
         except ValueError:
             return
-        target = pub_out.get()
-        self._run_async(lambda: actions.export_public(Path(rec_in.get()), pw, Path(target)),
+        source, target = rec_in.get(), pub_out.get()
+        self._run_async(lambda: actions.export_public(Path(source), pw, Path(target)),
                         lambda r: messagebox.showinfo(self.t("done"), self.t("saved_at", path=target)))
 
     def _do_export_developer(self, own_in, dev_out):
@@ -1046,8 +2219,8 @@ class Assistant(tk.Tk):
             pw = self._password_for(own_in.get())
         except ValueError:
             return
-        target = dev_out.get()
-        self._run_async(lambda: actions.export_developer(Path(own_in.get()), pw, Path(target)),
+        source, target = own_in.get(), dev_out.get()
+        self._run_async(lambda: actions.export_developer(Path(source), pw, Path(target)),
                         lambda r: messagebox.showinfo(self.t("done"), self.t("saved_at", path=target)))
 
     def _tab_identity(self, f):
@@ -1070,44 +2243,48 @@ class Assistant(tk.Tk):
                 rpw, opw = self._password_for(rec.get()), self._password_for(own.get())
             except ValueError:
                 return
-            self._run_async(lambda: actions.identity_add_recipient(
-                Path(identity.get()), Path(rec.get()), rpw, Path(own.get()), opw), self._identity_ok)
+            paths = Path(identity.get()), Path(rec.get()), Path(own.get())
+            self._run_async(lambda: actions.identity_add_recipient(paths[0], paths[1], rpw, paths[2], opw),
+                            self._identity_ok)
         ttk.Button(box, text=self.t("add"), command=add).pack(anchor="e")
+
+        def run(work, fields, *extra):
+            """work(identity, values...) off the UI thread, every value read here first: fields
+            (required, named for the message) and extra variables (checkboxes)."""
+            if self._idle() and self._need(identity_file=identity, **fields):
+                values = [Path(identity.get())] + [var.get() for var in (*fields.values(), *extra)]
+                self._run_async(lambda: work(*values), self._identity_ok)
 
         box = ttk.LabelFrame(f, text=self.t("id_set_dev"), padding=6)
         box.pack(fill="x", pady=3)
         dev = self._row(box, "developer_file", "file")
-        ttk.Button(box, text=self.t("add"), command=lambda: self._idle() and self._need(
-            identity_file=identity, developer_file=dev) and self._run_async(
-            lambda: actions.identity_set_developer(Path(identity.get()), Path(dev.get())),
-            self._identity_ok)).pack(anchor="e")
+        ttk.Button(box, text=self.t("add"), command=lambda: run(
+            lambda ident, d: actions.identity_set_developer(ident, Path(d)),
+            {"developer_file": dev})).pack(anchor="e")
 
         box = ttk.LabelFrame(f, text=self.t("id_remove_recipient"), padding=6)
         box.pack(fill="x", pady=3)
         pub = self._row(box, "public_file", "file")
-        ttk.Button(box, text=self.t("remove"), command=lambda: self._idle() and self._need(
-            identity_file=identity, public_file=pub) and self._run_async(
-            lambda: actions.identity_remove_recipient(Path(identity.get()), Path(pub.get())),
-            self._identity_ok)).pack(anchor="e")
+        ttk.Button(box, text=self.t("remove"), command=lambda: run(
+            lambda ident, p: actions.identity_remove_recipient(ident, Path(p)),
+            {"public_file": pub})).pack(anchor="e")
 
         box = ttk.LabelFrame(f, text=self.t("id_remove_dev"), padding=6)
         box.pack(fill="x", pady=3)
         dev_id = self._row(box, "developer_id")
-        ttk.Button(box, text=self.t("remove"), command=lambda: self._idle() and self._need(
-            identity_file=identity, developer_id=dev_id) and self._run_async(
-            lambda: actions.identity_remove_developer(Path(identity.get()), dev_id.get()),
-            self._identity_ok)).pack(anchor="e")
+        ttk.Button(box, text=self.t("remove"), command=lambda: run(
+            lambda ident, d: actions.identity_remove_developer(ident, d),
+            {"developer_id": dev_id})).pack(anchor="e")
 
         box = ttk.LabelFrame(f, text=self.t("id_min"), padding=6)
         box.pack(fill="x", pady=3)
         pkg = self._row(box, "package_dir", "dir")
         mindown = tk.BooleanVar()
         ttk.Checkbutton(box, text=self.t("opt_allow_downgrade"), variable=mindown).pack(anchor="w")
-        ttk.Button(box, text=self.t("run"), command=lambda: self._idle() and self._need(
-            identity_file=identity, package_dir=pkg) and self._run_async(
-            lambda: actions.identity_set_minimum(Path(identity.get()), package=Path(pkg.get()),
-                                                 allow_downgrade=mindown.get()),
-            self._identity_ok)).pack(anchor="e")
+        ttk.Button(box, text=self.t("run"), command=lambda: run(
+            lambda ident, package, downgrade: actions.identity_set_minimum(
+                ident, package=Path(package), allow_downgrade=downgrade),
+            {"package_dir": pkg}, mindown)).pack(anchor="e")
 
     def _identity_ok(self, _result):
         messagebox.showinfo(self.t("done"), self.t("done") + "\n\n" + self.t("restart_note"))
@@ -1128,7 +2305,8 @@ class Assistant(tk.Tk):
                 pw = self._password_for(own.get())
             except ValueError:
                 return
-            self._run_async(lambda: actions.rotate_new_recovery(Path(own.get()), pw, pw is not None),
+            owner_path = Path(own.get())
+            self._run_async(lambda: actions.rotate_new_recovery(owner_path, pw, pw is not None),
                             lambda r: messagebox.showinfo(self.t("done"), self.t("done")))
         ttk.Button(box, text=self.t("run"), command=new_rec).pack(anchor="e")
 
@@ -1157,8 +2335,9 @@ class Assistant(tk.Tk):
                     outpw = None                                # unencrypted, knowingly
             except ValueError:
                 return
+            owner_path, new_path = Path(own2.get()), Path(out.get())
             self._run_async(lambda: actions.rotate_promote_recovery(
-                Path(own2.get()), pw, Path(out.get()), outpw, outpw is not None),
+                owner_path, pw, new_path, outpw, outpw is not None),
                 lambda r: messagebox.showinfo(self.t("done"), self.t("done")))
         ttk.Button(box, text=self.t("run"), command=promote).pack(anchor="e")
 
@@ -1385,14 +2564,14 @@ def main():
         # Headless check that the (possibly frozen) bundle wires up: encoder import, actions and
         # the window build, without entering the event loop. Prints OK and exits 0.
         app = Assistant()
-        if len(app.nb.tabs()) != 8:
+        if len(app.nb.tabs()) != 10:
             raise SystemExit("selftest failed: unexpected tab count")
         app._switch_language(1)
         app._detector.join(60)            # let the PHP search finish (no half-run process at exit)
         app.destroy()
         print("selftest ok:", actions.new_project(), "| php:", actions.find_php() or "not found")
         return
-    Assistant().mainloop()
+    Assistant(unlock_store=True).mainloop()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 # Performance and deployment
 
+**English** · [Español](es/RENDIMIENTO.md)
+
 Ground rule for this document, set by the project: **security prevails, speed comes second.** Every
 option below is judged first by what it exposes and only then by how fast it is. Nothing here trades
 away a protection to go faster; where an option changes the exposure at all, that change is stated
@@ -262,6 +264,32 @@ No cryptographic change — each bundle is still signed and encrypted.
   bundles. Do not bundle `vendor/` or the framework — leave those flat for OPcache (above).
 - Trade-off: a bundle is decrypted whole even if one class is used, so group by module cohesion, not
   the whole app into one file. Keep one-class-per-file only where a PSR-4 autoloader requires it.
+
+## The verification cache's digest (`envelock.cache_digest`, next version)
+
+A warm worker no longer verifies a signature, but it still has to recognise the file: it hashes the
+WHOLE container on every request (ciphertext included, since anyone holding the content key could
+forge a ciphertext for a given GCM tag) and looks the digest up in the per-worker cache. That digest
+was the largest per-request cost of a warm file, and it grows with the file: bytecode images, larger
+than their source, paid the most. It is now SHA-256 where the CPU computes it in hardware (SHA
+extensions: every AMD Zen, Intel since Ice Lake and Goldmont, ARMv8) and BLAKE2b elsewhere, about 1.8x
+faster in software (measured with OpenSSL on a Core i3-9100: SHA-256 about 470 MB/s, BLAKE2b about
+820 MB/s). Either is a collision-resistant digest of every byte; signatures and the manifest's digests
+are unchanged. `envelock.cache_digest` (default `auto`; `sha256` or `blake2b` force one) is read at
+startup, and phpinfo() shows the one in use.
+
+Measured with `scripts/bench.py`'s warm arm (PHP 8.4.27 NTS, `php-cgi -T 40`, 150 files of about
+20 KB, that CPU without SHA instructions, WSL1, min of 5 alternated rounds; µs per file):
+
+| | Plain PHP, no OPcache | Source mode | Default pack (runtime manifest) | Bytecode mode |
+|---|---|---|---|---|
+| 1.1.2 | 268.4 | 330.2 | 340.1 | 295.9 |
+| Now | 268.4 | 312.1 (−5.5 %) | 329.2 (−3 %) | 234.7 (−21 %) |
+
+Source mode's overhead over plain PHP fell from 62 to 44 µs per file (−29 %), and bytecode mode is
+now 13 % faster than the same code unencrypted without OPcache (it was 10 % slower). Where the CPU
+has SHA instructions nothing changes in the digest (SHA-256 was already fast there). Bytecode mode
+also no longer wipes the request buffer's public ciphertext on every request.
 
 ## Safe micro-optimizations (no security change)
 

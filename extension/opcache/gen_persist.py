@@ -173,6 +173,7 @@ RESOLVE = {
     "__has_feature(address_sanitizer)": False,
 }
 
+HEADER_WIDTH = 74     # every framed line of HEADER
 HEADER = """/*
   +----------------------------------------------------------------------+
   | Envelock — bytecode layer (objective O1)                             |
@@ -183,7 +184,7 @@ HEADER = """/*
   | Regenerate with: python3 extension/opcache/gen_persist.py PHP_SRC VER|
   |                                                                      |
   | Adapted from Zend OPcache's ext/opcache/{upstream}                   |
-  | (c) The PHP Group, PHP License 3.01 — see NOTICE for provenance.     |
+  | (c) The PHP Group, {licence} — see NOTICE for provenance.{pad}|
   |                                                                      |
   | Changes from upstream: symbols renamed zend_* -> envelock_*, the     |
   | shared-memory allocator replaced by the process-memory arena in      |
@@ -573,7 +574,12 @@ def transform(source_text, upstream_name, windows):
     body = unstatic(METAINFO.sub("", body))
     # The preamble ends at the first definition; drop the trailing blank run it leaves behind.
     body = re.sub(r"\n{3,}", "\n\n", body).strip() + "\n"
-    return HEADER.format(upstream=upstream_name) + body
+    # The upstream licence, as the copied header states it (PHP License 3.01 up to 8.5, the
+    # Modified BSD License from 8.6), in a framed line as wide as the others.
+    licence = ("Modified BSD License" if "SPDX-License-Identifier: BSD-3-Clause" in source_text
+               else "PHP License 3.01")
+    pad = " " * (HEADER_WIDTH - len(f"  | (c) The PHP Group, {licence} — see NOTICE for provenance.|"))
+    return HEADER.format(upstream=upstream_name, licence=licence, pad=pad) + body
 
 
 TARGETS = (("zend_persist.c", "envelock_persist.c"),

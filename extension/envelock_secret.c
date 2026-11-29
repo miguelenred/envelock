@@ -30,8 +30,10 @@
 # endif
 #endif
 
-/* The identity key block is 64 recipients x 32 bytes; 64 KiB leaves room for the key cache
- * without making the fallback (which is locked, and so charged against RLIMIT_MEMLOCK) large. */
+/* The identity key block is 64 recipients x 32 bytes; 64 KiB holds it with room to spare without
+ * making the fallback (which is locked, and so charged against RLIMIT_MEMLOCK) large. (The per-worker
+ * package-key cache is not kept here: its entries are pemalloc'd, mlocked and MADV_DONTDUMP'd one by
+ * one, see envelock_open in envelock.c.) */
 #define ENVELOCK_SECRET_ARENA (64 * 1024)
 
 static unsigned char *envelock_secret_base = NULL;

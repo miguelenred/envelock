@@ -510,6 +510,21 @@ def test_enc16_lint_writes_no_temporary_file(monkeypatch):
     assert a._php_lint_error_line(PHP, b"<?php\nclass A { public $x = \\strlen('ab'); }\n") == 2
 
 
+@needs_php
+def test_lint_reports_the_fatal_line_not_an_earlier_deprecation():
+    """Audit 2026-11-29: a compile-time deprecation printed before the real error ("${x}" since PHP
+    8.2) was taken for the error's line, and --vault-strings then left good runtime literals in
+    clear while hunting the real one."""
+    source = b"<?php\n$x = 1; $s = \"${x}\";\nclass A { public $v = \\strlen('ab'); }\n"
+    assert a._php_lint_error_line(PHP, source) == 3
+    vaulted, lits, _ = a._vault_pass({"x.php": b"<?php\n$y = 1; $s = \"${y}\";\n"
+                                                b"$a = 'runtime-secret-one';\n"
+                                                b"class G { private string $greeting = 'Hello'; }\n"
+                                                b"echo $a, $s, \"\\n\";\n"}, PHP)
+    assert b"runtime-secret-one" in lits["x.php"]
+    assert b"runtime-secret-one" not in vaulted["x.php"]
+
+
 # --- ENC-17: demo recipient refused in any spelling ---------------------------------------------------
 
 @pytest.mark.parametrize("spelling", ["upper", "top-bit"])
@@ -935,3 +950,112 @@ def test_licence_written_into_new_nested_folders_is_reachable(tmp_path):
     os.chmod(tmp_path / "lic", 0o750)
     a.write_public(tmp_path / "lic" / "c" / "licence.bin", b"LICENCE")
     assert stat.S_IMODE(os.stat(tmp_path / "lic").st_mode) == 0o750
+
+
+# --- audit 2026-11-29: one signing key, one developer ------------------------------------------------
+
+def test_a_descriptor_cannot_claim_another_developers_key():
+    """B's recovery key set to A's primary (public data) made the loader give A's packages to B."""
+    alice = a.make_owner(with_recovery=True)
+    store = a.add_recipient_to_store(None, a.make_recipient("srv"), alice)
+    mallory = a.developer_public(a.make_owner())
+    mallory["recovery_public"] = alice["signing_public"]
+    with pytest.raises(ValueError, match="two developers"):
+        a.set_developer(store, mallory)
+    _, developers = a.parse_identity_store(store)
+    with pytest.raises(ValueError, match="two developers"):
+        a.build_identity_store([a.parse_identity_store(store)[0][0]],
+                               developers + [developers[0][:32] + bytes(32)])
+
+
+def test_developer_set_promotes_the_recovery_key_in_place_and_keeps_the_minimums():
+    owner = a.make_owner(with_recovery=True)
+    project = "6a7f4d3e-2b1c-4d5e-8f90-123456789abc"
+    store = a.add_recipient_to_store(None, a.make_recipient("srv"), owner)
+    old_primary = bytes.fromhex(owner["signing_public"])
+    store = a.set_minimum(store, project, 7, old_primary)
+    promoted = a.promote_recovery(owner)
+    with pytest.raises(ValueError, match="developer set"):
+        a.add_recipient_to_store(store, a.make_recipient("srv2"), promoted)
+    store = a.set_developer(store, a.developer_public(promoted))
+    _, developers = a.parse_identity_store(store)
+    assert developers == [bytes.fromhex(promoted["signing_public"]) + bytes.fromhex(promoted["recovery_public"])]
+    minimums = a.identity_minimums(store)
+    assert minimums == {(a.uuid.UUID(project).bytes, bytes.fromhex(promoted["signing_public"])): 7}
+
+
+# --- audit 2026-11-29: encoder ---------------------------------------------------------------------
+
+def test_a_name_the_runtime_manifest_refuses_is_refused_at_pack(tmp_path, material):
+    """A backslash in an asset name passes --target linux, but the loader refuses any manifest entry
+    holding one, and with it every file of the package: refuse it when packing."""
+    if os.name == "nt":
+        pytest.skip("a backslash cannot be part of a file name on Windows")
+    src = source_tree(tmp_path, {"index.php": b"<?php echo 1;", "a\\b.css": b"body{}"})
+    with pytest.raises(ValueError, match="runtime manifest refuses"):
+        pack(material, src, tmp_path / "out", assets=["*.css"], target_os="linux", enforce_manifest=True)
+
+
+def test_a_large_store_backup_is_not_copied_as_an_asset(tmp_path, material):
+    big = b'{\n  "kind": "envelock-store-backup",\n  "ciphertext": "' + b"A" * 200_000 + b'"\n}\n'
+    src = source_tree(tmp_path, {"index.php": b"<?php echo 1;", "keep/store.json": big})
+    with pytest.raises(ValueError, match="private configurations"):
+        pack(material, src, tmp_path / "out", assets=["keep/*"])
+
+
+def test_the_manifests_list_what_the_packer_wrote(tmp_path, material, monkeypatch):
+    """A file dropped into the staging folder while packing is refused, never signed."""
+    src = source_tree(tmp_path, {"index.php": b"<?php echo 1;"})
+    real = a.build_manifest
+
+    def planting(root, *args, **kwargs):
+        (root / "shell.php").write_bytes(b"<?php system($_GET['c']);")
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(a, "build_manifest", planting)
+    with pytest.raises(ValueError, match="not written by the packer"):
+        pack(material, src, tmp_path / "out", manifest=True)
+    assert not (tmp_path / "out").exists()
+
+
+def test_minimum_from_a_package_refuses_a_folder_mixing_releases(tmp_path, material):
+    owner, recipient, _ = material
+    project = str(uuid.uuid4())
+    src = source_tree(tmp_path, {"a.php": b"<?php echo 1;", "b.php": b"<?php echo 2;"})
+    for serial, out in ((5, "old"), (9, "new")):
+        a.pack_tree(src, tmp_path / out, [a.recipient_public(recipient)], owner, project, serial=serial)
+    identity = a.add_recipient_to_store(None, recipient, owner)
+    header, _ = a.package_release_header(tmp_path / "new", identity)
+    assert header["serial"] == 9
+    shutil.copy(tmp_path / "old" / "a.php", tmp_path / "new" / "aa-leftover.php")
+    with pytest.raises(ValueError, match="mixes files of different releases"):
+        a.package_release_header(tmp_path / "new", identity)
+
+
+def test_an_identity_changed_meanwhile_is_not_overwritten(tmp_path, material):
+    owner, recipient, _ = material
+    path = tmp_path / "identity.bin"
+    a.secret_write(path, a.add_recipient_to_store(None, recipient, owner))
+    before = a.bounded_read(path, a.IDENTITY_MAX_FILE)
+    project = str(uuid.uuid4())
+    mine = a.set_minimum(before, project, 5)
+    theirs = a.set_minimum(before, project, 10)
+    a.write_store(path, theirs, before)                 # the other command wins the race
+    with pytest.raises(ValueError, match="changed by another command"):
+        a.write_store(path, mine, before)
+    assert a.bounded_read(path, a.IDENTITY_MAX_FILE) == theirs
+
+
+def test_bytecode_refuses_a_deploy_root_others_can_write(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    if os.name == "nt":
+        user = a._current_user_sid_string()
+        a._set_windows_dacl(shared, ["(A;OICI;FA;;;SY)", f"(A;OICI;FA;;;{user})", "(A;OICI;0x1301bf;;;BU)"],
+                            True)
+    else:
+        os.chmod(shared, 0o777)
+    with pytest.raises(ValueError, match="only you, root or Administrators can write to"):
+        a._bytecode_pass({"x.php": b"<?php echo 1;"}, shared / "app")
+    assert not (shared / "app").exists()
+    assert a._folder_write_problem(tmp_path) is None

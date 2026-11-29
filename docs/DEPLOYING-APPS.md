@@ -1,5 +1,7 @@
 # Deploying a real application protected with Envelock
 
+**English** · [Español](es/DEPLOYING-APPS.md)
+
 Envelock protects **PHP code**. A real application (a CMS, a framework) is more than code: it is also
 assets (CSS, JS, JSON, images, fonts), a configuration file, and a writable area. A deployable tree
 is the encrypted `.php` files **plus** everything else, laid out exactly as the application expects.

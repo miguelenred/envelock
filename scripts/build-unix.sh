@@ -42,6 +42,7 @@ if printf '#include <string.h>\nint main(void) { return 0; }\n' \
 fi
 base_cflags="-O2 -fstack-protector-strong -fvisibility=hidden -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=$fortify -Wformat -Werror=format-security"
 base_ldflags=""
+module_ldflags=""
 if [ "$(uname -s)" = Linux ]; then
   base_ldflags="-Wl,-z,relro,-z,now,-z,noexecstack,-z,separate-code"
   base_cflags="$base_cflags -fstack-clash-protection"
@@ -72,7 +73,14 @@ if [ -n "${ENVELOCK_OPENSSL_STATIC:-}" ]; then
   fi
   export PKG_CONFIG_PATH="$osl_lib/pkgconfig"
   export PKG_CONFIG="${PKG_CONFIG:-pkg-config} --static"
-  base_ldflags="$base_ldflags -Wl,--exclude-libs,ALL"
+  case "$(uname -s)" in
+    # Apple's linker has no --exclude-libs: it is told the one symbol to export instead, on the
+    # module's own link only (EXTRA_LDFLAGS below): in LDFLAGS, configure's test programs, which have
+    # no get_module, failed to link ("C compiler cannot create executables"). macOS's two-level
+    # namespace already keeps the linked-in OpenSSL from clashing with PHP's own.
+    Darwin) module_ldflags="-Wl,-exported_symbol,_get_module" ;;
+    *)      base_ldflags="$base_ldflags -Wl,--exclude-libs,ALL" ;;
+  esac
 fi
 # Inherited CFLAGS/LDFLAGS FIRST, hardening LAST: with -f*/-D*/-z options the compiler and linker
 # take the last occurrence, so the hardening must win over any conflicting inherited value (an
@@ -85,7 +93,7 @@ export LDFLAGS="${LDFLAGS:-} $base_ldflags"
   # -ffile-prefix-map: no temporary build path embedded in the binary (reproducible builds).
   CFLAGS="${CFLAGS:-} $base_cflags -ffile-prefix-map=$scratch=." \
     ./configure --enable-envelock --with-php-config="$(command -v "$phpconfig")"
-  make -j"${ENVELOCK_JOBS:-2}"
+  make -j"${ENVELOCK_JOBS:-2}" ${module_ldflags:+EXTRA_LDFLAGS="$module_ldflags"}
 )
 module="$scratch/modules/envelock.so"
 if command -v strip >/dev/null 2>&1; then
@@ -124,12 +132,17 @@ if printf '%s\n' "$exported" | grep -Eq 'envelock_|bc_emit|bc_run'; then
 fi
 if [ -n "${ENVELOCK_OPENSSL_STATIC:-}" ]; then
   # The portable module must neither need the system OpenSSL nor export its own copy's symbols.
-  if readelf -d "$module" | grep -E 'NEEDED.*(libssl|libcrypto)' >&2; then
+  case "$(uname -s)" in
+    Darwin) needs_openssl="$(otool -L "$module" | tail -n +2 | grep -E 'lib(ssl|crypto)' || true)" ;;
+    *)      needs_openssl="$(readelf -d "$module" | grep -E 'NEEDED.*(libssl|libcrypto)' || true)" ;;
+  esac
+  if [ -n "$needs_openssl" ]; then
+    printf '%s\n' "$needs_openssl" >&2
     echo "PORTABILITY: the module still needs the system OpenSSL (ENVELOCK_OPENSSL_STATIC)" >&2; exit 1
   fi
   # __bss_start/_edata/_end: section markers older linkers (binutils 2.30, RHEL 8) put in the
-  # dynamic table of every shared object; they carry no code.
-  others="$(printf '%s\n' "$exported" | grep -Ev '^(get_module|_init|_fini|__bss_start|_edata|_end|)$' || true)"
+  # dynamic table of every shared object; they carry no code. On macOS the name has a leading _.
+  others="$(printf '%s\n' "$exported" | grep -Ev '^(_?get_module|_init|_fini|__bss_start|_edata|_end|)$' || true)"
   if [ -n "$others" ]; then
     echo "PORTABILITY: the module exports symbols other than get_module:" >&2
     printf '%s\n' "$others" | head -20 >&2; exit 1

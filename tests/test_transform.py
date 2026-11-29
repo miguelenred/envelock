@@ -296,6 +296,17 @@ def test_encode_strings_keeps_behaviour_and_hides_literals(tmp_path):
 
 
 @needs_php
+def test_encode_strings_keeps_line_numbers_after_a_multiline_literal(tmp_path):
+    """Audit 2026-11-29: a literal holding a real line break became one line, so __LINE__ and stack
+    traces moved for the rest of the file."""
+    source = (b"<?php\n$a = 'one\ntwo';\n$b = \"x\ny\nz\";\n"
+              b"echo __LINE__, strlen($a . $b), \"\\n\";\n")
+    original, encoded = transform(tmp_path, source, encode_strings=True)
+    assert encoded.read_bytes().count(b"\n") == source.count(b"\n")
+    assert run_php(original) == run_php(encoded) == "712\n"
+
+
+@needs_php
 def test_encode_strings_composes_with_obfuscate(tmp_path):
     """--encode-strings with --obfuscate: identical behaviour. Interpolated strings keep their
     (renamed) variables; single-quoted literals used by call_user_func keep their value."""

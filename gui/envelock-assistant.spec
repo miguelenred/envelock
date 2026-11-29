@@ -5,6 +5,7 @@
 # runtime (via sys._MEIPASS); because they are not statically analysed, every module they import
 # is declared below so it is bundled.
 import os
+import sys
 
 from PyInstaller.utils.hooks import collect_all
 
@@ -15,9 +16,9 @@ root = os.path.abspath(os.getcwd())
 # 'shlex'" killed --selftest on Windows); tests/test_gui_actions.py checks this list against the
 # imports of those three files.
 hidden = [
-    "argparse", "base64", "calendar", "ctypes", "ctypes.util", "ctypes.wintypes", "fnmatch", "getpass",
-    "glob", "hashlib", "http.server", "importlib.util", "io", "json", "os", "re", "secrets", "shlex",
-    "shutil", "signal", "socket", "ssl", "stat", "struct", "subprocess", "tempfile", "threading", "time",
+    "argparse", "base64", "calendar", "contextlib", "ctypes", "ctypes.util", "ctypes.wintypes", "fnmatch",
+    "getpass", "glob", "hashlib", "hmac", "http.server", "importlib.util", "io", "json", "os", "re", "secrets", "shlex",
+    "shutil", "signal", "socket", "sqlite3", "ssl", "stat", "struct", "subprocess", "tempfile", "threading", "time",
     "types", "unicodedata", "urllib.parse", "urllib.request", "uuid", "zipfile",
 ]
 crypto_datas, crypto_binaries, crypto_hidden = collect_all("cryptography")
@@ -38,10 +39,30 @@ a = Analysis(
     noarchive=False,
 )
 pyz = PYZ(a.pure)
-exe = EXE(
-    pyz, a.scripts, a.binaries, a.datas, [],
-    name="envelock-assistant",
-    console=False,          # windowed app, no terminal
-    strip=False,
-    upx=False,
-)
+if sys.platform == "darwin":
+    # macOS: an application bundle ("Envelock Assistant.app"), built as a folder inside it; a
+    # one-file windowed bundle is deprecated by PyInstaller on macOS. Ad-hoc signed by PyInstaller
+    # (Apple silicon runs nothing unsigned); not notarized: see docs/BUILDING.md.
+    exe = EXE(
+        pyz, a.scripts, [],
+        exclude_binaries=True,
+        name="envelock-assistant",
+        console=False,
+        strip=False,
+        upx=False,
+    )
+    coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="envelock-assistant")
+    app = BUNDLE(
+        coll,
+        name="Envelock Assistant.app",
+        bundle_identifier="es.miguelenred.envelock.assistant",
+        info_plist={"CFBundleDisplayName": "Envelock Assistant", "NSHighResolutionCapable": True},
+    )
+else:
+    exe = EXE(
+        pyz, a.scripts, a.binaries, a.datas, [],
+        name="envelock-assistant",
+        console=False,          # windowed app, no terminal
+        strip=False,
+        upx=False,
+    )

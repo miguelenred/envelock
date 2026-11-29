@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import base64
 import calendar
+import contextlib
 import fnmatch
 import getpass
 import glob
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -27,6 +29,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import sqlite3
 import stat
 import struct
 import subprocess  # nosec B404 # only runs the operator's php CLI (--strip-comments/--obfuscate)
@@ -815,28 +818,36 @@ def new_password(args) -> bytes | None:
     return password_from_user(True)
 
 
+def password_key(password: bytes, salt: bytes) -> bytes:
+    """The 32-byte key every Envelock password protects with: scrypt n=2^17, r=8, p=1 (about
+    128 MiB and a fraction of a second per derivation, on purpose)."""
+    return Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password)
+
+
+def check_password(password: bytes) -> None:
+    if len(password.decode("utf-8", "replace")) < 16:     # characters (L-04)
+        raise ValueError("Password too short (at least 16 characters)")
+
+
+def encrypt_config_bytes(data: bytes, password: bytes) -> dict:
+    """The envelock-encrypted envelope of data (a private key file's JSON) under password."""
+    check_password(password)
+    salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
+    ciphertext = AESGCM(password_key(password, salt)).encrypt(nonce, data, CONFIG_AAD)
+    return {
+        "kind": "envelock-encrypted",
+        "format": 1,
+        "kdf": "scrypt-131072-8-1",
+        "salt": salt.hex(),
+        "nonce": nonce.hex(),
+        "ciphertext": ciphertext.hex(),
+    }
+
+
 def save_json(path: Path, value: dict, password: bytes | None = None, like: Path | None = None) -> None:
     data = (json.dumps(value, indent=2) + "\n").encode()
     if password is not None:
-        if len(password.decode("utf-8", "replace")) < 16:     # characters (L-04)
-            raise ValueError("Password too short (at least 16 characters)")
-        salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
-        key = Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password)
-        ciphertext = AESGCM(key).encrypt(nonce, data, CONFIG_AAD)
-        data = (
-            json.dumps(
-                {
-                    "kind": "envelock-encrypted",
-                    "format": 1,
-                    "kdf": "scrypt-131072-8-1",
-                    "salt": salt.hex(),
-                    "nonce": nonce.hex(),
-                    "ciphertext": ciphertext.hex(),
-                },
-                indent=2,
-            )
-            + "\n"
-        ).encode()
+        data = (json.dumps(encrypt_config_bytes(data, password), indent=2) + "\n").encode()
     secret_write(path, data, like)
 
 
@@ -924,11 +935,7 @@ def read_config_with_password(
     a file updated in place can be re-encrypted with the same password."""
     obj = json.loads(bounded_read(path, 64 * 1024))
     if isinstance(obj, dict) and obj.get("kind") == "envelock-encrypted":
-        if obj.get("format") != 1 or obj.get("kdf") != "scrypt-131072-8-1":
-            raise ValueError("Unknown encrypted key format")
-        salt, nonce = bytes.fromhex(obj["salt"]), bytes.fromhex(obj["nonce"])
-        if len(salt) != 16 or len(nonce) != 12:
-            raise ValueError("Invalid encrypted key header")
+        _encrypted_config_header(obj)
         asked = password is None
         password = password_from_user() if asked else password
         candidates = [password]
@@ -936,11 +943,10 @@ def read_config_with_password(
             legacy = _legacy_password_file()
             if legacy is not None:
                 candidates.append(legacy)
-        ciphertext, opened = bytes.fromhex(obj["ciphertext"]), None
+        opened = None
         for candidate in candidates:
-            key = Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(candidate)
             try:
-                opened = json.loads(AESGCM(key).decrypt(nonce, ciphertext, CONFIG_AAD))
+                opened = json.loads(decrypt_config_bytes(obj, candidate))
             except InvalidTag:
                 continue
             password = candidate
@@ -951,6 +957,23 @@ def read_config_with_password(
     else:
         password = None
     return validate_config(obj, kind), password
+
+
+def _encrypted_config_header(obj: dict) -> tuple[bytes, bytes]:
+    if obj.get("format") != 1 or obj.get("kdf") != "scrypt-131072-8-1":
+        raise ValueError("Unknown encrypted key format")
+    salt, nonce = bytes.fromhex(obj["salt"]), bytes.fromhex(obj["nonce"])
+    if len(salt) != 16 or len(nonce) != 12:
+        raise ValueError("Invalid encrypted key header")
+    return salt, nonce
+
+
+def decrypt_config_bytes(obj: dict, password: bytes) -> bytes:
+    """The plaintext of an envelock-encrypted envelope; InvalidTag for a wrong password or a
+    tampered envelope."""
+    salt, nonce = _encrypted_config_header(obj)
+    return AESGCM(password_key(password, salt)).decrypt(nonce, bytes.fromhex(obj["ciphertext"]),
+                                                        CONFIG_AAD)
 
 
 def raw_private(key: Ed25519PrivateKey) -> bytes:
@@ -1189,6 +1212,22 @@ def build_identity_store(recipients: list[bytes], developers: list[bytes],
         len(d) != IDENTITY_DEVELOPER for d in developers
     ):
         raise ValueError("Identity entry with incorrect size")
+    # One signing key belongs to one developer. The loader gives a package to the first developer
+    # whose primary or recovery key verifies it, so a developer whose recovery key was another's
+    # primary (public data: anyone can put it in a descriptor) was given that other developer's
+    # packages: its minimums could block them, and removing it dropped theirs (audit 2026-11-29).
+    # The loader refuses such a file too.
+    keys_seen: set[bytes] = set()
+    for developer in developers:
+        for key in (developer[:32], developer[32:64]):
+            if key == ZERO32:
+                continue
+            if key in keys_seen:
+                raise ValueError("A signing key would be trusted for two developers (as one's primary "
+                                 "or recovery key and another's): each key may belong to one developer "
+                                 "only. After 'owner promote-recovery', 'developer set' with the new "
+                                 "descriptor promotes the recovery key in place.")
+            keys_seen.add(key)
     blocks = []
     for (project, dev_pub), serial in sorted(minimums.items()):
         if len(dev_pub) != 32:
@@ -1389,6 +1428,49 @@ def first_protected_file(package_dir: Path) -> bytes:
     raise ValueError("No protected file found in the package folder")
 
 
+def package_release_header(package_dir: Path, identity: bytes) -> tuple[dict, bytes]:
+    """The signed header, and the trusted signer, of the release in a package folder, for
+    'minimum set --package'. EVERY protected file is read and verified against the identity's
+    developers, without following links or junctions, and all must be one release (project,
+    release, serial) of one developer: one file alone -- the first in name order -- let a leftover
+    of an older release (an rsync without --delete) or a planted foreign file decide the project and
+    the minimum (audit 2026-11-29)."""
+    if not package_dir.is_dir() or package_dir.is_symlink():
+        raise ValueError("The package path is not a folder")
+    signers = identity_signers(identity)
+    found: tuple[dict, bytes] | None = None
+    first = None
+    for folder, dirs, files in os.walk(package_dir, followlinks=False):
+        for name in dirs:
+            if _is_link_or_reparse(os.lstat(os.path.join(folder, name))):
+                raise ValueError(f"The package folder holds a link or junction: {name}")
+        for name in sorted(files):
+            path = Path(folder) / name
+            info = os.lstat(path)
+            if _is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                with path.open("rb") as handle:
+                    head = handle.read(len(STUB))
+            except OSError:
+                continue
+            if head not in STUBS:
+                continue
+            header, signer = verified_header_and_signer(bounded_read(path, MAX_SOURCE + 8 * 1024 * 1024),
+                                                        signers)
+            this = (header["project"], header["release"], header["serial"],
+                    developer_primary_for_signer(identity, signer))
+            if found is None:
+                found, first = (header, signer), this
+            elif this != first:
+                raise ValueError("The package folder mixes files of different releases or developers "
+                                 f"({path.relative_to(package_dir).as_posix()}): set the minimum from a "
+                                 "clean copy of one release")
+    if found is None:
+        raise ValueError("No protected file found in the package folder")
+    return found
+
+
 def identity_bytes(identity: dict) -> bytes:
     """One-project identity bundle (convenience). SECRET."""
     return identity_bundle_bytes([identity])
@@ -1551,6 +1633,10 @@ def add_recipient_to_store(existing: bytes | None, recipient: dict, owner: dict)
         recipients.append(entry)
     primary = bytes.fromhex(owner["signing_public"])
     recovery = bytes.fromhex(owner["recovery_public"]) if owner.get("recovery_public") else ZERO32
+    if any(dev[32:64] == primary for dev in developers):
+        raise ValueError("This owner's signing key is the recovery key of a trusted developer (after "
+                         "'owner promote-recovery'): run 'developer set' with its developer descriptor "
+                         "first, which promotes it, then add the recipient")
     for index, dev in enumerate(developers):
         if dev[:32] == primary:
             if dev[32:64] == ZERO32 and recovery != ZERO32:
@@ -1568,10 +1654,16 @@ def add_recipient_to_store(existing: bytes | None, recipient: dict, owner: dict)
 
 
 def set_developer(existing: bytes, developer: dict, remove_recovery: bool = False) -> bytes:
-    """Add a trusted developer to the identity file, or update the recovery key of an existing
-    one (same primary key). Dropping an existing recovery key requires remove_recovery."""
+    """Add a trusted developer to the identity file, update the recovery key of an existing one
+    (same primary key), or, when the descriptor's primary key is the recovery key of a trusted
+    developer (`owner promote-recovery`), promote it: that developer's record now holds the new
+    primary and recovery keys, its old primary key is no longer trusted, and the project minimums
+    bound to it carry over to the new key (audit 2026-11-29: the rotation used to add a second
+    developer, then remove the old one and its minimums with it). Dropping an existing recovery key
+    requires remove_recovery."""
     validate_config(developer, "envelock-developer-public")
     recipients, developers = parse_identity_store(existing)
+    minimums = identity_minimums(existing)
     primary = bytes.fromhex(developer["signing_public"])
     recovery = bytes.fromhex(developer["recovery_public"]) if developer.get("recovery_public") else ZERO32
     for index, dev in enumerate(developers):
@@ -1584,8 +1676,18 @@ def set_developer(existing: bytes, developer: dict, remove_recovery: bool = Fals
             developers[index] = primary + recovery
             break
     else:
-        developers.append(primary + recovery)
-    return build_identity_store(recipients, developers, identity_minimums(existing))
+        promoted = next((i for i, dev in enumerate(developers) if dev[32:64] == primary), None)
+        if promoted is None:
+            developers.append(primary + recovery)
+        else:
+            retired = developers[promoted][:32]
+            developers[promoted] = primary + recovery
+            carried: dict[tuple[bytes, bytes], int] = {}
+            for (project, dev_pub), serial in minimums.items():
+                key = (project, primary if dev_pub == retired else dev_pub)
+                carried[key] = max(serial, carried.get(key, 0))
+            minimums = carried
+    return build_identity_store(recipients, developers, minimums)
 
 
 def remove_recipient(existing: bytes, x25519_public: str) -> bytes:
@@ -1624,11 +1726,22 @@ def remove_developer(existing: bytes, developer: str) -> bytes:
     return build_identity_store(recipients, kept, minimums)
 
 
-def write_store(path: Path, data: bytes) -> None:
-    """Atomic replace, so updating an identity file cannot leave it half-written."""
+_UNREAD = object()
+
+
+def write_store(path: Path, data: bytes, expected=_UNREAD) -> None:
+    """Atomic replace, so updating an identity file cannot leave it half-written. expected: the
+    content the change was computed from (None: there was no file). If the file is no longer that
+    when it is replaced, another command changed it meanwhile and its change would be lost (a
+    minimum raised from 5 to 10 back at 5): nothing is written (audit 2026-11-29)."""
     tmp = path.parent / (path.name + ".tmp-" + secrets.token_hex(4))
     try:
         secret_write(tmp, data, like=path)
+        if expected is not _UNREAD:
+            current = bounded_read(path, IDENTITY_MAX_FILE) if path.exists() else None
+            if current != expected:
+                raise ValueError(f"{path} was changed by another command while this one ran; nothing "
+                                 "was written: run it again")
         replace_file(tmp, path)
     finally:
         if tmp.exists():
@@ -1693,8 +1806,7 @@ def inspect_path(path: Path) -> dict:
         return {
             "kind": "envelock-licence",
             "format": lic["format"],
-            "expires": (time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(lic["expires"]))
-                        if lic["expires"] else "never"),
+            "expires": _utc_text(lic["expires"]) if lic["expires"] else "never",
             "machine": lic["machine"].hex() if lic["machine"] != ZERO32 else "any",
             "domain": lic["domain"].hex() if lic["domain"] != ZERO32 else "any",
             "ip": lic["ip"].hex() if lic["ip"] != ZERO32 else "any",
@@ -1751,15 +1863,21 @@ def manifest_signed_bytes(body: dict) -> bytes:
     return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def _tree_digests(root: Path) -> dict[str, bytes]:
+    """SHA-256 of every file under root, by relative path."""
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).digest()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
 def build_manifest(root: Path, project_id: bytes, release_id: bytes, serial: int,
-                   signer: Ed25519PrivateKey) -> bytes:
+                   signer: Ed25519PrivateKey, digests: dict[str, bytes] | None = None) -> bytes:
     """A signed inventory of every file under root (path -> SHA-256), for `verify` (C8). Detects a
     deleted, added, modified or swapped file after deployment. Signed with the owner's key; checked
-    with the matching public descriptor. Not a runtime loader check."""
-    files = {}
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            files[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+    with the matching public descriptor. Not a runtime loader check. digests: the files and their
+    SHA-256 as the packer wrote them (pack passes them, so what it signs is what it wrote, never
+    what another account may have put in the folder meanwhile, audit 2026-11-29)."""
+    digests = _tree_digests(root) if digests is None else digests
+    files = {name: digests[name].hex() for name in sorted(digests)}
     body = {
         "kind": "envelock-manifest",
         "format": FORMAT_VERSION,
@@ -1784,17 +1902,25 @@ MANIFEST_BIN_MAX = 16 * 1024 * 1024          # = ENVELOCK_MANIFEST_MAX in extens
 
 
 def build_manifest_bin(root: Path, project_id: bytes, release_id: bytes, serial: int,
-                       signer: Ed25519PrivateKey) -> bytes:
+                       signer: Ed25519PrivateKey, digests: dict[str, bytes] | None = None) -> bytes:
     """Signed binary inventory of every file under root (relative path | SHA-256), for the loader's
     runtime check (pack --enforce-manifest). Signed with the owner's key over all but the trailing
-    signature; the loader trusts it against the same developers it already trusts for the files."""
+    signature; the loader trusts it against the same developers it already trusts for the files.
+    digests: as for build_manifest."""
+    digests = _tree_digests(root) if digests is None else digests
     entries = []
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            rel = p.relative_to(root).as_posix().encode("utf-8")
-            if len(rel) > MAX_PATH:
-                raise ValueError("A packaged path is too long for the manifest")
-            entries.append((rel, hashlib.sha256(p.read_bytes()).digest()))
+    for name in sorted(digests):
+        rel = name.encode("utf-8")
+        if len(rel) > MAX_PATH:
+            raise ValueError("A packaged path is too long for the manifest")
+        # The loader's own rule for an entry (envelock.c): no backslash, NUL, leading slash or ".."
+        # segment. A name it would refuse makes it refuse EVERY file of the package at run time, so
+        # it is refused here, at pack (audit 2026-11-29: an asset "a\\b.css" packed for --target
+        # linux).
+        if b"\\" in rel or b"\x00" in rel or rel.startswith(b"/") or b".." in rel.split(b"/"):
+            raise ValueError(f"{name}: a name the loader's runtime manifest refuses (a backslash, "
+                             "an absolute path or a '..' segment); rename it or pack with --no-manifest")
+        entries.append((rel, digests[name]))
     body = (MANIFEST_BIN_MAGIC + bytes([FORMAT_VERSION, 0]) + project_id + release_id
             + struct.pack(">QI", serial, len(entries)))
     body += b"".join(struct.pack(">H", len(rel)) + rel + digest for rel, digest in entries)
@@ -2263,6 +2389,12 @@ def validate_asset(path: Path, data: bytes, allow_secret_assets: bool = False) -
             value = None
         if isinstance(value, dict) and str(value.get("kind", "")).startswith("envelock-"):
             raise ValueError(f"Do not distribute private configurations: {path.as_posix()}")
+    # A larger JSON is not parsed whole, but an Envelock document says what it is near its start
+    # ("kind" is its first field): a store backup (the whole store, base64, often far above 64 KiB)
+    # was copied in clear by a broad --asset, an offline brute-force target for every key in it
+    # (audit 2026-11-29).
+    if re.search(r'"kind"\s*:\s*"envelock-', text[:4096]):
+        raise ValueError(f"Do not distribute private configurations: {path.as_posix()}")
     # Credentials in an asset: assets are NOT encrypted, so a password/token/key would ship in clear.
     # Refuse unless the operator opts in after reviewing it (external audit A4 / ENV-AUD-15). Scanned
     # on EVERY asset's decoded text, not only a fixed extension list: gating on extensions let a
@@ -2745,7 +2877,9 @@ foreach ($in["files"] as $name => $b64) {
             if (!is_string($val) || $val === "") continue;
             $hex = "";
             for ($b = 0, $len = strlen($val); $b < $len; $b++) $hex .= sprintf("\\x%02x", ord($val[$b]));
-            $t[$i][1] = '"' . $hex . '"';
+            // A literal spanning lines becomes one line: the line breaks it held follow it as
+            // whitespace, so every line after it keeps its number (__LINE__, traces; audit 2026-11-29).
+            $t[$i][1] = '"' . $hex . '"' . str_repeat("\n", substr_count($t[$i][1], "\n"));
         }
     }
     if ($in["obfuscate_flow"]) {
@@ -3878,6 +4012,81 @@ echo json_encode($out);
 BYTECODE_BATCH = 500
 
 
+# SDDL access-right tokens (and their masks), to tell which entries of a folder's access list let
+# an account change what is in it.
+_SDDL_RIGHTS = {"FA": 0x1F01FF, "FR": 0x120089, "FW": 0x120116, "FX": 0x1200A0, "GA": 0x10000000,
+                "GR": 0x80000000, "GW": 0x40000000, "GX": 0x20000000, "SD": 0x10000, "RC": 0x20000,
+                "WD": 0x40000, "WO": 0x80000, "CC": 0x1, "DC": 0x2, "LC": 0x4, "SW": 0x8, "RP": 0x10,
+                "WP": 0x20, "DT": 0x40, "LO": 0x80, "CR": 0x100}
+# Add a file or a folder, delete one (or the folder), change its access list or owner, or any
+# generic write/all right.
+_FOLDER_WRITE_RIGHTS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
+_TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+
+
+def _sddl_mask(rights: str) -> int:
+    if rights.lower().startswith("0x"):
+        return int(rights, 16)
+    mask = 0
+    for i in range(0, len(rights), 2):
+        mask |= _SDDL_RIGHTS.get(rights[i:i + 2].upper(), 0xFFFFFFFF)   # unknown: assume anything
+    return mask
+
+
+def _folder_write_problem(folder: Path) -> str | None:
+    """Why an account other than you (root/SYSTEM/Administrators/TrustedInstaller aside) could add,
+    replace, rename or delete entries of folder, or None. POSIX: owned by you or root, and not
+    writable by group or others unless sticky (then nobody can move or delete what is yours).
+    Windows: no access entry giving another account a right to change the folder's content."""
+    if os.name == "nt":
+        try:
+            sddl = _windows_security_sddl(folder, info=_WIN_OWNER_INFO | _WIN_DACL_INFO)
+            trusted = {_windows_sid_string(_current_user_sid_string()), _windows_sid_string("SY"),
+                       _windows_sid_string("BA"), _TRUSTED_INSTALLER}
+            owner = re.search(r"O:(S-[0-9-]+|[A-Z]{2})", sddl)
+            if not owner or _windows_sid_string(owner.group(1)) not in trusted:
+                return "it is owned by another account"
+            _flags, aces = _parse_sddl_dacl(sddl)
+            for ace in aces:
+                fields = ace[1:-1].split(";")
+                if len(fields) < 6:
+                    return "it has an access entry of an unsupported form"
+                kind, flags, rights, sid = fields[0], _sddl_ace_flags(ace), fields[2], fields[5]
+                if kind in ("D", "OD"):
+                    continue
+                if kind not in ("A", "OA"):
+                    return "it has an access entry of an unsupported type"
+                if "IO" in flags and "CI" not in flags:
+                    continue        # applies to new files only, and every file here gets its own list
+                canonical = _windows_sid_string(sid)
+                if canonical in trusted or canonical in ("S-1-3-0", "S-1-3-4") or                         canonical.startswith(("S-1-15-2-", "S-1-15-3-")):    # your own sandboxed apps
+                    continue
+                if _sddl_mask(rights) & _FOLDER_WRITE_RIGHTS:
+                    return f"its access list lets {sid} change what is in it"
+        except (OSError, ValueError) as error:
+            return f"its access list cannot be read ({error})"
+        return None
+    try:
+        st = os.stat(folder)
+    except OSError as error:
+        return f"it cannot be read ({error})"
+    if st.st_uid not in (os.geteuid(), 0):
+        return "it is owned by another user"
+    if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+        return f"group or others can write to it (mode {oct(stat.S_IMODE(st.st_mode))})"
+    return None
+
+
+def _require_private_folder(folder: Path) -> None:
+    problem = _folder_write_problem(folder)
+    if problem:
+        raise ValueError(
+            f"--bytecode compiles the sources in place under the deploy root, and {folder}: {problem}. "
+            "Another account could swap a source for its own code while it compiles, and that code "
+            "would be signed into the package (audit 2026-11-29). Pack with a deploy root (and its "
+            "parent folder) that only you, root or Administrators can write to.")
+
+
 def _bytecode_pass(files: dict[str, bytes], deploy_root: Path, php: str = "php",
                    loader: str | None = None) -> dict[str, bytes]:
     """Compile every source into its bytecode image, at its deploy path (see the note above).
@@ -3896,9 +4105,25 @@ def _bytecode_pass(files: dict[str, bytes], deploy_root: Path, php: str = "php",
         # Record the directories THIS pass creates (deploy_root itself if missing, and folders below
         # it). The cleanup removes only these, never a directory that was already there — a
         # pre-existing deploy_root must survive a pass that fails or finds it empty (audit ENV-04).
+        # The nearest folder above the deploy root that exists: nobody else may move the root (or
+        # the folders this pass creates above it) away and put another tree in its place.
+        anchor = deploy_root.parent
+        while not anchor.exists() and anchor != anchor.parent:
+            anchor = anchor.parent
+        _require_private_folder(anchor)
         if not deploy_root.exists():
-            deploy_root.mkdir(parents=True)
-            created_dirs.add(deploy_root)
+            missing = [deploy_root]
+            while not missing[-1].parent.exists() and missing[-1].parent != missing[-1]:
+                missing.append(missing[-1].parent)
+            deploy_root.mkdir(parents=True, mode=0o700)
+            created_dirs.update(missing)          # every folder made here, the ones above it too
+            if os.name == "nt":
+                # A folder made under C:\ inherits "modify" for every user: give the one this pass
+                # makes (removed again at its end) an access list of its own.
+                _set_windows_dacl(deploy_root, ["(A;OICI;FA;;;SY)", "(A;OICI;FA;;;BA)",
+                                                f"(A;OICI;FA;;;{_current_user_sid_string()})"], True)
+        _require_private_folder(deploy_root)
+        written: dict[Path, tuple[bytes, tuple[int, int]]] = {}
         for name, data in files.items():
             target = deploy_root / name
             # Below the deploy root, never write THROUGH a link or junction (ENC-5): a folder that
@@ -3916,6 +4141,8 @@ def _bytecode_pass(files: dict[str, bytes], deploy_root: Path, php: str = "php",
                 if _is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
                     raise ValueError(f"--bytecode refuses to write {name} through {probe}: it is a "
                                      "link, junction or file, not a plain folder under the deploy root")
+                if probe not in created_dirs:
+                    _require_private_folder(probe)
             # These are the plaintext sources, on disk only while they compile. Create each one
             # read/write for the owner alone and atomically (O_EXCL / CREATE_NEW): that closes the
             # window in which another local user could read the source, and refuses to overwrite
@@ -3934,6 +4161,9 @@ def _bytecode_pass(files: dict[str, bytes], deploy_root: Path, php: str = "php",
             created.append(target)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
+                fh.flush()
+                info = os.fstat(fh.fileno())
+            written[target] = (hashlib.sha256(data).digest(), (info.st_dev, info.st_ino))
             paths[name] = str(target)
         # A build step, not runtime: lift memory_limit so a batch is not capped by the host's PHP
         # setting (the batch size, not memory_limit, is what bounds peak memory here).
@@ -3949,6 +4179,15 @@ def _bytecode_pass(files: dict[str, bytes], deploy_root: Path, php: str = "php",
         for start in range(0, len(items), BYTECODE_BATCH):
             batch = dict(items[start:start + BYTECODE_BATCH])
             images.update(_run_php(php, BYTECODE_PHP, {"files": batch}, "--bytecode", extra_args=extra))
+        # What was compiled is still what was written: the same file (device and inode), with the
+        # same content. Anything else means another account reached the folders after all.
+        for target, (digest, identity) in written.items():
+            info = os.lstat(target)
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != identity:
+                raise ValueError(f"--bytecode: {target} was replaced while it compiled; nothing was packed")
+            with open(target, "rb") as handle:
+                if hashlib.sha256(handle.read()).digest() != digest:
+                    raise ValueError(f"--bytecode: {target} changed while it compiled; nothing was packed")
         return {name: base64.b64decode(data) for name, data in images.items()}
     finally:
         # Remove what this pass wrote, deepest first: the source files, then ONLY the directories it
@@ -4026,16 +4265,20 @@ def _php_lint_error_line(php: str, source: bytes) -> int | None:
     except ValueError as error:
         raise ValueError(f"--vault-strings could not lint a transformed file: {error}") from None
     try:
+        # Only errors are reported (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR = 85): a
+        # compile-time deprecation or warning printed first ((integer) casts on 8.5, implicitly
+        # nullable parameters on 8.4, "${x}" on 8.2) used to be taken for the error's line, so the
+        # vault pass left good literals in clear while hunting the real one (audit 2026-11-29).
         result = subprocess.run(  # nosec B603 # fixed argument list, no shell
-            [exe, "-n", "-d", "display_errors=stderr", "-l"], input=source, capture_output=True,
-            timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            [exe, "-n", "-d", "display_errors=stderr", "-d", "error_reporting=85", "-l"], input=source,
+            capture_output=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"--vault-strings could not lint a transformed file: {error}") from error
     if result.returncode == 0:
         return None
     text = (result.stderr + result.stdout).decode(errors="replace")
-    match = re.search(r" on line (\d+)", text)
+    match = re.search(r"(?:Parse|Fatal) error: .*? on line (\d+)", text)
     if match:
         return int(match.group(1))
     raise ValueError("--vault-strings: a transformed file failed to compile: " + text.strip()[-300:])
@@ -4227,7 +4470,7 @@ foreach ($in["files"] as $name => $b64) {
     try { token_get_all($src, TOKEN_PARSE); }
     catch (\Throwable $e) { $out[$name] = $e->getMessage(); }
 }
-echo json_encode(["errors" => $out], JSON_UNESCAPED_SLASHES);
+echo json_encode(["errors" => $out], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
 """
 
 
@@ -4243,6 +4486,47 @@ def _lint_sources(sources: dict[str, bytes], php: str = "php") -> dict[str, str]
     except (ValueError, OSError, json.JSONDecodeError):
         return {}
     return res.get("errors") or {}
+
+
+def _check_staging(staging: Path, written: dict[str, bytes]) -> list[Path]:
+    """The staging folder holds exactly what the packer wrote: every file it wrote, unchanged, and
+    nothing else -- no other file, no link or junction. A folder that inherits write access for
+    other accounts (a folder made under C:\\ grants it to every user) let one drop a file into the
+    package or change one while it was being packed, and the manifests signed it (audit 2026-11-29).
+    Returns the folders it walked (none of them a link)."""
+    found: set[str] = set()
+    folders: list[Path] = []
+
+    def walk(folder: Path, prefix: str) -> None:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                rel = prefix + entry.name
+                info = entry.stat(follow_symlinks=False)
+                if _is_link_or_reparse(info):
+                    raise ValueError(f"The staging folder changed while packing: {rel} is a link or "
+                                     "junction. Another account can write to the output's parent "
+                                     "folder; pack into a folder only you can write to.")
+                if stat.S_ISDIR(info.st_mode):
+                    folders.append(Path(entry.path))
+                    walk(Path(entry.path), rel + "/")
+                    continue
+                if not stat.S_ISREG(info.st_mode) or rel not in written:
+                    raise ValueError(f"The staging folder changed while packing: {rel} was not "
+                                     "written by the packer. Another account can write to the output's "
+                                     "parent folder; pack into a folder only you can write to.")
+                with open(entry.path, "rb") as handle:
+                    digest = hashlib.sha256(handle.read()).digest()
+                if digest != written[rel]:
+                    raise ValueError(f"The staging folder changed while packing: {rel} was modified. "
+                                     "Another account can write to the output's parent folder; pack "
+                                     "into a folder only you can write to.")
+                found.add(rel)
+
+    walk(staging, "")
+    missing = sorted(set(written) - found)
+    if missing:
+        raise ValueError(f"The staging folder changed while packing: {missing[0]} disappeared.")
+    return folders
 
 
 def _make_staging(parent: Path) -> Path:
@@ -4404,6 +4688,7 @@ def pack_tree(
     sources: dict[str, bytes] = {}            # PHP to encrypt, in tree order
     assets_used: set[str] = set()             # --asset patterns that copied at least one file
     assets_not_copied: list[dict[str, str]] = []
+    written: dict[str, bytes] = {}            # every file put in staging -> its SHA-256
     try:
         # Excluded entries (and everything under an excluded folder) are skipped before the link
         # checks: they are never read, and tools such as pnpm create links/junctions inside
@@ -4436,6 +4721,7 @@ def pack_tree(
                 data = bounded_read(item, MAX_ASSET)
                 validate_asset(rel, data, allow_secret_assets)
                 target.write_bytes(data)
+                written[name] = hashlib.sha256(data).digest()
                 copied += 1
                 for pattern in assets or []:
                     if _pattern_matches(name, [pattern]):
@@ -4460,9 +4746,8 @@ def pack_tree(
         # ship silently. Lint the files with the real tokenizer and surface a warning (never fatal: the
         # transforming passes below already stop the pack on a parse error, and this must not block a
         # pack whose files use newer syntax than the operator's CLI php).
-        will_parse = any((virtualize, obfuscate_names, vault_strings, strip_comments, obfuscate,
-                          compact, encode_strings, obfuscate_methods, obfuscate_properties,
-                          obfuscate_flow, obfuscate_flatten, bytecode))
+        options_in_use = locals()      # pack_tree's arguments: the names in PHP_PARSING_OPTIONS
+        will_parse = any(options_in_use[name] for name in PHP_PARSING_OPTIONS)
         syntax_warnings = ([] if will_parse else
                            [f"{n}: {msg}" for n, msg in sorted(_lint_sources(sources, php).items())])
         # An --asset that copied nothing used to vanish in silence (copied_assets 0, exit 0): an
@@ -4573,10 +4858,10 @@ def pack_tree(
             plaintext = (_vault_plaintext_encrypted(vault_tables[name], data, content_key)
                          if vault_strings else data)
             # New content key every pack + monotonic nonce: no per-file collisions.
-            (staging / name).write_bytes(
-                protect(plaintext, signer, project_id, release_id, content_key, table,
-                        protected.to_bytes(12, "big"), path=name, flags=flags, serial=serial)
-            )
+            container = protect(plaintext, signer, project_id, release_id, content_key, table,
+                                protected.to_bytes(12, "big"), path=name, flags=flags, serial=serial)
+            (staging / name).write_bytes(container)
+            written[name] = hashlib.sha256(container).digest()
             protected += 1
         info = {
             "format": FORMAT_VERSION,
@@ -4620,9 +4905,10 @@ def pack_tree(
         # Metadata is informational, not an authorization input. No secrets here.
         if (staging / "envelock-package.json").exists():
             raise ValueError("Reserved name: envelock-package.json")
-        (staging / "envelock-package.json").write_text(
-            json.dumps(info, indent=2) + "\n", encoding="utf-8"
-        )
+        package_json = (json.dumps(info, indent=2) + "\n").encode("utf-8")
+        (staging / "envelock-package.json").write_bytes(package_json)
+        written["envelock-package.json"] = hashlib.sha256(package_json).digest()
+        _check_staging(staging, written)
         # Binary manifest for the loader's runtime check (pack --enforce-manifest). Written BEFORE
         # the JSON manifest so the JSON inventories it too (A1 fix: otherwise `verify` reported
         # envelock-manifest.bin as an added file and failed every time). It inventories everything
@@ -4630,8 +4916,10 @@ def pack_tree(
         if enforce_manifest:
             if (staging / MANIFEST_BIN_NAME).exists():
                 raise ValueError(f"Reserved name: {MANIFEST_BIN_NAME}")
-            (staging / MANIFEST_BIN_NAME).write_bytes(
-                build_manifest_bin(staging, project_id, release_id, serial, signer))
+            manifest_bin = build_manifest_bin(staging, project_id, release_id, serial, signer,
+                                              digests=dict(written))
+            (staging / MANIFEST_BIN_NAME).write_bytes(manifest_bin)
+            written[MANIFEST_BIN_NAME] = hashlib.sha256(manifest_bin).digest()
         # Signed JSON manifest of the WHOLE tree (every file's SHA-256), so a deployed package can be
         # checked with `verify`: a deleted, added, modified or swapped file is detected (C8). Written
         # last so it covers envelock-package.json AND the binary manifest; it hashes everything
@@ -4639,13 +4927,19 @@ def pack_tree(
         if manifest:
             if (staging / "envelock-manifest").exists():
                 raise ValueError("Reserved name: envelock-manifest")
-            (staging / "envelock-manifest").write_bytes(
-                build_manifest(staging, project_id, release_id, serial, signer))
+            manifest_json = build_manifest(staging, project_id, release_id, serial, signer,
+                                           digests=dict(written))
+            (staging / "envelock-manifest").write_bytes(manifest_json)
+            written["envelock-manifest"] = hashlib.sha256(manifest_json).digest()
         # Deterministic permissions, independent of the caller's umask (M-06: with umask 000 the
         # files would otherwise be 0666). The package content is encrypted, so world-readable is
         # fine; it is never world-writable.
-        for item in staging.rglob("*"):
-            os.chmod(item, 0o755 if item.is_dir() else 0o644)
+        # Checked once more right before it is published, then only the packer's own paths are
+        # touched (rglob would follow a junction planted meanwhile, audit 2026-11-29).
+        for folder in _check_staging(staging, written):
+            os.chmod(folder, 0o755)  # nosec B103 - the web server must enter the package's folders (M-06)
+        for name in written:
+            os.chmod(staging / name, 0o644)
         # mkdir is an exclusive reservation; rename alone can overwrite an empty directory on POSIX.
         destination.mkdir(mode=0o755)
         published = True
@@ -4774,9 +5068,7 @@ def verify_licence(blob: bytes, trusted_public_hex: list[str]) -> dict:
     if not any(signed_by(k) for k in keys):
         raise ValueError("the license signature does not verify with any trusted owner key")
     if (licence["fields"] & LICENCE_FIELD_EXPIRY) and licence["expires"] <= time.time():
-        raise ValueError("the license expired on "
-                         + time.strftime("%Y-%m-%d %H:%M:%S UTC",
-                                         time.gmtime(licence["expires"])))
+        raise ValueError("the license expired on " + _utc_text(licence["expires"]))
     return licence
 
 
@@ -5748,6 +6040,1406 @@ def _raise_keyboard_interrupt(signum, frame):
     raise KeyboardInterrupt(f"terminated by signal {signum}")
 
 
+# ---------------------------------------------------------------------------------------------
+# Per-user store (SQLite): keys, projects with every option they are packed with, an optional
+# master password with a recovery code, and encrypted backups. Developer side only: the loader
+# never reads it (a server reads identity.bin). Nothing secret is ever kept in clear in the file:
+#  - without a master password, each private key keeps its own envelock-encrypted envelope (the
+#    same scrypt + AES-GCM as a key file) and project options, which are paths and flags, are JSON;
+#  - with one, a random data key (DEK) is wrapped to two slots, the master password and the
+#    recovery code, and EVERY row is sealed with AES-256-GCM under a key derived from it, its AAD
+#    binding the store, the table and the row id (a row moved, or pasted from another store, does
+#    not open). An HMAC under the DEK over the whole row set and the slots' public keys (the
+#    "commit") catches a row added, removed or put back from an older copy. Changing the password
+#    or the recovery code, or recovering, replaces the DEK and re-encrypts every row, so an older
+#    copy of the store opened with an older password reveals nothing written since.
+#  - each slot is an X25519 key pair derived from scrypt(secret): the DEK is wrapped to its public
+#    key, so a new DEK can be wrapped to the slot that is not changing without knowing its secret.
+# Losing both the master password and the recovery code makes a sealed store unrecoverable: that
+# is the point of encrypting it, and the user is told so when they turn it on. What a file cannot
+# prove about itself is that it is not an older or a different store as a whole: keep it in its
+# private folder (checked) and keep backups.
+
+STORE_KIND = "envelock-store"
+STORE_SCHEMA = 1
+STORE_DOMAIN = b"Envelock/store/v1"
+STORE_KDF = "scrypt-131072-8-1"
+STORE_TABLES = ("keys", "projects")
+# What a store's database may contain: these three tables (plus SQLite's own AUTOINCREMENT
+# bookkeeping and the primary-key index of meta). A trigger or a view is refused: nothing but
+# Envelock's own statements may run against the rows.
+STORE_SCHEMA_OBJECTS = {("table", "meta"), ("table", "keys"), ("table", "projects"),
+                        ("table", "sqlite_sequence"), ("index", "sqlite_autoindex_meta_1")}
+BACKUP_KIND = "envelock-store-backup"
+BACKUP_AAD = b"Envelock/store-backup/v1"
+BACKUP_MAX = 64 * 1024 * 1024          # of the database inside a backup
+RECOVERY_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # Crockford base32: no I, L, O or U
+STORE_KEY_KINDS = ("envelock-owner", "envelock-recipient", "envelock-recipient-public",
+                   "envelock-developer-public")
+STORE_PRIVATE_KINDS = ("envelock-owner", "envelock-recipient")
+# A project's options: pack_tree's keyword arguments, by the same names, minus what the project
+# holds separately (source, output, keys, its id) and the serial (a new one per release).
+PROJECT_OPTION_TYPES = {
+    "assets": list, "exclude": list, "extensions": list, "php": str,
+    "strip_comments": bool, "obfuscate": bool, "include_protection": bool, "no_prepend": bool,
+    "compact": bool, "encode_strings": bool, "obfuscate_methods": bool, "manifest": bool,
+    "obfuscate_properties": bool, "no_ffi": bool, "sealed": bool, "enforce_manifest": bool,
+    "obfuscate_flow": bool, "vault_strings": bool, "allow_demo": bool,
+    "allow_secret_assets": bool, "obfuscate_names": bool, "virtualize": list, "bytecode": bool,
+    "bytecode_php": str, "bytecode_loader": str, "deploy_root": str, "obfuscate_names_ast": bool,
+    "obfuscate_names_allowlist": list, "virtualize_loader": str, "unsafe_vm_laboratory": bool,
+    "obfuscate_flatten": bool, "target_os": str,
+}
+# What `pack` does when an option is not given (the runtime manifest is on by default).
+PROJECT_OPTION_DEFAULTS = {"enforce_manifest": True, "php": "php", "target_os": "portable"}
+# The options that make pack run the operator's PHP (to parse, transform or compile the code): the
+# assistant checks PHP before packing a project with any of them (pack_tree's own will_parse uses
+# this same list).
+PHP_PARSING_OPTIONS = ("virtualize", "obfuscate_names", "vault_strings", "strip_comments", "obfuscate",
+                       "compact", "encode_strings", "obfuscate_methods", "obfuscate_properties",
+                       "obfuscate_flow", "obfuscate_flatten", "bytecode")
+
+
+class StoreConflict(ValueError):
+    """A key label or project name the store already has (the assistant asks for another one)."""
+# Options that name a file or folder, stored absolute (see _absolute_project_paths). The PHP
+# programs may also be a bare command name, looked up in PATH when packing.
+PROJECT_PATH_OPTIONS = ("deploy_root", "bytecode_loader", "virtualize_loader")
+PROJECT_PROGRAM_OPTIONS = ("php", "bytecode_php")
+
+
+def default_store_path() -> Path:
+    """ENVELOCK_STORE, else store.sqlite in the per-user Envelock folder the assistant already uses
+    (%LOCALAPPDATA%\\Envelock on Windows, ~/.local/share/Envelock elsewhere)."""
+    location = os.environ.get("ENVELOCK_STORE")
+    if location:
+        return Path(location)
+    base = os.environ.get("LOCALAPPDATA") if os.name == "nt" else None
+    return Path(base or (Path.home() / ".local" / "share")) / "Envelock" / "store.sqlite"
+
+
+def new_recovery_code() -> str:
+    """125 random bits as 25 Crockford base32 characters in five groups (XXXXX-XXXXX-...)."""
+    value = secrets.randbits(125)
+    text = "".join(RECOVERY_ALPHABET[(value >> (5 * i)) & 31] for i in range(25))
+    return "-".join(text[i:i + 5] for i in range(0, 25, 5))
+
+
+def normalize_recovery_code(text: str) -> bytes:
+    """The canonical bytes of a typed recovery code: case, spaces and dashes do not matter, and
+    the letters Crockford base32 leaves out are read as the digits they look like (I/L -> 1, O -> 0)."""
+    cleaned = re.sub(r"[\s-]+", "", str(text)).upper().translate(str.maketrans("ILO", "110"))
+    if len(cleaned) != 25 or any(c not in RECOVERY_ALPHABET for c in cleaned):
+        raise ValueError("That is not a recovery code (25 letters and digits, in five groups)")
+    return cleaned.encode("ascii")
+
+
+def _utc_text(seconds: int) -> str:
+    """A licence expiry (seconds since 1970, unsigned 64-bit in the file) as UTC text; a value
+    gmtime cannot represent is shown as such instead of raising (audit 2026-11-29: a crafted
+    licence made `inspect` fail with a traceback)."""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(seconds))
+    except (OverflowError, OSError, ValueError):
+        return f"{seconds} (seconds since 1970, beyond the calendar this system can show)"
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _clean_project_options(options: dict) -> dict:
+    """Only known pack options, each of the right type (a list of strings, a string or a bool);
+    None removes an option (back to pack's default)."""
+    clean = {}
+    for name, value in (options or {}).items():
+        expected = PROJECT_OPTION_TYPES.get(name)
+        if expected is None:
+            raise ValueError(f"Unknown project option: {name}")
+        if value is None:
+            continue
+        if expected is list:
+            if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+                raise ValueError(f"Project option {name} must be a list of strings")
+            value = [str(v) for v in value]
+        elif expected is bool:
+            if not isinstance(value, bool):
+                raise ValueError(f"Project option {name} must be true or false")
+        elif not isinstance(value, (str, Path)):
+            raise ValueError(f"Project option {name} must be text")
+        else:
+            value = str(value)
+        clean[name] = value
+    return clean
+
+
+def _absolute_path_text(value) -> str | None:
+    """value as an absolute path (against the current folder), without following links; None or
+    empty stays None."""
+    if value is None or str(value) == "":
+        return None
+    return os.path.abspath(os.path.expanduser(str(value)))
+
+
+def _is_bare_command(value: str) -> bool:
+    return not any(sep and sep in value for sep in (os.sep, os.altsep, "/"))
+
+
+def _absolute_project_paths(options: dict) -> dict:
+    """The options that name files and folders, made absolute. Stored as typed, a relative path
+    meant a different folder whenever the project was packed from somewhere else: `project pack`
+    run from another project's folder packed THAT folder's code under this project's UUID and a
+    new release number (audit 2026-11-29). A PHP program given as a bare command (php, php8.3)
+    stays a name: it is looked up in PATH when packing."""
+    fixed = dict(options)
+    for name in PROJECT_PATH_OPTIONS:
+        if fixed.get(name) is not None:
+            fixed[name] = _absolute_path_text(fixed[name])
+    for name in PROJECT_PROGRAM_OPTIONS:
+        value = fixed.get(name)
+        if value is not None and not _is_bare_command(value):
+            fixed[name] = _absolute_path_text(value)
+    return fixed
+
+
+# pack's command-line names that differ from the option (pack_tree keyword) they set.
+CLI_OPTION_NAMES = {"asset": "assets", "php_ext": "extensions",
+                    "obfuscate_names_allow": "obfuscate_names_allowlist", "target": "target_os"}
+OPTION_CLI_NAMES = {option: dest for dest, option in CLI_OPTION_NAMES.items()}
+
+
+def pack_options_from_args(args, only_given: bool = False) -> dict:
+    """Project options (pack_tree keyword names) from parsed pack flags. only_given: keep only the
+    flags actually given (None = not given), for `project set`."""
+    options = {}
+    for name in PROJECT_OPTION_TYPES:
+        dest = OPTION_CLI_NAMES.get(name, name)
+        if not hasattr(args, dest):
+            continue
+        value = getattr(args, dest)
+        if only_given and value is None:
+            continue
+        options[name] = str(value) if isinstance(value, Path) else value
+    return options
+
+
+def project_option_for_flag(name: str) -> str:
+    """The project option a `--clear` name (a pack flag without its dashes: strip-comments, asset,
+    no-manifest) stands for; ValueError for anything else (audit 2026-11-29: an unknown name used
+    to be ignored, and `--clear no-manifest` left the manifest setting as it was)."""
+    dest = str(name).strip().lstrip("-").replace("-", "_")
+    if dest in ("no_manifest", "enforce_manifest"):
+        return "enforce_manifest"
+    option = CLI_OPTION_NAMES.get(dest, dest)
+    if option not in PROJECT_OPTION_TYPES:
+        raise ValueError(f"--clear {name}: not a project option (use a pack flag's name, e.g. "
+                         "strip-comments, asset or no-manifest)")
+    return option
+
+
+def project_pack_kwargs(options: dict) -> dict:
+    """pack_tree keyword arguments for stored project options (the CLI's pack and project pack
+    both build theirs here, so a project packs exactly as the same flags would)."""
+    opts = {**PROJECT_OPTION_DEFAULTS, **_clean_project_options(options)}
+    kwargs = {}
+    for name, value in opts.items():
+        if name == "extensions":
+            value = DEFAULT_EXTENSIONS | {"." + x.lower().lstrip(".") for x in value}
+        elif name == "deploy_root":
+            value = Path(value)
+        kwargs[name] = value
+    if "extensions" not in kwargs:
+        kwargs["extensions"] = set(DEFAULT_EXTENSIONS)
+    return kwargs
+
+
+def recommendation_exclude(rec: dict) -> list[str]:
+    """Every exclusion a recommendation makes: its patterns AND the files it leaves in clear (code
+    that reads its own source, templates without PHP), each as an exact pattern, as the command it
+    prints has them (audit 2026-11-29: those files were dropped and `project pack` then encrypted
+    them, breaking the application)."""
+    files = sorted({f for found in rec.get("exclude", {}).values() for f in found})
+    return list(rec.get("exclude_patterns", [])) + [glob.escape(f) for f in files]
+
+
+def recommendation_switches(rec: dict) -> dict:
+    """The on/off options a recommendation decides, as project options: each flag it turns on, and
+    each it turns off (to pack's default); the options it does not mention are not in the result,
+    so applying it leaves them as they were (the JSON --manifest, which recommend never judges)."""
+    switches = {}
+    for flag in rec.get("off", {}):
+        if flag == "--no-manifest":
+            switches["enforce_manifest"] = True
+            continue
+        name = CLI_OPTION_NAMES.get(flag[2:].replace("-", "_"), flag[2:].replace("-", "_"))
+        if PROJECT_OPTION_TYPES.get(name) is bool:
+            switches[name] = False
+    switches.update(options_from_pack_flags(rec.get("on", [])))
+    return switches
+
+
+def recommended_project_options(source: Path) -> dict:
+    """The options `recommend` suggests for source, as project options for a new project: the
+    flags it turns on and every exclusion it makes (recommendation_exclude)."""
+    rec = recommend_options(Path(source), set(DEFAULT_EXTENSIONS))
+    options = options_from_pack_flags(rec["on"])
+    exclude = recommendation_exclude(rec)
+    if exclude:
+        options["exclude"] = exclude
+    return options
+
+
+def options_from_pack_flags(flags: list[str]) -> dict:
+    """Project options for pack's on/off flags, e.g. recommend's ['--strip-comments', '--no-prepend']
+    (each --some-flag sets the boolean option some_flag; --no-manifest turns the runtime manifest
+    off). Flags that take a value, or are not project options, are left out."""
+    options = {}
+    for flag in flags:
+        if flag == "--no-manifest":
+            options["enforce_manifest"] = False
+            continue
+        dest = flag[2:].replace("-", "_") if flag.startswith("--") else ""
+        name = CLI_OPTION_NAMES.get(dest, dest)
+        if PROJECT_OPTION_TYPES.get(name) is bool:
+            options[name] = True
+    return options
+
+
+def _store_journal(path: Path) -> Path:
+    return path.with_name(path.name + "-journal")
+
+
+def _store_folder_problem(folder: Path) -> str | None:
+    """Why the store's folder is not private, or None. SQLite writes a journal next to the
+    database while it changes it, with the page images it is about to overwrite (key envelopes,
+    the master password's slots): on Windows that file takes the folder's access list, and anyone
+    who can create files in the folder can plant a journal that SQLite then applies to the store
+    (audit 2026-11-29). So the folder must be the user's alone. POSIX: owned by you (or root) and
+    not writable by group or others. Windows: owned by you, SYSTEM or Administrators, and no
+    access entry, inheritable or not, for any other account (your own sandboxed apps, S-1-15-*,
+    and CREATOR OWNER / OWNER RIGHTS are allowed)."""
+    if os.name == "nt":
+        try:
+            sddl = _windows_security_sddl(folder, info=_WIN_OWNER_INFO | _WIN_DACL_INFO)
+            owners = {_windows_sid_string(_current_user_sid_string()), _windows_sid_string("SY"),
+                      _windows_sid_string("BA")}
+            owner = re.search(r"O:(S-[0-9-]+|[A-Z]{2})", sddl)
+            if not owner or _windows_sid_string(owner.group(1)) not in owners:
+                return "it is owned by another account"
+            _flags, aces = _parse_sddl_dacl(sddl)
+            for ace in aces:
+                fields = ace[1:-1].split(";")
+                if len(fields) < 6:
+                    return "it has an access entry of an unsupported form"
+                kind, sid = fields[0], fields[5]
+                if kind in ("D", "OD"):
+                    continue
+                if kind not in ("A", "OA"):
+                    return "it has an access entry of an unsupported type"
+                canonical = _windows_sid_string(sid)
+                if canonical in owners or canonical in ("S-1-3-0", "S-1-3-4") or \
+                        canonical.startswith(("S-1-15-2-", "S-1-15-3-")):
+                    continue
+                return f"its access list also grants {sid}"
+        except OSError as error:
+            return f"its access list cannot be read ({error})"
+        return None
+    try:
+        st = os.stat(folder)
+    except OSError as error:
+        return f"it cannot be read ({error})"
+    if not stat.S_ISDIR(st.st_mode):
+        return "it is not a folder"
+    if st.st_uid not in (os.geteuid(), 0):
+        return "it is owned by another user"
+    if st.st_mode & 0o022:
+        return f"group or others can write to it (mode {oct(stat.S_IMODE(st.st_mode))})"
+    return None
+
+
+def _make_store_folder(folder: Path) -> None:
+    """Create the store's folder private: 0700 (POSIX), or a protected access list for SYSTEM,
+    Administrators and you (Windows; a folder made under C:\\ would otherwise inherit read for
+    every user). A folder that turns out not to be empty once private was not made by us alone
+    (someone could have dropped a journal into it in between) and is refused."""
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.mkdir(mode=0o700)
+    except FileExistsError:
+        return                       # made meanwhile: checked like any existing folder
+    if os.name == "nt":
+        user = _current_user_sid_string()
+        _set_windows_dacl(folder, ["(A;OICI;FA;;;SY)", "(A;OICI;FA;;;BA)", f"(A;OICI;FA;;;{user})"],
+                          protected=True)
+    if any(folder.iterdir()):
+        raise ValueError(f"{folder} was not empty right after it was created; check who else can "
+                         "write to its parent folder")
+
+
+def _rename_noreplace(source: Path, target: Path) -> None:
+    """Put source at target; FileExistsError when target exists (it is never replaced)."""
+    if os.name == "nt":
+        os.rename(source, target)            # Windows: refuses an existing target
+        return
+    try:
+        os.link(source, target)              # POSIX: link refuses an existing target, rename would not
+    except FileExistsError:
+        raise
+    except OSError:
+        if os.path.lexists(target):          # a filesystem without hard links
+            raise FileExistsError(target) from None
+        os.rename(source, target)
+    else:
+        os.unlink(source)
+    fd = os.open(target.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _store_subkey(dek, purpose: bytes) -> bytes:
+    return HKDF(algorithm=SHA256(), length=32, salt=None,
+                info=STORE_DOMAIN + b"|" + purpose).derive(bytes(dek))
+
+
+def _wipe(buffer) -> None:
+    if isinstance(buffer, bytearray):
+        for i in range(len(buffer)):
+            buffer[i] = 0
+
+
+class Store:
+    """The per-user SQLite store. Open with Store(path); a store with a master password stays
+    locked (no row readable) until unlock() or unlock_recovery(). Every change is one SQLite
+    transaction (BEGIN IMMEDIATE), so two Envelock windows or commands on one store take turns,
+    and an operation prepared outside one (the slow scrypt work) is refused if the store changed
+    in between rather than overwriting what the other one did."""
+
+    def __init__(self, path: Path | None = None, create: bool = True):
+        self.path = Path(path) if path is not None else default_store_path()
+        self._dek: bytearray | None = None
+        self._row_aead: AESGCM | None = None
+        self._mac_key: bytes | None = None
+        self._unlocked_master: str | None = None
+        self._writing = 0
+        self._db: sqlite3.Connection | None = None
+        try:
+            self._open(create)
+        except sqlite3.Error as error:
+            if self._db is not None:
+                self._db.close()
+            raise ValueError(f"Cannot open the Envelock store {self.path}: {error}") from error
+        except BaseException:
+            if self._db is not None:
+                self._db.close()
+            raise
+
+    # -- file and connection ------------------------------------------------------------------
+    def _open(self, create: bool) -> None:
+        folder = self.path.parent
+        if not folder.exists():
+            if not create:
+                raise ValueError(f"There is no Envelock store at {self.path} yet (the first key "
+                                 "or project you add creates it)")
+            _make_store_folder(folder)
+        problem = _store_folder_problem(folder)
+        if problem:
+            raise ValueError(
+                f"The store's folder {folder} is not private: {problem}. Keep the store in a folder "
+                "only your account can use (the default location is): POSIX, chmod 700 it; "
+                "Windows, remove the other accounts from its permissions.")
+        if self.path.is_symlink():
+            raise ValueError(f"{self.path} is a symbolic link; the store must be a regular file")
+        if not self.path.exists():
+            if not create:
+                raise ValueError(f"There is no Envelock store at {self.path} yet (the first key "
+                                 "or project you add creates it)")
+            self._create()
+        self._db = self._connect(self.path)
+        meta = self._meta_all(self._db)
+        if meta.get("kind") != STORE_KIND:
+            raise ValueError(f"{self.path} is not an Envelock store")
+        if meta.get("schema") != str(STORE_SCHEMA):
+            raise ValueError(f"{self.path} was made by a newer Envelock (store schema "
+                             f"{meta.get('schema')}); update Envelock to open it")
+        self._check_schema(self._db, self.path)
+        try:
+            self.store_id = bytes.fromhex(meta["store_id"])
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"{self.path} is a damaged Envelock store (no store id)") from error
+        if len(self.store_id) != 16:
+            raise ValueError(f"{self.path} is a damaged Envelock store (bad store id)")
+
+    @staticmethod
+    def _connect(path: Path) -> sqlite3.Connection:
+        # check_same_thread=False: the assistant opens the store on its UI thread and runs the slow
+        # operations (scrypt) on a worker thread, one operation at a time (it refuses a second).
+        db = sqlite3.connect(str(path), isolation_level=None, timeout=10, check_same_thread=False)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")     # no SQL functions from triggers or views
+            db.execute("PRAGMA secure_delete=ON")       # freed pages are overwritten, not left behind
+            db.execute("PRAGMA journal_mode=DELETE")    # no -wal file; the journal is deleted after
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @staticmethod
+    def _check_schema(db: sqlite3.Connection, path: Path) -> None:
+        found = set(db.execute("SELECT type, name FROM sqlite_master").fetchall())
+        if not found <= STORE_SCHEMA_OBJECTS or not {("table", t) for t in ("meta", *STORE_TABLES)} <= found:
+            raise ValueError(f"{path} is not an Envelock store (unexpected database objects)")
+
+    def _create(self) -> None:
+        # Built under a temporary name and moved into place complete, never over an existing file:
+        # an interrupted creation used to leave an empty store.sqlite that never opened again. The
+        # temporary file is made by secret_write, so it is born 0600 (POSIX) or with a protected
+        # DACL (Windows), never with the folder's permissions.
+        tmp = self.path.with_name(f".{self.path.name}.new-{secrets.token_hex(4)}")
+        secret_write(tmp, b"")
+        try:
+            db = self._connect(tmp)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+                db.execute("CREATE TABLE keys (id INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL)")
+                db.execute("CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL)")
+                db.executemany("INSERT INTO meta (k, v) VALUES (?, ?)", [
+                    ("kind", STORE_KIND), ("schema", str(STORE_SCHEMA)),
+                    ("store_id", secrets.token_bytes(16).hex()), ("created", _now())])
+                db.execute("COMMIT")
+            finally:
+                db.close()
+            try:
+                _rename_noreplace(tmp, self.path)
+            except FileExistsError:
+                pass                      # another Envelock made the store meanwhile: open that one
+        finally:
+            for leftover in (tmp, _store_journal(tmp)):
+                if leftover.exists():
+                    _unlink_secret(leftover)
+
+    def close(self) -> None:
+        self.lock()
+        if self._db is not None:
+            self._db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    @staticmethod
+    def _meta_all(db: sqlite3.Connection) -> dict:
+        try:
+            return dict(db.execute("SELECT k, v FROM meta").fetchall())
+        except sqlite3.DatabaseError as error:
+            raise ValueError(f"Not a readable Envelock store ({error})") from error
+
+    def _meta(self, key: str) -> str | None:
+        row = self._db.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    @contextlib.contextmanager
+    def _read(self):
+        """One consistent snapshot for several statements (outside a write)."""
+        if self._writing or self._db.in_transaction:
+            yield
+            return
+        self._db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self._db.execute("COMMIT")
+
+    @contextlib.contextmanager
+    def _write(self):
+        """One write transaction. BEGIN IMMEDIATE: no other writer until it ends. With a master
+        password the store is verified first (nothing changed outside Envelock) and its commit is
+        rewritten last, so every change leaves the row set authenticated. Nested uses join it."""
+        if self._writing:
+            self._writing += 1
+            try:
+                yield
+            finally:
+                self._writing -= 1
+            return
+        self._db.execute("BEGIN IMMEDIATE")
+        self._writing = 1
+        try:
+            if self.has_master:
+                self._need_unlocked()
+                self._verify_commit()
+            yield
+            if self.has_master:
+                self._write_commit()
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        finally:
+            self._writing = 0
+
+    # -- master password ----------------------------------------------------------------------
+    @property
+    def has_master(self) -> bool:
+        return self._meta("master") is not None
+
+    @property
+    def locked(self) -> bool:
+        return self.has_master and self._dek is None
+
+    def _set_keys(self, dek: bytearray | None) -> None:
+        self._dek = dek
+        self._row_aead = AESGCM(_store_subkey(dek, b"rows")) if dek is not None else None
+        self._mac_key = _store_subkey(dek, b"commit") if dek is not None else None
+
+    def lock(self) -> None:
+        """Forget the data key. Its bytearray is zeroed and the keys made from it are dropped;
+        Python and the crypto library may still hold copies of their own until the memory is
+        reused, so this is a best effort, not a guarantee."""
+        _wipe(self._dek)
+        self._set_keys(None)
+        self._unlocked_master = None
+
+    def _master(self) -> dict | None:
+        text = self._meta("master")
+        if text is None:
+            return None
+        try:
+            master = json.loads(text)
+        except ValueError as error:
+            raise ValueError("Damaged store: unreadable master password record") from error
+        if not isinstance(master, dict) or master.get("kdf") != STORE_KDF or \
+                not isinstance(master.get("slots"), dict) or \
+                not all(isinstance(master["slots"].get(n), dict) for n in ("password", "recovery")):
+            raise ValueError("Damaged store: unreadable master password record")
+        return master
+
+    def _slot_aad(self, name: str) -> bytes:
+        return STORE_DOMAIN + b"|slot|" + name.encode() + b"|" + self.store_id
+
+    @staticmethod
+    def _slot_private(secret: bytes, salt: bytes) -> X25519PrivateKey:
+        if len(salt) != 16:
+            raise ValueError("Damaged store: invalid slot salt")
+        return X25519PrivateKey.from_private_bytes(password_key(secret, salt))
+
+    @classmethod
+    def _new_slot(cls, secret: bytes) -> dict:
+        """A slot for secret (the master password, or a recovery code's canonical bytes): a new
+        salt and the public half of scrypt(secret, salt). Slow (one scrypt)."""
+        salt = secrets.token_bytes(16)
+        return {"salt": salt.hex(), "public": raw_x_public(cls._slot_private(secret, salt).public_key()).hex()}
+
+    def _slot_wrap_key(self, name: str, shared: bytes, ephemeral: bytes, public: bytes) -> bytes:
+        return HKDF(algorithm=SHA256(), length=32, salt=None,
+                    info=self._slot_aad(name) + b"|" + ephemeral + public).derive(shared)
+
+    def _seal_to_slot(self, name: str, slot: dict, dek) -> dict:
+        public = bytes.fromhex(slot["public"])
+        ephemeral = X25519PrivateKey.generate()
+        ephemeral_public = raw_x_public(ephemeral.public_key())
+        key = self._slot_wrap_key(name, ephemeral.exchange(X25519PublicKey.from_public_bytes(public)),
+                                  ephemeral_public, public)
+        nonce = secrets.token_bytes(12)
+        return {"salt": slot["salt"], "public": slot["public"], "ephemeral": ephemeral_public.hex(),
+                "nonce": nonce.hex(),
+                "box": AESGCM(key).encrypt(nonce, bytes(dek), self._slot_aad(name)).hex()}
+
+    def _slot_matches(self, slot: dict, secret: bytes) -> X25519PrivateKey | None:
+        private = self._slot_private(secret, bytes.fromhex(slot["salt"]))
+        public = bytes.fromhex(slot["public"])
+        return private if hmac.compare_digest(raw_x_public(private.public_key()), public) else None
+
+    def _open_slot(self, name: str, secret: bytes) -> bytearray:
+        master = self._master()
+        if master is None:
+            raise ValueError("This store has no master password")
+        slot = master["slots"][name]
+        try:
+            private = self._slot_matches(slot, secret)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("Damaged store: unreadable master password record") from error
+        if private is None:
+            raise ValueError("Wrong master password" if name == "password" else "Wrong recovery code")
+        try:
+            ephemeral = bytes.fromhex(slot["ephemeral"])
+            key = self._slot_wrap_key(name, private.exchange(X25519PublicKey.from_public_bytes(ephemeral)),
+                                      ephemeral, bytes.fromhex(slot["public"]))
+            dek = AESGCM(key).decrypt(bytes.fromhex(slot["nonce"]), bytes.fromhex(slot["box"]),
+                                      self._slot_aad(name))
+        except (InvalidTag, KeyError, TypeError, ValueError) as error:
+            raise ValueError("Damaged or tampered store: its master password record does not open") from error
+        if len(dek) != 32:
+            raise ValueError("Damaged store: invalid data key")
+        return bytearray(dek)
+
+    def _unlock_with(self, name: str, secret: bytes) -> None:
+        self.lock()
+        with self._read():
+            dek = self._open_slot(name, secret)
+            self._set_keys(dek)
+            try:
+                self._unlocked_master = self._meta("master")
+                self._verify_commit()
+            except BaseException:
+                self.lock()
+                raise
+
+    def unlock(self, password: bytes) -> None:
+        self._unlock_with("password", password)
+
+    def unlock_recovery(self, code: str) -> None:
+        self._unlock_with("recovery", normalize_recovery_code(code))
+
+    def check_master_password(self, password: bytes) -> None:
+        """ValueError unless password is the master password: asked again before a change that
+        weakens or replaces the protection (change it, remove it, export a private key)."""
+        master = self._master()
+        if master is None:
+            raise ValueError("This store has no master password")
+        try:
+            matches = self._slot_matches(master["slots"]["password"], password)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("Damaged store: unreadable master password record") from error
+        if matches is None:
+            raise ValueError("Wrong master password")
+
+    def _need_unlocked(self) -> None:
+        if self.locked:
+            raise ValueError("The store is locked: unlock it with the master password first")
+
+    # -- the commit: the whole row set, authenticated ------------------------------------------
+    def _raw_rows(self) -> dict:
+        return {table: [(row_id, bytes(blob)) for row_id, blob in self._db.execute(
+                    f"SELECT id, data FROM {table} ORDER BY id").fetchall()]   # nosec B608 # fixed table names
+                for table in STORE_TABLES}
+
+    def _commit(self, master: dict, raw: dict) -> str:
+        mac = hmac.new(self._mac_key, STORE_DOMAIN + b"|commit|" + self.store_id, "sha256")
+        slots = {name: [slot.get("salt"), slot.get("public")] for name, slot in sorted(master["slots"].items())}
+        mac.update(json.dumps({"kdf": master["kdf"], "slots": slots}, sort_keys=True).encode())
+        for index, table in enumerate(STORE_TABLES):
+            mac.update(struct.pack(">BI", index, len(raw[table])))
+            for row_id, blob in raw[table]:
+                mac.update(struct.pack(">q", row_id) + hashlib.sha256(blob).digest())
+        return mac.hexdigest()
+
+    def _verify_commit(self) -> dict:
+        """The raw rows, once the commit proves they and the slots are what Envelock last wrote."""
+        master = self._master()
+        raw = self._raw_rows()
+        stored = self._meta("commit") or ""
+        if not hmac.compare_digest(stored.encode(), self._commit(master, raw).encode()):
+            if self._unlocked_master is not None and self._meta("master") != self._unlocked_master:
+                raise ValueError("The master password or the recovery code was changed elsewhere "
+                                 "(another Envelock window or command): lock the store and unlock "
+                                 "it again")
+            raise ValueError("Damaged or tampered store: its rows were changed, added, removed or "
+                             "put back from an older copy outside Envelock")
+        return raw
+
+    def _write_commit(self) -> None:
+        self._db.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('commit', ?)",
+                         (self._commit(self._master(), self._raw_rows()),))
+
+    # -- changing the master password ----------------------------------------------------------
+    def set_master_password(self, password: bytes, key_password, code: str | None = None) -> str:
+        """Turn the master password on. key_password(label) returns the password of each stored
+        private key, to open its envelope once and reseal it under the data key. Returns the
+        recovery code (code, if the caller made and showed it first, else a new one), shown once:
+        it is the only way back if the master password is forgotten."""
+        if self.has_master:
+            raise ValueError("This store already has a master password (change it instead)")
+        check_password(password)
+        code = new_recovery_code() if code is None else code
+        recovery = normalize_recovery_code(code)
+        with self._read():
+            before = self._raw_rows()
+        rows = {table: [(row_id, self._decode(table, row_id, blob, False)) for row_id, blob in items]
+                for table, items in before.items()}
+        opened = {}
+        for row_id, obj in rows["keys"]:
+            if obj.get("secret") is not None:
+                secret = key_password(obj.get("label") or obj["kind"])
+                try:
+                    private = json.loads(decrypt_config_bytes(obj["secret"], secret))
+                except InvalidTag as error:
+                    raise ValueError(f"Wrong password for the key {obj.get('label')!r}") from error
+                opened[row_id] = validate_config(private, obj["kind"])
+        slots = {"password": self._new_slot(password), "recovery": self._new_slot(recovery)}
+        dek = bytearray(secrets.token_bytes(32))
+        try:
+            with self._write():
+                if self.has_master:
+                    raise ValueError("This store got a master password meanwhile (another Envelock "
+                                     "window or command)")
+                if self._raw_rows() != before:
+                    raise ValueError("The store changed while the master password was being set "
+                                     "(another Envelock window or command); nothing was changed: "
+                                     "try again")
+                self._set_keys(dek)
+                for row_id, obj in rows["keys"]:
+                    if row_id in opened:
+                        obj = {k: v for k, v in obj.items() if k != "secret"}
+                        obj["private"] = opened[row_id]
+                    self._put_row("keys", row_id, obj, sealed=True)
+                for row_id, obj in rows["projects"]:
+                    self._put_row("projects", row_id, obj, sealed=True)
+                master = {"kdf": STORE_KDF, "created": _now(),
+                          "slots": {name: self._seal_to_slot(name, slot, dek) for name, slot in slots.items()}}
+                self._unlocked_master = json.dumps(master)
+                self._db.execute("INSERT INTO meta (k, v) VALUES ('master', ?)", (self._unlocked_master,))
+        except BaseException:
+            self.lock()
+            raise
+        return code
+
+    def _rotate(self, new_slots: dict) -> None:
+        """A new data key: every row re-encrypted under it, and it wrapped to both slots (the new
+        slot for what changed, the other slot's public key as the commit proved it). An older copy
+        of the store, opened with the old password or code, then reveals nothing written after."""
+        previous = (self._dek, self._row_aead, self._mac_key, self._unlocked_master)
+        dek = bytearray(secrets.token_bytes(32))
+        try:
+            with self._write():
+                master = self._master()
+                rows = {table: self._rows(table) for table in STORE_TABLES}
+                slots = {name: new_slots.get(name, master["slots"][name]) for name in ("password", "recovery")}
+                self._set_keys(dek)
+                for table, items in rows.items():
+                    for row_id, obj in items:
+                        self._put_row(table, row_id, obj, sealed=True)
+                master = dict(master, rotated=_now(),
+                              slots={name: self._seal_to_slot(name, slot, dek) for name, slot in slots.items()})
+                self._unlocked_master = json.dumps(master)
+                self._db.execute("UPDATE meta SET v = ? WHERE k = 'master'", (self._unlocked_master,))
+        except BaseException:
+            self._dek, self._row_aead, self._mac_key, self._unlocked_master = previous
+            _wipe(dek)
+            raise
+        _wipe(previous[0])
+
+    def change_master_password(self, password: bytes) -> None:
+        """A new master password (the recovery code keeps working). The data key is replaced."""
+        self._need_unlocked()
+        if not self.has_master:
+            raise ValueError("This store has no master password")
+        check_password(password)
+        self._rotate({"password": self._new_slot(password)})
+
+    def new_recovery_code(self, code: str | None = None) -> str:
+        """Replace the recovery code (the old one stops working) with code, or a new one, and the
+        data key. Returns the code."""
+        self._need_unlocked()
+        if not self.has_master:
+            raise ValueError("This store has no master password")
+        code = new_recovery_code() if code is None else code
+        self._rotate({"recovery": self._new_slot(normalize_recovery_code(code))})
+        return code
+
+    def recover(self, code: str, password: bytes) -> None:
+        """Forgotten master password: open with the recovery code and set a new password."""
+        check_password(password)
+        self.unlock_recovery(code)
+        self.change_master_password(password)
+
+    def remove_master_password(self, key_password: bytes) -> None:
+        """Turn the master password off. Every private key gets its own envelope again, under
+        key_password (one password for all of them; change it per key by exporting and importing)."""
+        self._need_unlocked()
+        if not self.has_master:
+            raise ValueError("This store has no master password")
+        check_password(key_password)
+        with self._read():
+            raw = self._verify_commit()
+        rows = {table: [(row_id, self._decode(table, row_id, blob, True)) for row_id, blob in items]
+                for table, items in raw.items()}
+        # The slow part (one scrypt per key) before the transaction, so other writers wait only
+        # for the rewrite; the transaction then refuses if anything changed in between.
+        envelopes = {row_id: encrypt_config_bytes((json.dumps(obj["private"], indent=2) + "\n").encode(),
+                                                  key_password)
+                     for row_id, obj in rows["keys"] if obj.get("private") is not None}
+        with self._write():
+            if self._raw_rows() != raw:
+                raise ValueError("The store changed while the master password was being removed "
+                                 "(another Envelock window or command); nothing was changed: try again")
+            for row_id, obj in rows["keys"]:
+                if row_id in envelopes:
+                    obj = {k: v for k, v in obj.items() if k != "private"}
+                    obj["secret"] = envelopes[row_id]
+                self._put_row("keys", row_id, obj, sealed=False)
+            for row_id, obj in rows["projects"]:
+                self._put_row("projects", row_id, obj, sealed=False)
+            self._db.execute("DELETE FROM meta WHERE k IN ('master', 'commit')")
+        self.lock()
+
+    # -- rows -----------------------------------------------------------------------------------
+    def _row_aad(self, table: str, row_id: int) -> bytes:
+        return STORE_DOMAIN + b"|" + self.store_id + b"|" + table.encode() + b"|" + str(row_id).encode()
+
+    def _encode(self, table: str, row_id: int, obj: dict, sealed: bool) -> bytes:
+        if not sealed and obj.get("private") is not None:
+            # Never a private key in a clear row, whatever led here (a master password removed by
+            # another window while this one added a key, audit 2026-11-29).
+            raise ValueError("Refusing to write a private key in clear: the store's master password "
+                             "changed meanwhile; try again")
+        raw = json.dumps(obj, sort_keys=True).encode()
+        if not sealed:
+            return b"J1" + raw
+        if self._row_aead is None:
+            raise ValueError("The store is locked: unlock it with the master password first")
+        nonce = secrets.token_bytes(12)
+        return b"S1" + nonce + self._row_aead.encrypt(nonce, raw, self._row_aad(table, row_id))
+
+    def _decode(self, table: str, row_id: int, blob: bytes, sealed: bool) -> dict:
+        blob = bytes(blob)
+        if sealed:
+            # With a master password only sealed rows are accepted: a clear row slipped in (say,
+            # one adding a recipient) is refused, not trusted.
+            if blob[:2] != b"S1" or len(blob) < 2 + 12 + 16:
+                raise ValueError(f"Damaged store: {table} row {row_id} is not sealed")
+            if self._row_aead is None:
+                raise ValueError("The store is locked: unlock it with the master password first")
+            try:
+                raw = self._row_aead.decrypt(blob[2:14], blob[14:], self._row_aad(table, row_id))
+            except InvalidTag as error:
+                raise ValueError(f"Damaged or tampered store: {table} row {row_id}") from error
+        else:
+            if blob[:2] != b"J1":
+                raise ValueError(f"Damaged store: {table} row {row_id} is sealed but the store "
+                                 "has no master password")
+            raw = blob[2:]
+        try:
+            obj = json.loads(raw)
+        except ValueError as error:
+            raise ValueError(f"Damaged store: {table} row {row_id}") from error
+        if not isinstance(obj, dict):
+            raise ValueError(f"Damaged store: {table} row {row_id}")
+        return obj
+
+    def _rows(self, table: str) -> list[tuple[int, dict]]:
+        with self._read():
+            self._need_unlocked()
+            sealed = self.has_master
+            # Inside a write the commit was verified when it began, and the only changes since are
+            # this transaction's own (its commit is rewritten at the end).
+            raw = self._verify_commit() if sealed and not self._writing else self._raw_rows()
+        return [(row_id, self._decode(table, row_id, blob, sealed)) for row_id, blob in raw[table]]
+
+    def _put_row(self, table: str, row_id: int, obj: dict, sealed: bool | None = None) -> None:
+        if not self._writing:
+            raise RuntimeError("store rows are written inside _write()")
+        sealed = self.has_master if sealed is None else sealed
+        self._db.execute(f"UPDATE {table} SET data = ? WHERE id = ?",  # nosec B608 # fixed table names
+                         (self._encode(table, row_id, obj, sealed), row_id))
+
+    def _insert_row(self, table: str, obj: dict) -> int:
+        if not self._writing:
+            raise RuntimeError("store rows are written inside _write()")
+        row_id = self._db.execute(f"INSERT INTO {table} (data) VALUES (x'')").lastrowid  # nosec B608
+        self._put_row(table, row_id, obj)
+        return row_id
+
+    def _delete_row(self, table: str, row_id: int) -> None:
+        if not self._writing:
+            raise RuntimeError("store rows are written inside _write()")
+        self._db.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))  # nosec B608
+
+    # -- keys -----------------------------------------------------------------------------------
+    @staticmethod
+    def _fingerprint(kind: str, descriptor: dict) -> str:
+        if kind in ("envelock-owner", "envelock-developer-public"):
+            return "developer:" + developer_id(descriptor["signing_public"])
+        return "recipient:" + descriptor["x25519_public"]
+
+    def add_key(self, descriptor: dict, label: str | None = None, password: bytes | None = None) -> int:
+        """Store a key: a private owner or recipient (kept sealed under the master password, or
+        under password in its own envelope when the store has none) or a public recipient or
+        developer descriptor. The same key cannot be stored twice."""
+        kind = descriptor.get("kind") if isinstance(descriptor, dict) else None
+        if kind not in STORE_KEY_KINDS:
+            raise ValueError("Not an Envelock key (owner, recipient, public key or developer descriptor)")
+        validate_config(descriptor, kind)
+        self._need_unlocked()
+        if kind == "envelock-owner":
+            public = developer_public(descriptor)
+        elif kind == "envelock-recipient":
+            public = recipient_public(descriptor)
+        else:
+            public = descriptor
+        fingerprint = self._fingerprint(kind, public)
+        label = (label or descriptor.get("label") or "").strip() or \
+            ("owner " if kind in ("envelock-owner", "envelock-developer-public") else "recipient ") + \
+            fingerprint.split(":")[1][:8]
+        if label.isdigit():
+            raise ValueError("A key label cannot be only digits (it would read as a key id)")
+        envelope = None
+        if kind in STORE_PRIVATE_KINDS and not self.has_master:
+            if password is None:
+                raise ValueError("A private key needs a password (at least 16 characters) "
+                                 "in a store without a master password")
+            # scrypt before the transaction; whether it is used is decided inside it.
+            envelope = encrypt_config_bytes((json.dumps(descriptor, indent=2) + "\n").encode(), password)
+        with self._write():
+            for _, other in self._rows("keys"):
+                if other.get("fingerprint") == fingerprint and \
+                        (other["kind"] in STORE_PRIVATE_KINDS) == (kind in STORE_PRIVATE_KINDS):
+                    raise ValueError(f"That key is already stored as {other.get('label')!r}")
+                if other.get("label") == label:
+                    raise StoreConflict(f"A key labelled {label!r} already exists")
+            row = {"kind": kind, "label": label, "public": public, "fingerprint": fingerprint,
+                   "created": _now()}
+            if kind in STORE_PRIVATE_KINDS:
+                if self.has_master:
+                    row["private"] = descriptor
+                elif envelope is not None:
+                    row["secret"] = envelope
+                else:
+                    raise ValueError("The store's master password was removed meanwhile (another "
+                                     "Envelock window or command): add the key again")
+            return self._insert_row("keys", row)
+
+    def import_key_file(self, path: Path, label: str | None = None, file_password: bytes | None = None,
+                        store_password: bytes | None = None) -> int:
+        """Store a key file (encrypted or not). file_password opens an encrypted file;
+        store_password protects the stored copy when the store has no master password (the file's
+        own password is used when none is given)."""
+        raw = json.loads(bounded_read(Path(path), 64 * 1024))
+        kind = raw.get("kind") if isinstance(raw, dict) else None
+        if kind == "envelock-encrypted":
+            _encrypted_config_header(raw)
+            if file_password is None:
+                raise ValueError(f"{Path(path).name} is encrypted: give its password")
+            # The same second try as read_config: a key made before the BOM fix was encrypted with
+            # the password file's raw bytes (audit 2026-11-29: pack opened it, import did not).
+            candidates = [file_password]
+            legacy = _legacy_password_file()
+            if legacy is not None and legacy != file_password:
+                candidates.append(legacy)
+            opened = None
+            for candidate in candidates:
+                try:
+                    opened = json.loads(decrypt_config_bytes(raw, candidate))
+                    break
+                except InvalidTag:
+                    continue
+            if opened is None:
+                raise ValueError("Wrong password or tampered configuration")
+            raw = opened
+        return self.add_key(raw, label, store_password if store_password is not None else file_password)
+
+    def keys(self) -> list[dict]:
+        return [{"id": row_id, "kind": obj["kind"], "label": obj.get("label", ""),
+                 "public": obj.get("public"), "private": obj["kind"] in STORE_PRIVATE_KINDS,
+                 "created": obj.get("created")} for row_id, obj in self._rows("keys")]
+
+    def key(self, ref) -> tuple[int, dict]:
+        """A key by id (an int: callers that hold one, like the assistant, match ids only) or by
+        label (text; a text of digits names an id only when no label matches it)."""
+        rows = self._rows("keys")
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            found = [(row_id, obj) for row_id, obj in rows if row_id == ref]
+        else:
+            found = ([(row_id, obj) for row_id, obj in rows if obj.get("label") == str(ref)]
+                     or [(row_id, obj) for row_id, obj in rows if str(row_id) == str(ref)])
+        if not found:
+            raise ValueError(f"No stored key {ref!r}")
+        return found[0]
+
+    def private_key(self, ref, password: bytes | None = None) -> dict:
+        row_id, obj = self.key(ref)
+        if obj["kind"] not in STORE_PRIVATE_KINDS:
+            raise ValueError(f"{obj.get('label')!r} is a public key")
+        if obj.get("private") is not None:
+            return validate_config(obj["private"], obj["kind"])
+        if password is None:
+            raise ValueError(f"The key {obj.get('label')!r} is encrypted: give its password")
+        try:
+            return validate_config(json.loads(decrypt_config_bytes(obj["secret"], password)), obj["kind"])
+        except InvalidTag as error:
+            raise ValueError(f"Wrong password for the key {obj.get('label')!r}") from error
+
+    def key_needs_password(self, ref) -> bool:
+        _, obj = self.key(ref)
+        return obj.get("secret") is not None
+
+    def public_recipient(self, ref) -> dict:
+        _, obj = self.key(ref)
+        if obj["kind"] not in ("envelock-recipient", "envelock-recipient-public"):
+            raise ValueError(f"{obj.get('label')!r} is not a server (recipient) key")
+        return validate_config(obj["public"], "envelock-recipient-public")
+
+    def export_key(self, ref, out: Path, password: bytes | None = None, key_password: bytes | None = None,
+                   public: bool = False) -> None:
+        """Write a stored key to a NEW file: its public half (public=True, or a public key), or the
+        private key, which is always written encrypted under password. An existing file is never
+        overwritten (it may be the only copy of another key)."""
+        out = Path(out)
+        if os.path.lexists(out):
+            raise ValueError(f"{out} already exists: choose a new file name")
+        _, obj = self.key(ref)
+        if public or obj["kind"] not in STORE_PRIVATE_KINDS:
+            data = (json.dumps(obj["public"], indent=2) + "\n").encode()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            fd = os.open(out, flags, 0o644)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return
+        if password is None:
+            raise ValueError("A private key is exported encrypted: give a password for the file")
+        save_json(out, self.private_key(ref, key_password), password)
+
+    def remove_key(self, ref) -> None:
+        with self._write():
+            row_id, obj = self.key(ref)
+            users = [p["name"] for p in self.projects()
+                     if p.get("owner_key") == row_id or row_id in p.get("recipient_keys", [])]
+            if users:
+                raise ValueError(f"The key {obj.get('label')!r} is used by: {', '.join(users)}")
+            self._delete_row("keys", row_id)
+
+    # -- projects -------------------------------------------------------------------------------
+    def projects(self) -> list[dict]:
+        return [dict(obj, id=row_id) for row_id, obj in self._rows("projects")]
+
+    def project(self, ref) -> dict:
+        """A project by id (an int: matched against ids only), or by UUID or name (case-insensitive)
+        given as text; a text of digits names an id only when no UUID or name matches it. Checked
+        in that order over ALL rows, so a project called "2" is never mistaken for the one whose id
+        is 2 (audit 2026-11-29: the first row matching any of them used to win)."""
+        rows = self._rows("projects")
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            found = [(row_id, obj) for row_id, obj in rows if row_id == ref]
+        else:
+            text = str(ref)
+            found = ([(row_id, obj) for row_id, obj in rows if obj.get("uuid") == text]
+                     or [(row_id, obj) for row_id, obj in rows
+                         if obj.get("name", "").casefold() == text.casefold()]
+                     or [(row_id, obj) for row_id, obj in rows if str(row_id) == text])
+        if not found:
+            raise ValueError(f"No project {ref!r}")
+        row_id, obj = found[0]
+        return dict(obj, id=row_id)
+
+    def _check_project(self, project: dict, row_id: int | None) -> None:
+        name = (project.get("name") or "").strip()
+        if not name:
+            raise ValueError("A project needs a name")
+        if name.isdigit():
+            raise ValueError("A project name cannot be only digits (it would read as a project id)")
+        for field in ("source", "output"):
+            value = project.get(field)
+            if value is not None and not os.path.isabs(value):
+                raise ValueError(f"The project's {field} folder must be an absolute path")
+        for other_id, other in self._rows("projects"):
+            if other_id != row_id and other.get("name", "").casefold() == name.casefold():
+                raise StoreConflict(f"A project called {name!r} already exists")
+        stored = {row_id_ for row_id_, _ in self._rows("keys")}
+        if project.get("owner_key") is not None and project["owner_key"] not in stored:
+            raise ValueError("The project's signing key is not in the store")
+        for key_id in project.get("recipient_keys", []):
+            if key_id not in stored:
+                raise ValueError("A project recipient key is not in the store")
+
+    def create_project(self, name: str, options: dict | None = None, source: str | None = None,
+                       output: str | None = None, owner_key: int | None = None,
+                       recipient_keys: list[int] | None = None, project_uuid: str | None = None) -> dict:
+        project = {"name": name.strip(), "uuid": str(uuid.UUID(project_uuid)) if project_uuid else str(uuid.uuid4()),
+                   "created": _now(), "updated": _now(),
+                   "options": _absolute_project_paths(_clean_project_options(options or {})),
+                   "source": _absolute_path_text(source), "output": _absolute_path_text(output),
+                   "owner_key": owner_key, "recipient_keys": list(recipient_keys or []), "history": []}
+        with self._write():
+            self._check_project(project, None)
+            row_id = self._insert_row("projects", project)
+        return dict(project, id=row_id)
+
+    def update_project(self, ref, **changes) -> dict:
+        with self._write():
+            project = self.project(ref)
+            row_id = project.pop("id")
+            for name, value in changes.items():
+                if name == "options":
+                    project["options"] = _absolute_project_paths(_clean_project_options(value))
+                elif name == "name":
+                    project["name"] = value.strip() if isinstance(value, str) else value
+                elif name in ("source", "output"):
+                    project[name] = _absolute_path_text(value)
+                elif name in ("owner_key", "recipient_keys"):
+                    project[name] = value
+                else:
+                    raise ValueError(f"Unknown project field: {name}")
+            project["updated"] = _now()
+            self._check_project(project, row_id)
+            self._put_row("projects", row_id, project)
+        return dict(project, id=row_id)
+
+    # envelock-package.json (written into every package) -> project option it records.
+    PACKAGE_OPTION_FIELDS = {
+        "comments_stripped": "strip_comments", "obfuscated": "obfuscate", "compacted": "compact",
+        "strings_encoded": "encode_strings", "private_methods_obfuscated": "obfuscate_methods",
+        "private_properties_obfuscated": "obfuscate_properties", "flow_obfuscated": "obfuscate_flow",
+        "flow_flattened": "obfuscate_flatten", "names_obfuscated": "obfuscate_names",
+        "strings_vaulted": "vault_strings", "bytecode": "bytecode",
+        "include_protection": "include_protection", "no_prepend": "no_prepend", "no_ffi": "no_ffi",
+        "sealed": "sealed", "manifest": "manifest", "enforce_manifest": "enforce_manifest"}
+
+    def import_project_from_package(self, package: Path, name: str | None = None) -> dict:
+        """A project for a package packed before (by the CLI, the assistant or an older Envelock),
+        from the envelock-package.json in it: the same project UUID, so new releases keep counting
+        against the servers' minimums, and the options it records. Keys, folders and the patterns
+        (exclude, assets) are not in that file: set them before packing again. The file is not
+        signed, so what it says is only a starting point to review."""
+        path = Path(package)
+        if path.is_dir():
+            path = path / "envelock-package.json"
+        info = json.loads(bounded_read(path, 16 * 1024 * 1024))
+        if not isinstance(info, dict) or info.get("format") != FORMAT_VERSION or "project_id" not in info:
+            raise ValueError(f"{path} is not the envelock-package.json of an Envelock package")
+        project_uuid = str(uuid.UUID(str(info["project_id"])))
+        options = {option: bool(info[field]) for field, option in self.PACKAGE_OPTION_FIELDS.items()
+                   if field in info}
+        options = {k: v for k, v in options.items() if v or k == "enforce_manifest"}
+        entry = {"date": _now(), "output": os.path.abspath(path.parent), "imported": True}
+        entry.update({k: info[k] for k in ("release_id", "serial") if k in info})
+        with self._write():
+            for _, other in self._rows("projects"):
+                if other.get("uuid") == project_uuid:
+                    raise ValueError(f"That package's project is already in the store as {other.get('name')!r}")
+            project = self.create_project(name or Path(os.path.abspath(path.parent)).name, options,
+                                          project_uuid=project_uuid)
+            stored = self.project(project["id"])
+            stored["history"] = [entry]
+            row_id = stored.pop("id")
+            self._put_row("projects", row_id, stored)
+        return dict(stored, id=row_id)
+
+    def remove_project(self, ref) -> None:
+        with self._write():
+            self._delete_row("projects", self.project(ref)["id"])
+
+    def pack_project(self, ref, owner_password: bytes | None = None, output: Path | None = None,
+                     serial: int | None = None, php: str | None = None) -> dict:
+        """Pack a project with its stored options and keys (pack_tree directly, no key files on
+        disk), then record the release in its history. php: the PHP to use this time when the
+        project names none (the assistant's detected PHP: a path of this computer, never stored)."""
+        project = self.project(ref)
+        if project.get("owner_key") is None:
+            raise ValueError("The project has no signing key: set one first")
+        if not project.get("recipient_keys"):
+            raise ValueError("The project has no server keys: add at least one")
+        source = project.get("source")
+        destination = _absolute_path_text(output) if output is not None else project.get("output")
+        if not source or not destination:
+            raise ValueError("The project needs a source folder and an output folder")
+        options = project.get("options", {})
+        relative = [name for name in ("source", "output") if project.get(name) and not os.path.isabs(project[name])]
+        relative += [name for name in PROJECT_PATH_OPTIONS if options.get(name) and not os.path.isabs(options[name])]
+        relative += [name for name in PROJECT_PROGRAM_OPTIONS
+                     if options.get(name) and not _is_bare_command(options[name]) and not os.path.isabs(options[name])]
+        if relative:
+            raise ValueError("The project stores relative paths (" + ", ".join(relative) + "): set "
+                             "them again, as absolute paths, before packing")
+        owner = self.private_key(project["owner_key"], owner_password)
+        recipients = [self.public_recipient(key_id) for key_id in project["recipient_keys"]]
+        kwargs = project_pack_kwargs(options)
+        if php and "php" not in options:
+            kwargs["php"] = php
+        info = pack_tree(Path(source), Path(destination), recipients, owner, project["uuid"],
+                         serial=serial, **kwargs)
+        entry = {"date": _now(), "output": str(destination)}
+        entry.update({k: info[k] for k in ("release_id", "serial", "files", "assets") if k in info})
+        try:
+            with self._write():
+                # The history as it is NOW (another window may have packed meanwhile), not as it was
+                # read before packing.
+                current = self.project(project["id"])
+                current["history"] = (current.get("history") or [])[-99:] + [entry]
+                current["updated"] = _now()
+                row_id = current.pop("id")
+                self._put_row("projects", row_id, current)
+        except ValueError as error:
+            raise ValueError(f"The package was written to {destination}, but its release could not "
+                             f"be recorded in the project: {error}") from error
+        return info
+
+    def status(self) -> dict:
+        info = {"path": str(self.path), "store_id": self.store_id.hex(), "master_password": self.has_master,
+                "locked": self.locked, "created": self._meta("created")}
+        if not self.locked:
+            info["keys"] = len(self._rows("keys"))
+            info["projects"] = len(self._rows("projects"))
+        return info
+
+    # -- backups --------------------------------------------------------------------------------
+    def backup(self, out: Path, password: bytes) -> dict:
+        """Write an encrypted backup of the whole store to out (a new file). The database is copied
+        as it is (rows stay sealed under the master password, if any), then encrypted again as a
+        whole under password, so not even project names leave the machine in clear."""
+        check_password(password)
+        out = Path(out)
+        if os.path.lexists(out):
+            raise ValueError(f"{out} already exists: choose a new file name")
+        if not self.locked and self.has_master:
+            with self._read():
+                self._verify_commit()            # never back up a store tampered with
+        snapshot = self.path.parent / f".{self.path.name}.backup-{secrets.token_hex(4)}"
+        secret_write(snapshot, b"")
+        try:
+            target = sqlite3.connect(str(snapshot))
+            try:
+                self._db.backup(target)
+            finally:
+                target.close()
+            data = snapshot.read_bytes()
+        finally:
+            for leftover in (snapshot, _store_journal(snapshot)):
+                _unlink_secret(leftover)
+        header = {"kind": BACKUP_KIND, "format": 1, "kdf": STORE_KDF, "store_id": self.store_id.hex(),
+                  "created": _now(), "master_password": self.has_master}
+        salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
+        aad = BACKUP_AAD + b"|" + json.dumps(header, sort_keys=True).encode()
+        sealed = AESGCM(password_key(password, salt)).encrypt(nonce, data, aad)
+        document = dict(header, salt=salt.hex(), nonce=nonce.hex(), ciphertext=base64.b64encode(sealed).decode())
+        secret_write(out, (json.dumps(document, indent=2) + "\n").encode())
+        return dict(header, path=str(out), size=len(data))
+
+    @staticmethod
+    def read_backup(path: Path, password: bytes) -> tuple[dict, bytes]:
+        """The header and the database bytes of a backup; ValueError for a wrong password or a
+        damaged file."""
+        raw = bounded_read(Path(path), BACKUP_MAX * 2)
+        try:
+            document = json.loads(raw)
+        except ValueError as error:
+            raise ValueError(f"{Path(path).name} is not an Envelock store backup") from error
+        if not isinstance(document, dict) or document.get("kind") != BACKUP_KIND:
+            raise ValueError(f"{Path(path).name} is not an Envelock store backup")
+        if document.get("format") != 1 or document.get("kdf") != STORE_KDF:
+            raise ValueError("This backup was made by a newer Envelock")
+        header = {k: document.get(k) for k in ("kind", "format", "kdf", "store_id", "created", "master_password")}
+        aad = BACKUP_AAD + b"|" + json.dumps(header, sort_keys=True).encode()
+        try:
+            salt, nonce = bytes.fromhex(document["salt"]), bytes.fromhex(document["nonce"])
+            data = AESGCM(password_key(password, salt)).decrypt(
+                nonce, base64.b64decode(document["ciphertext"], validate=True), aad)
+        except (InvalidTag, KeyError, ValueError, TypeError) as error:
+            raise ValueError("Wrong password, or the backup is damaged") from error
+        if not data.startswith(b"SQLite format 3\x00"):
+            raise ValueError("The backup does not contain a store")
+        return header, data
+
+    @staticmethod
+    def _readable_store(path: Path) -> bool:
+        """Whether path opens as a store database. Opening it also rolls back, into the file it
+        belongs to, a transaction a crash interrupted (a journal left next to it)."""
+        try:
+            db = Store._connect(path)
+            try:
+                Store._meta_all(db)
+                return db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            finally:
+                db.close()
+        except (sqlite3.DatabaseError, ValueError):
+            return False
+
+    @staticmethod
+    def restore(backup: Path, password: bytes, store_path: Path | None = None) -> dict:
+        """Replace the store's content with a backup. The backup is decrypted and checked first
+        (integrity, that it is an Envelock store with nothing else in it, the same store id it
+        claims). A copy of the store it replaces is kept next to it as
+        <name>.before-restore-<date>-<random>. A restored store keeps its own master password and
+        recovery code.
+
+        The store file is not renamed away: a journal a crash left next to it would then be applied
+        to the restored store and corrupt the copy kept aside (audit 2026-11-29). The current store
+        is opened (which rolls such a journal back into it), copied aside with SQLite's backup API,
+        and the backup is copied INTO it the same way, under SQLite's own locking, so an assistant
+        that has it open sees the change. Only a store that no longer opens is moved aside whole,
+        with its journal."""
+        store_path = Path(store_path) if store_path is not None else default_store_path()
+        folder = store_path.parent
+        header, data = Store.read_backup(backup, password)
+        if not folder.exists():
+            _make_store_folder(folder)
+        problem = _store_folder_problem(folder)
+        if problem:
+            raise ValueError(f"The store's folder {folder} is not private: {problem}")
+        if store_path.is_symlink():
+            raise ValueError(f"{store_path} is a symbolic link; the store must be a regular file")
+        for suffix in ("-wal", "-shm"):
+            if os.path.lexists(store_path.with_name(store_path.name + suffix)):
+                raise ValueError(f"{store_path.name}{suffix} is next to the store, and Envelock never "
+                                 "makes one: move it away first")
+        if not store_path.exists() and os.path.lexists(_store_journal(store_path)):
+            raise ValueError(f"{_store_journal(store_path)} is left over without its store: move it "
+                             "away first")
+        candidate = folder / f".{store_path.name}.restore-{secrets.token_hex(4)}"
+        secret_write(candidate, data)
+        kept = None
+        try:
+            db = Store._connect(candidate)
+            try:
+                if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("The backup's database is damaged")
+                meta = Store._meta_all(db)
+                Store._check_schema(db, Path(backup))
+            finally:
+                db.close()
+            if meta.get("kind") != STORE_KIND or meta.get("store_id") != header["store_id"]:
+                raise ValueError("The backup does not contain the store it describes")
+            if meta.get("schema") != str(STORE_SCHEMA):
+                raise ValueError("The backup was made by a newer Envelock")
+            if store_path.exists():
+                kept = store_path.with_name(f"{store_path.name}.before-restore-"
+                                            f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}")
+                if Store._readable_store(store_path):
+                    secret_write(kept, b"")
+                    live = Store._connect(store_path)
+                    try:
+                        aside = sqlite3.connect(str(kept))
+                        try:
+                            live.backup(aside)
+                        finally:
+                            aside.close()
+                        source = sqlite3.connect(str(candidate))
+                        try:
+                            source.backup(live)
+                        finally:
+                            source.close()
+                    finally:
+                        live.close()
+                else:
+                    # Not a database any more (often the reason to restore): nobody can be using it.
+                    _rename_noreplace(store_path, kept)
+                    journal = _store_journal(store_path)
+                    if os.path.lexists(journal):
+                        _rename_noreplace(journal, _store_journal(kept))
+                    _rename_noreplace(candidate, store_path)
+            else:
+                _rename_noreplace(candidate, store_path)
+        except sqlite3.Error as error:
+            raise ValueError(f"The store could not be restored ({error}); it was not changed") from error
+        finally:
+            for leftover in (candidate, _store_journal(candidate)):
+                if leftover.exists():
+                    _unlink_secret(leftover)
+            if kept is not None and _store_journal(kept).exists() and kept.exists() and \
+                    _store_journal(kept).stat().st_size == 0:
+                _unlink_secret(_store_journal(kept))
+        return {"restored": str(store_path), "store_id": header["store_id"],
+                "backup_created": header["created"], "master_password": bool(meta.get("master")),
+                "previous_store_kept_as": str(kept) if kept else None}
+
+
 def _install_termination_handlers() -> None:
     """Make SIGTERM/SIGHUP raise KeyboardInterrupt instead of killing the process outright, so an
     interrupted --bytecode pack (a CI cancel, a closed terminal) runs the cleanup that removes the
@@ -6068,6 +7760,8 @@ def main() -> int:
                    help="File-name portability to enforce. 'portable' (default) refuses names a "
                         "Windows OR POSIX server would reject; 'linux' allows names a Linux server "
                         "accepts but Windows reserves (aux.php, con.php, nul.php, trailing dots)")
+    pack_parser = p
+    _add_store_parsers(sub, pack_parser)
     args = parser.parse_args()
     _install_termination_handlers()
     try:
@@ -6083,7 +7777,18 @@ def main() -> int:
                 read_config(args.recipient, "envelock-recipient"),
                 read_developer_like(dev_path),
             )
-            secret_write(args.out, identity_bytes(identity))
+            # Written whole under a temporary name and only then put in place: a failed write used to
+            # leave a partial private key file at --out that also blocked the retry (audit 2026-11-29).
+            out = Path(args.out)
+            if os.path.lexists(out):
+                raise FileExistsError(f"{out} already exists; nothing was written")
+            tmp = out.with_name(f".{out.name}.new-{secrets.token_hex(4)}")
+            try:
+                secret_write(tmp, identity_bytes(identity))
+                _rename_noreplace(tmp, out)
+            finally:
+                if os.path.lexists(tmp):
+                    _unlink_secret(tmp)
             print(RESTART_NOTE)
         elif args.command == "server-install":
             owner_uid, owner_gid, owner_name = 0, 0, "root"
@@ -6155,7 +7860,7 @@ def main() -> int:
                 if existing is None:
                     raise ValueError("The identity file does not exist")
                 data = remove_recipient(existing, recipient_public_hex(args.recipient))
-            write_store(args.identity, data)
+            write_store(args.identity, data, existing)
             print(RESTART_NOTE)
         elif args.command == "owner":
             owner, password = read_config_with_password(args.owner, "envelock-owner")
@@ -6200,7 +7905,7 @@ def main() -> int:
                                      args.remove_recovery)
             else:
                 data = remove_developer(existing, args.developer_id)
-            write_store(args.identity, data)
+            write_store(args.identity, data, existing)
             print("Trusted developers before:", *describe_developers(existing), sep="\n  ")
             print("Trusted developers now:", *describe_developers(data), sep="\n  ")
             print(RESTART_NOTE)
@@ -6214,8 +7919,7 @@ def main() -> int:
             if args.package:
                 # ENV-09: read project/serial from a SIGNED, trusted header, not from the
                 # unsigned envelock-package.json (which a tampered package could forge).
-                header, signer = verified_header_and_signer(
-                    first_protected_file(args.package), identity_signers(existing))
+                header, signer = package_release_header(args.package, existing)
                 project, serial = str(uuid.UUID(bytes=header["project"])), header["serial"]
                 # ENV-AUD-14: bind the minimum to the developer who signed the package, so it cannot
                 # affect another developer's project on a shared server.
@@ -6226,7 +7930,7 @@ def main() -> int:
                 project, serial = args.project, args.serial
                 developer_pub = ZERO32   # admin-set: unbound (applies to any developer)
             data = set_minimum(existing, project, serial, developer_pub, args.allow_downgrade)
-            write_store(args.identity, data)
+            write_store(args.identity, data, existing)
             eff = effective_minimum(data, project, developer_pub)
             if eff == serial:
                 print(f"Project {uuid.UUID(project)}: releases with a serial below {serial} are refused")
@@ -6253,9 +7957,7 @@ def main() -> int:
             elif args.subcommand == "inspect":
                 info = parse_licence(bounded_read(args.path, LICENCE_SIZE + 1))
                 shown = {"format": info["format"],
-                         "expires": (time.strftime("%Y-%m-%d %H:%M:%S UTC",
-                                                   time.gmtime(info["expires"]))
-                                     if info["expires"] else "never"),
+                         "expires": _utc_text(info["expires"]) if info["expires"] else "never",
                          "machine": (info["machine"].hex()
                                      if info["machine"] != ZERO32 else "any"),
                          "domain": info["domain"].hex() if info["domain"] != ZERO32 else "any",
@@ -6344,8 +8046,7 @@ def main() -> int:
                 write_public(args.out, blob)
                 print(f"License written to {args.out}")
                 print("  expires : "
-                      + (time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(expires))
-                         if expires else "never"))
+                      + (_utc_text(expires) if expires else "never"))
                 print(f"  machine : {machine.hex() if machine != ZERO32 else 'any'}")
                 print(f"  domain  : {args.domain if domain != ZERO32 else 'any'}")
                 print(f"  ip      : {args.ip if ip != ZERO32 else 'any'}")
@@ -6391,174 +8092,475 @@ def main() -> int:
                 print(format_recommendation(rec))
             return 0
         elif args.command == "pack":
-            if args.virtualize and args.unsafe_vm_laboratory:
-                print("WARNING: virtualized packages remain unsafe and are for laboratory use only; "
-                      "PHP semantic divergences are known.", file=sys.stderr)
-            extensions = DEFAULT_EXTENSIONS | {"." + x.lower().lstrip(".") for x in args.php_ext}
+            options = pack_options_from_args(args)
+            for line in pack_preamble(options):
+                print(line, file=sys.stderr)
             recipients = [cli_recipient_public(r) for r in args.recipient]
             owner = read_config(args.owner, "envelock-owner")
             # The demo-key refusal lives in pack_tree now (so the GUI and API are covered too,
-            # ENV-AUD-07); the CLI just forwards the opt-in flag.
-            info = pack_tree(
-                args.source,
-                args.output,
-                recipients,
-                owner,
-                args.project,
-                extensions,
-                args.asset,
-                args.exclude,
-                args.php,
-                args.strip_comments,
-                args.obfuscate,
-                args.include_protection,
-                args.no_prepend,
-                args.serial,
-                args.compact,
-                args.encode_strings,
-                args.obfuscate_methods,
-                args.manifest,
-                args.obfuscate_properties,
-                args.no_ffi,
-                args.sealed,
-                args.enforce_manifest,
-                args.obfuscate_flow,
-                args.vault_strings,
-                args.allow_demo,
-                args.allow_secret_assets,
-                obfuscate_names=args.obfuscate_names,
-                obfuscate_names_ast=args.obfuscate_names_ast,
-                obfuscate_names_allowlist=args.obfuscate_names_allow,
-                virtualize=args.virtualize,
-                virtualize_loader=args.virtualize_loader,
-                unsafe_vm_laboratory=args.unsafe_vm_laboratory,
-                obfuscate_flatten=args.obfuscate_flatten,
-                bytecode=args.bytecode,
-                bytecode_php=args.bytecode_php,
-                bytecode_loader=args.bytecode_loader,
-                deploy_root=args.deploy_root,
-                target_os=args.target,
-            )
-            # ENV-AUD-15: the base protection (per-file AES-256-GCM encryption + Ed25519 signing) is
-            # always on, and the runtime manifest is on by default, but the confidentiality hardening
-            # layers are opt-in. Advise when a bare pack leaves them all off. enforce_manifest is NOT
-            # in this check: it is integrity, not code confidentiality, and it is on by default — so a
-            # default pack still earns the advisory about the confidentiality layers.
-            if not any((args.include_protection, args.sealed, args.no_ffi,
-                        args.vault_strings, args.no_prepend, args.obfuscate, args.obfuscate_methods,
-                        args.obfuscate_properties, args.strip_comments, args.encode_strings,
-                        args.bytecode)):
-                print("Note: base protection only (encryption + signing). For stronger protection "
-                      "add --include-protection, --no-ffi, --vault-strings and --sealed "
-                      "(see docs/SEGURIDAD.md).", file=sys.stderr)
-            # C-30: include protection stops a protected library file from being reached by a direct
-            # request, but NOT from being loaded as the entry point by an auto_prepend_file /
-            # auto_append_file the server configures: that prelude runs first and can call the
-            # library's functions. Only --no-prepend refuses to run under a configured prelude. Warn
-            # so the operator adds it, or disables the prelude in the pool, instead of believing
-            # include protection alone closes this path.
-            if args.include_protection and not args.no_prepend:
-                print("WARNING: --include-protection without --no-prepend is bypassable by an "
-                      "auto_prepend_file/auto_append_file configured on the server (it can load a "
-                      "protected library file as the entry point and call its functions). Add "
-                      "--no-prepend, or make sure the PHP pool sets auto_prepend_file= and "
-                      "auto_append_file= empty (docs/SEGURIDAD.md).", file=sys.stderr)
-            # H-08 (audit 2026-11-12): an --asset that copied nothing is no longer silent.
-            for missing in info.get("assets_not_copied", []):
-                print(f"WARNING: --asset {missing['asset']} was not copied: {missing['reason']}.",
-                      file=sys.stderr)
-            # C-17: a plain pack does not parse the PHP, so flag any file that does not compile.
-            for warn in info.get("syntax_warnings", []):
-                print(f"WARNING: PHP syntax error, packed anyway: {warn}", file=sys.stderr)
-            # C-24: --obfuscate-names declines the WHOLE package on any risky construct. Say so, with
-            # the reason, instead of silently renaming nothing while the operator believes it worked.
-            if args.obfuscate_names and not info.get("names_obfuscated"):
-                reason = info.get("names_skipped") or ""
-                explain = {
-                    "namespaced": "the package uses `namespace` declarations; add --obfuscate-names-ast "
-                                  "to rename across namespaces",
-                    "dynamic": "the package reaches names at run time (reflection, variable class or "
-                               "function calls, string callables) or uses try/catch/throw, whose "
-                               "exception types may be matched by code outside the package; the safe "
-                               "token pass then declines the WHOLE package",
-                    "lint": "a rename produced PHP that no longer parsed, so the whole rename was "
-                            "rolled back",
-                }.get(reason, "no eligible global names were found to rename")
-                print(f"WARNING: --obfuscate-names renamed nothing ({explain}).", file=sys.stderr)
-            # H-02 (audit 2026-11-12): what --sealed does NOT cover, said where the choice is made.
-            if args.sealed:
-                print("Note: --sealed refuses plain PHP under the package folder only once a protected "
-                      "file of the package has loaded in that PHP process. A plain file run in a fresh "
-                      "process (every CLI run, the first request of a new worker), or one OPcache "
-                      "already holds in shared memory, is not checked. Put the whole package FOLDER in "
-                      "opcache.blacklist_filename (or disable OPcache), keep the entry point protected "
-                      "and keep the folder unwritable by the web server (docs/SEGURIDAD.md).",
-                      file=sys.stderr)
-            # --strip-comments / --compact physically REMOVE docblocks. Code that reads its own
-            # docblocks at run time (custom annotations, docblock annotations read by an annotation
-            # reader) then silently misbehaves with no pack-time error. This is the one
-            # flag combination that can corrupt a tree invisibly, so actively scan and warn for it.
-            if args.strip_comments or args.compact:
-                warn_masks = (_php_code_comment_masks(args.php, args.source, extensions)
-                              if args.source.is_dir() else None)
-                found = compatibility_findings(args.source, extensions, masks=warn_masks)
-                sensitive = {c: d for c, d in found.items() if c in _COMMENT_SENSITIVE_CATEGORIES}
-                if sensitive:
-                    files = len({h[0] for d in sensitive.values() for h in d["hits"]})
-                    print("WARNING: --strip-comments/--compact removes docblocks, and " +
-                          str(files) + " file(s) in this tree read their own docblocks at run time "
-                          "(annotations). They will silently misbehave after this pack. Run 'envelock "
-                          "preflight --source " + str(args.source) + "' for the list, then --exclude "
-                          "those files or drop --strip-comments/--compact.", file=sys.stderr)
-                # C-28: --compact (but not --strip-comments) renumbers lines, breaking code that uses
-                # __LINE__/getLine()/getTrace() as data.
-                line_logic = {c: d for c, d in found.items() if c in _COMPACT_SENSITIVE_CATEGORIES}
-                if args.compact and line_logic:
-                    files = len({h[0] for d in line_logic.values() for h in d["hits"]})
-                    print("WARNING: --compact renumbers lines, and " + str(files) + " file(s) in this "
-                          "tree use source line numbers as data (__LINE__/getLine()/getTrace()). Values "
-                          "derived from them (cache keys, error maps) will silently change. Run "
-                          "'envelock preflight --source " + str(args.source) + "' for the list, then "
-                          "--exclude those files or drop --compact.", file=sys.stderr)
-            # Composer's vendor/ went in encrypted (recommend leaves it out). Not an error, and sometimes
-            # needed (--include-protection with vendor/ needs it packed: MANUAL, H-03), but it is where the
-            # memory of a protected app goes: OPcache cannot cache protected files, so each request
-            # recompiles the ones it uses in every PHP worker (docs/RENDIMIENTO.md).
-            # How much memory this package can cost per request, said where it is packed: a ceiling (every
-            # file loaded by one request), with how to measure the real figure (docs/RENDIMIENTO.md).
-            mem = info.get("memory_estimate")
-            if mem and mem["protected_files"]:
-                print(f"Note: memory: this package encrypts {mem['protected_files']} PHP file(s), "
-                      f"{_size(mem['protected_source_bytes'])} of source. OPcache cannot cache protected files, "
-                      "so each request compiles the ones it uses into its own memory, in every PHP worker: a "
-                      f"request that loaded all of them would need {_extra_mb_phrase(mem['protected_source_bytes'])}"
-                      " more than with OPcache (3-9x the source, measured)." +
-                      (f" That is above PHP's default memory_limit ({PHP_DEFAULT_MEMORY_LIMIT_MB} MB), though a "
-                       "real request loads only the files it uses."
-                       if mem["worst_case_extra_mb"][1] > PHP_DEFAULT_MEMORY_LIMIT_MB else "") +
-                      " This is a ceiling, not a forecast: measure a real request with "
-                      "memory_get_peak_usage(true) and size memory_limit and the PHP workers from it "
-                      "(docs/RENDIMIENTO.md).", file=sys.stderr)
-            vendor = info.get("vendor_encrypted")
-            if vendor:
-                print(f"WARNING: vendor/ (Composer dependencies) is in the package encrypted: {vendor['files']} "
-                      f"PHP file(s), {vendor['bytes'] / 1048576:.1f} MB of source. OPcache cannot cache "
-                      "protected files, so every request recompiles the ones it uses, in every PHP worker: "
-                      "more memory and time per request than the same code costs unencrypted "
-                      "(docs/RENDIMIENTO.md, 'Memory, and large projects'). " +
-                      ("--include-protection needs vendor/ packed, so this is expected: size memory_limit and "
-                       "the number of PHP workers for it." if args.include_protection else
-                       "Unless you need it, add --exclude 'vendor/*' and deploy vendor/ next to the package "
-                       "(composer install --no-dev on the server); 'envelock recommend' does this for you."),
-                      file=sys.stderr)
-            print("Tip: for third-party or framework code, run 'envelock preflight --source " +
-                  str(args.source) + "' first to flag code that reads its own source "
-                  "(annotations, class maps) and would break after encryption.", file=sys.stderr)
+            # ENV-AUD-07); the CLI just forwards the opt-in flag. The options go through the same
+            # mapping a stored project uses (project_pack_kwargs), so `project pack` packs exactly
+            # what `pack` with the same flags does, and says the same afterwards (pack_advice).
+            info = pack_tree(args.source, args.output, recipients, owner, args.project,
+                             serial=args.serial, **project_pack_kwargs(options))
+            for line in pack_advice(options, info, args.source):
+                print(line, file=sys.stderr)
             print(json.dumps(info, indent=2))
+        elif args.command in ("store", "project"):
+            return _store_command(args)
         return 0
-    except (OSError, ValueError, KeyError, TypeError, EOFError, RecursionError) as error:
+    except (OSError, ValueError, KeyError, TypeError, EOFError, RecursionError, OverflowError,
+            sqlite3.Error) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
+
+
+def pack_preamble(options: dict) -> list[str]:
+    """What `pack` says before packing, for given project options."""
+    if options.get("virtualize") and options.get("unsafe_vm_laboratory"):
+        return ["WARNING: virtualized packages remain unsafe and are for laboratory use only; "
+                "PHP semantic divergences are known."]
+    return []
+
+
+def pack_advice(options: dict, info: dict, source: Path) -> list[str]:
+    """The notes and warnings `pack` prints after packing (audits ENV-AUD-15, C-30, H-08, C-17,
+    C-24, H-02, C-28, the docblock scan, memory and vendor/), for given project options. `pack` and
+    `project pack` both print these (audit 2026-11-29: project pack said none of them)."""
+    lines: list[str] = []
+    say = lines.append
+    source = Path(source)
+    php = options.get("php") or "php"
+    extensions = project_pack_kwargs(options)["extensions"]
+
+    def opt(name: str) -> bool:
+        return bool(options.get(name))
+
+    # ENV-AUD-15: the base protection (per-file AES-256-GCM encryption + Ed25519 signing) is
+    # always on, and the runtime manifest is on by default, but the confidentiality hardening
+    # layers are opt-in. Advise when a bare pack leaves them all off. enforce_manifest is NOT
+    # in this check: it is integrity, not code confidentiality, and it is on by default — so a
+    # default pack still earns the advisory about the confidentiality layers.
+    if not any((opt("include_protection"), opt("sealed"), opt("no_ffi"),
+                opt("vault_strings"), opt("no_prepend"), opt("obfuscate"), opt("obfuscate_methods"),
+                opt("obfuscate_properties"), opt("strip_comments"), opt("encode_strings"),
+                opt("bytecode"))):
+        say("Note: base protection only (encryption + signing). For stronger protection "
+            "add --include-protection, --no-ffi, --vault-strings and --sealed "
+            "(see docs/SEGURIDAD.md).")
+    # C-30: include protection stops a protected library file from being reached by a direct
+    # request, but NOT from being loaded as the entry point by an auto_prepend_file /
+    # auto_append_file the server configures: that prelude runs first and can call the
+    # library's functions. Only --no-prepend refuses to run under a configured prelude. Warn
+    # so the operator adds it, or disables the prelude in the pool, instead of believing
+    # include protection alone closes this path.
+    if opt("include_protection") and not opt("no_prepend"):
+        say("WARNING: --include-protection without --no-prepend is bypassable by an "
+            "auto_prepend_file/auto_append_file configured on the server (it can load a "
+            "protected library file as the entry point and call its functions). Add "
+            "--no-prepend, or make sure the PHP pool sets auto_prepend_file= and "
+            "auto_append_file= empty (docs/SEGURIDAD.md).")
+    # H-08 (audit 2026-11-12): an --asset that copied nothing is no longer silent.
+    for missing in info.get("assets_not_copied", []):
+        say(f"WARNING: --asset {missing['asset']} was not copied: {missing['reason']}.")
+    # C-17: a plain pack does not parse the PHP, so flag any file that does not compile.
+    for warn in info.get("syntax_warnings", []):
+        say(f"WARNING: PHP syntax error, packed anyway: {warn}")
+    # C-24: --obfuscate-names declines the WHOLE package on any risky construct. Say so, with
+    # the reason, instead of silently renaming nothing while the operator believes it worked.
+    if opt("obfuscate_names") and not info.get("names_obfuscated"):
+        reason = info.get("names_skipped") or ""
+        explain = {
+            "namespaced": "the package uses `namespace` declarations; add --obfuscate-names-ast "
+                       "to rename across namespaces",
+            "dynamic": "the package reaches names at run time (reflection, variable class or "
+                    "function calls, string callables) or uses try/catch/throw, whose "
+                    "exception types may be matched by code outside the package; the safe "
+                    "token pass then declines the WHOLE package",
+            "lint": "a rename produced PHP that no longer parsed, so the whole rename was "
+                 "rolled back",
+        }.get(reason, "no eligible global names were found to rename")
+        say(f"WARNING: --obfuscate-names renamed nothing ({explain}).")
+    # H-02 (audit 2026-11-12): what --sealed does NOT cover, said where the choice is made.
+    if opt("sealed"):
+        say("Note: --sealed refuses plain PHP under the package folder only once a protected "
+            "file of the package has loaded in that PHP process. A plain file run in a fresh "
+            "process (every CLI run, the first request of a new worker), or one OPcache "
+            "already holds in shared memory, is not checked. Put the whole package FOLDER in "
+            "opcache.blacklist_filename (or disable OPcache), keep the entry point protected "
+            "and keep the folder unwritable by the web server (docs/SEGURIDAD.md).")
+    # --strip-comments / --compact physically REMOVE docblocks. Code that reads its own
+    # docblocks at run time (custom annotations, docblock annotations read by an annotation
+    # reader) then silently misbehaves with no pack-time error. This is the one
+    # flag combination that can corrupt a tree invisibly, so actively scan and warn for it.
+    if opt("strip_comments") or opt("compact"):
+        warn_masks = (_php_code_comment_masks(php, source, extensions)
+                   if source.is_dir() else None)
+        found = compatibility_findings(source, extensions, masks=warn_masks)
+        sensitive = {c: d for c, d in found.items() if c in _COMMENT_SENSITIVE_CATEGORIES}
+        if sensitive:
+            files = len({h[0] for d in sensitive.values() for h in d["hits"]})
+            say("WARNING: --strip-comments/--compact removes docblocks, and " +
+               str(files) + " file(s) in this tree read their own docblocks at run time "
+               "(annotations). They will silently misbehave after this pack. Run 'envelock "
+               "preflight --source " + str(source) + "' for the list, then --exclude "
+               "those files or drop --strip-comments/--compact.")
+        # C-28: --compact (but not --strip-comments) renumbers lines, breaking code that uses
+        # __LINE__/getLine()/getTrace() as data.
+        line_logic = {c: d for c, d in found.items() if c in _COMPACT_SENSITIVE_CATEGORIES}
+        if opt("compact") and line_logic:
+            files = len({h[0] for d in line_logic.values() for h in d["hits"]})
+            say("WARNING: --compact renumbers lines, and " + str(files) + " file(s) in this "
+               "tree use source line numbers as data (__LINE__/getLine()/getTrace()). Values "
+               "derived from them (cache keys, error maps) will silently change. Run "
+               "'envelock preflight --source " + str(source) + "' for the list, then "
+               "--exclude those files or drop --compact.")
+    # Composer's vendor/ went in encrypted (recommend leaves it out). Not an error, and sometimes
+    # needed (--include-protection with vendor/ needs it packed: MANUAL, H-03), but it is where the
+    # memory of a protected app goes: OPcache cannot cache protected files, so each request
+    # recompiles the ones it uses in every PHP worker (docs/RENDIMIENTO.md).
+    # How much memory this package can cost per request, said where it is packed: a ceiling (every
+    # file loaded by one request), with how to measure the real figure (docs/RENDIMIENTO.md).
+    mem = info.get("memory_estimate")
+    if mem and mem["protected_files"]:
+        say(f"Note: memory: this package encrypts {mem['protected_files']} PHP file(s), "
+            f"{_size(mem['protected_source_bytes'])} of source. OPcache cannot cache protected files, "
+            "so each request compiles the ones it uses into its own memory, in every PHP worker: a "
+            f"request that loaded all of them would need {_extra_mb_phrase(mem['protected_source_bytes'])}"
+            " more than with OPcache (3-9x the source, measured)." +
+            (f" That is above PHP's default memory_limit ({PHP_DEFAULT_MEMORY_LIMIT_MB} MB), though a "
+             "real request loads only the files it uses."
+             if mem["worst_case_extra_mb"][1] > PHP_DEFAULT_MEMORY_LIMIT_MB else "") +
+            " This is a ceiling, not a forecast: measure a real request with "
+            "memory_get_peak_usage(true) and size memory_limit and the PHP workers from it "
+            "(docs/RENDIMIENTO.md).")
+    vendor = info.get("vendor_encrypted")
+    if vendor:
+        say(f"WARNING: vendor/ (Composer dependencies) is in the package encrypted: {vendor['files']} "
+            f"PHP file(s), {vendor['bytes'] / 1048576:.1f} MB of source. OPcache cannot cache "
+            "protected files, so every request recompiles the ones it uses, in every PHP worker: "
+            "more memory and time per request than the same code costs unencrypted "
+            "(docs/RENDIMIENTO.md, 'Memory, and large projects'). " +
+            ("--include-protection needs vendor/ packed, so this is expected: size memory_limit and "
+             "the number of PHP workers for it." if opt("include_protection") else
+             "Unless you need it, add --exclude 'vendor/*' and deploy vendor/ next to the package "
+             "(composer install --no-dev on the server); 'envelock recommend' does this for you."))
+    say("Tip: for third-party or framework code, run 'envelock preflight --source " +
+        str(source) + "' first to flag code that reads its own source "
+        "(annotations, class maps) and would break after encryption.")
+    return lines
+
+
+def _secret_text(env: str, prompt: str, confirm: bool = False, check: bool = True) -> bytes:
+    """A password (or recovery code) from the file named by env, else typed at the terminal; the
+    same rules as ENVELOCK_PASSWORD_FILE (a private file, at least 16 characters)."""
+    location = os.getenv(env)
+    if location:
+        secret = _password_file_text(bounded_read(Path(location), 4096, private=True))
+    else:
+        if not _stdin_is_console():
+            raise ValueError(f"{prompt.rstrip(': ')} needs an interactive terminal or {env}")
+        secret = getpass.getpass(prompt).encode("utf-8")
+        if confirm and secret != getpass.getpass("Repeat: ").encode("utf-8"):
+            raise ValueError("They do not match")
+    if check:
+        check_password(secret)
+    return secret
+
+
+def _cli_store(args, create: bool = True, unlock: bool = True) -> Store:
+    store = Store(args.store, create=create)
+    if unlock and store.has_master:
+        try:
+            store.unlock(_secret_text("ENVELOCK_MASTER_PASSWORD_FILE", "Master password: "))
+        except BaseException:
+            store.close()
+            raise
+    return store
+
+
+RECOVERY_WARNING = (
+    "RECOVERY CODE (shown only now; write it down or keep it in a password manager, away from this "
+    "computer). It is the only way back into the store if the master password is forgotten: lose "
+    "both and the keys and projects in it cannot be recovered by anyone.")
+
+
+def _store_command(args) -> int:
+    """`store ...` and `project ...` (the per-user SQLite store)."""
+    def key_password(label):
+        print(f"Password of the stored key {label!r}:", file=sys.stderr)
+        return password_from_user()
+
+    def show(value):
+        print(json.dumps(value, indent=2))
+
+    if args.command == "store":
+        if args.subcommand == "status":
+            store = Store(args.store, create=False)
+            try:
+                show(store.status() if not store.has_master else
+                     {**store.status(), "note": "locked: keys and projects need the master password"})
+            finally:
+                store.close()
+            return 0
+        if args.subcommand == "restore":
+            password = _secret_text("ENVELOCK_BACKUP_PASSWORD_FILE", "Backup password: ")
+            info = Store.restore(args.input, password, args.store)
+            show(info)
+            if info["master_password"]:
+                print("The restored store has its own master password and recovery code (those of the "
+                      "backup), not the ones the replaced store had.", file=sys.stderr)
+            return 0
+        # Only a command that adds something creates the store: a typo in --store, or `recover`,
+        # no longer makes a new empty one in silence (audit 2026-11-29).
+        store = _cli_store(args, create=args.subcommand in ("add-owner", "add-recipient", "import-key"),
+                           unlock=args.subcommand != "recover")
+        try:
+            if args.subcommand == "set-master-password":
+                if store.has_master:
+                    raise ValueError("This store already has a master password (change it instead)")
+                print("A master password protects every key, project and option in the store. If you "
+                      "forget it, only the recovery code shown next can open the store; with neither, "
+                      "nothing in it can be recovered.", file=sys.stderr)
+                password = _secret_text("ENVELOCK_MASTER_PASSWORD_FILE", "New master password: ", confirm=True)
+                # The code is shown BEFORE it is set: an interrupted command or a failing stdout must
+                # never leave a master password whose only recovery code nobody saw.
+                code = new_recovery_code()
+                print(RECOVERY_WARNING + " It takes effect once the master password is set: if this "
+                      "command fails, nothing changes and this code is not used.", file=sys.stderr)
+                print(code, flush=True)
+                store.set_master_password(password, key_password, code)
+                print("Master password set; the recovery code above is now active.", file=sys.stderr)
+            elif args.subcommand == "change-master-password":
+                store.change_master_password(
+                    _secret_text("ENVELOCK_NEW_MASTER_PASSWORD_FILE", "New master password: ", confirm=True))
+                print("Master password changed (the recovery code still works).", file=sys.stderr)
+            elif args.subcommand == "remove-master-password":
+                print("Without a master password each private key is kept under its own password "
+                      "again; give that password now.", file=sys.stderr)
+                store.remove_master_password(password_from_user(True))
+                print("Master password removed.", file=sys.stderr)
+            elif args.subcommand == "new-recovery-code":
+                if not store.has_master:
+                    raise ValueError("This store has no master password")
+                code = new_recovery_code()
+                print(RECOVERY_WARNING + " It replaces the previous code once this command succeeds "
+                      "(if it fails, the previous code keeps working and this one is not used).",
+                      file=sys.stderr)
+                print(code, flush=True)
+                store.new_recovery_code(code)
+                print("New recovery code set; the previous one no longer works.", file=sys.stderr)
+            elif args.subcommand == "recover":
+                code = _secret_text("ENVELOCK_RECOVERY_CODE_FILE", "Recovery code: ", check=False).decode()
+                store.recover(code, _secret_text("ENVELOCK_NEW_MASTER_PASSWORD_FILE",
+                                                 "New master password: ", confirm=True))
+                print("Master password reset. Make a new recovery code if the old one may be known: "
+                      "'store new-recovery-code'.", file=sys.stderr)
+            elif args.subcommand == "keys":
+                keys = store.keys()
+                if args.json:
+                    show(keys)
+                else:
+                    for key in keys:
+                        print(f"{key['id']:>4}  {key['kind'].replace('envelock-', ''):<18} {key['label']}")
+            elif args.subcommand in ("add-owner", "add-recipient"):
+                descriptor = (make_owner(with_recovery=args.with_recovery) if args.subcommand == "add-owner"
+                              else make_recipient(args.label))
+                password = None if store.has_master else password_from_user(True)
+                show({"id": store.add_key(descriptor, args.label, password), "label": args.label})
+            elif args.subcommand == "import-key":
+                # Any key file Envelock wrote before, encrypted or not: owner, recipient, .pub.json,
+                # developer descriptor. A private key keeps its file's password in a store without a
+                # master password (or asks for one when the file was not encrypted).
+                if args.label and len(args.file) > 1:
+                    raise ValueError("--label names one key: import the files one by one to label them")
+                imported = []
+                for file in args.file:
+                    raw = json.loads(bounded_read(file, 64 * 1024))
+                    kind = raw.get("kind") if isinstance(raw, dict) else None
+                    encrypted = kind == "envelock-encrypted"
+                    if encrypted:
+                        print(f"Password of {file.name}:", file=sys.stderr)
+                    file_password = password_from_user() if encrypted else None
+                    store_password = None
+                    if kind in STORE_PRIVATE_KINDS and not store.has_master:
+                        print(f"{file.name} is not encrypted: choose a password to keep it under.",
+                              file=sys.stderr)
+                        store_password = password_from_user(True)
+                    imported.append({"file": str(file),
+                                     "id": store.import_key_file(file, args.label, file_password, store_password)})
+                show(imported)
+            elif args.subcommand == "export-key":
+                needs = store.key_needs_password(args.key) and not args.public
+                key_pw = key_password(args.key) if needs else None
+                private_out = not args.public and store.key(args.key)[1]["kind"] in STORE_PRIVATE_KINDS
+                file_pw = key_pw if (private_out and key_pw is not None) else (
+                    _secret_text("ENVELOCK_PASSWORD_FILE", "Password for the exported file: ", confirm=True)
+                    if private_out else None)
+                store.export_key(args.key, args.out, file_pw, key_pw, public=args.public)
+                print(f"Wrote {args.out}", file=sys.stderr)
+            elif args.subcommand == "remove-key":
+                store.remove_key(args.key)
+            elif args.subcommand == "backup":
+                password = _secret_text("ENVELOCK_BACKUP_PASSWORD_FILE", "Backup password: ", confirm=True)
+                show(store.backup(args.out, password))
+        finally:
+            store.close()
+        return 0
+
+    store = _cli_store(args, create=args.subcommand in ("new", "import"))
+    try:
+        if args.subcommand == "list":
+            projects = store.projects()
+            if args.json:
+                show([{k: p.get(k) for k in ("id", "name", "uuid", "updated")} for p in projects])
+            else:
+                for p in projects:
+                    print(f"{p['id']:>4}  {p['uuid']}  {p['name']}")
+        elif args.subcommand == "new":
+            options = {}
+            if args.recommend:
+                if not args.source:
+                    raise ValueError("--recommend needs --source")
+                options = recommended_project_options(Path(args.source))
+            owner = store.key(args.owner_key)[0] if args.owner_key else None
+            recipients = [store.key(r)[0] for r in (args.recipient_key or [])]
+            show(store.create_project(args.name, options, args.source and str(args.source),
+                                      args.output and str(args.output), owner, recipients, args.uuid))
+        elif args.subcommand == "show":
+            project = store.project(args.project)
+            labels = {k["id"]: k["label"] for k in store.keys()}
+            project["owner_key"] = labels.get(project.get("owner_key"), project.get("owner_key"))
+            project["recipient_keys"] = [labels.get(k, k) for k in project.get("recipient_keys", [])]
+            show(project)
+        elif args.subcommand == "set":
+            project = store.project(args.project)
+            changes = {}
+            if args.rename:
+                changes["name"] = args.rename
+            for field in ("source", "output"):
+                if getattr(args, field) is not None:
+                    changes[field] = str(getattr(args, field))
+            if args.owner_key:
+                changes["owner_key"] = store.key(args.owner_key)[0]
+            if args.recipient_key:
+                changes["recipient_keys"] = [store.key(r)[0] for r in args.recipient_key]
+            options = dict(project.get("options", {}))
+            options.update(pack_options_from_args(args, only_given=True))
+            for name in args.clear or []:
+                options.pop(project_option_for_flag(name), None)
+            changes["options"] = options
+            show(store.update_project(project["id"], **changes))
+        elif args.subcommand == "import":
+            show(store.import_project_from_package(args.package, args.name))
+        elif args.subcommand == "remove":
+            store.remove_project(args.project)
+        elif args.subcommand == "pack":
+            project = store.project(args.project)
+            password = None
+            if project.get("owner_key") is not None and store.key_needs_password(project["owner_key"]):
+                password = key_password(store.key(project["owner_key"])[1].get("label"))
+            options = project.get("options", {})
+            for line in pack_preamble(options):
+                print(line, file=sys.stderr)
+            info = store.pack_project(project["id"], password, args.output, args.serial)
+            for line in pack_advice(options, info, Path(project["source"])):
+                print(line, file=sys.stderr)
+            show(info)
+    finally:
+        store.close()
+    return 0
+
+
+def _add_store_parsers(sub, pack_parser) -> None:
+    store_help = ("Per-user SQLite store (default: %LOCALAPPDATA%\\Envelock\\store.sqlite, or "
+                  "~/.local/share/Envelock/store.sqlite; ENVELOCK_STORE overrides)")
+    s = sub.add_parser("store", help="The per-user store: keys, master password, backups")
+    s.add_argument("--store", type=Path, default=None, help=store_help)
+    ss = s.add_subparsers(dest="subcommand", required=True)
+    ss.add_parser("status", help="Where the store is, whether it has a master password, counts")
+    ss.add_parser("set-master-password",
+                  help="Protect the whole store with a master password; prints a recovery code ONCE")
+    ss.add_parser("change-master-password", help="Change the master password (needs the current one)")
+    ss.add_parser("remove-master-password", help="Go back to a password per private key")
+    ss.add_parser("new-recovery-code", help="Replace the recovery code (prints the new one once)")
+    ss.add_parser("recover", help="Forgotten master password: use the recovery code to set a new one")
+    p = ss.add_parser("keys", help="List the stored keys")
+    p.add_argument("--json", action="store_true")
+    p = ss.add_parser("add-owner", help="Create a signing key (owner) inside the store")
+    p.add_argument("--label", required=True)
+    p.add_argument("--with-recovery", action="store_true", help="Also create a recovery key")
+    p = ss.add_parser("add-recipient", help="Create a server key (recipient) inside the store")
+    p.add_argument("--label", required=True)
+    p = ss.add_parser("import-key", help="Copy key files made before (owner, recipient, .pub.json, "
+                      "developer; encrypted or not) into the store")
+    p.add_argument("file", type=Path, nargs="+")
+    p.add_argument("--label")
+    p = ss.add_parser("export-key", help="Write a stored key to a file (a private key always encrypted)")
+    p.add_argument("key", help="Label or id")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--public", action="store_true", help="Only the public half (.pub.json / developer)")
+    p = ss.add_parser("remove-key", help="Delete a stored key that no project uses")
+    p.add_argument("key", help="Label or id")
+    p = ss.add_parser("backup", help="Write an encrypted backup of the whole store (asks a backup password)")
+    p.add_argument("--out", type=Path, required=True)
+    p = ss.add_parser("restore", help="Replace the store with a backup (the current one is kept aside)")
+    p.add_argument("--in", dest="input", type=Path, required=True)
+
+    pr = sub.add_parser("project", help="Projects in the store: their keys, folders and pack options")
+    pr.add_argument("--store", type=Path, default=None, help=store_help)
+    ps = pr.add_subparsers(dest="subcommand", required=True)
+    p = ps.add_parser("list", help="List the projects")
+    p.add_argument("--json", action="store_true")
+    p = ps.add_parser("new", help="Create a project (a new UUID unless --uuid)")
+    p.add_argument("name")
+    p.add_argument("--source", type=Path)
+    p.add_argument("--output", type=Path)
+    p.add_argument("--owner-key", help="Stored signing key (label or id)")
+    p.add_argument("--recipient-key", action="append", help="Stored server key (repeatable)")
+    p.add_argument("--uuid", help="Keep an existing project UUID (a project packed before)")
+    p.add_argument("--recommend", action="store_true",
+                   help="Start from the options 'recommend' suggests for --source")
+    p = ps.add_parser("show", help="A project's keys, folders, options and release history")
+    p.add_argument("project", help="Name, id or UUID")
+    p = ps.add_parser("set", help="Change a project: folders, keys, and any pack option (--x / --no-x)")
+    p.add_argument("project", help="Name, id or UUID")
+    p.add_argument("--rename")
+    p.add_argument("--source", type=Path)
+    p.add_argument("--output", type=Path)
+    p.add_argument("--owner-key", help="Stored signing key (label or id)")
+    p.add_argument("--recipient-key", action="append", help="Stored server key; replaces the list (repeatable)")
+    p.add_argument("--clear", action="append", metavar="OPTION",
+                   help="Turn an option off, i.e. back to pack's default, e.g. --clear strip-comments "
+                        "or --clear asset (repeatable)")
+    known = {OPTION_CLI_NAMES.get(n, n) for n in PROJECT_OPTION_TYPES}
+    for action in pack_parser._actions:
+        if action.dest not in known or not action.option_strings:
+            continue
+        if isinstance(action, argparse._StoreTrueAction):
+            # store_const, not a --x/--no-x pair: pack already has --manifest AND --no-manifest for two
+            # different options. --clear turns a flag off again.
+            p.add_argument(*action.option_strings, dest=action.dest, action="store_const", const=True,
+                           default=None, help=action.help)
+        elif isinstance(action, argparse._StoreFalseAction):
+            p.add_argument(*action.option_strings, dest=action.dest, action="store_const",
+                           const=False, default=None, help=action.help)
+        elif isinstance(action, argparse._AppendAction):
+            p.add_argument(*action.option_strings, dest=action.dest, action="append", default=None,
+                           metavar=action.metavar, help=(action.help or "") + " (replaces the stored list)")
+        else:
+            p.add_argument(*action.option_strings, dest=action.dest, type=action.type, default=None,
+                           choices=action.choices, metavar=action.metavar, help=action.help)
+    p = ps.add_parser("import", help="A project for a package packed before: its UUID and the options "
+                      "its envelock-package.json records (set keys, folders and patterns afterwards)")
+    p.add_argument("package", type=Path, help="The package folder (or its envelock-package.json)")
+    p.add_argument("--name", help="Project name (default: the package folder's name)")
+    p = ps.add_parser("remove", help="Delete a project from the store (its packages are not touched)")
+    p.add_argument("project", help="Name, id or UUID")
+    p = ps.add_parser("pack", help="Pack a project with its stored keys and options")
+    p.add_argument("project", help="Name, id or UUID")
+    p.add_argument("--output", type=Path, help="Another (new) output folder this time")
+    p.add_argument("--serial", type=int)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 # Envelock assistant: graphical guide and command-line equivalents
 
+**English** · [Español](es/ASSISTANT.md)
+
 The assistant is a window (Spanish or English) that runs the whole Envelock flow without the
 console. It calls the same encoder code as the command line, so **everything it does can also be
 done with commands**; this guide gives, for every button, the exact equivalent command.
@@ -10,13 +12,19 @@ All file and folder names below are only examples (the assistant suggests them);
 
 | How | Command |
 |---|---|
-| Standalone executable | Shipped in the complete distribution under `prebuilt/assistant/` (Linux and Windows); the source-only distribution has none, build it first. Run `envelock-assistant` (Linux/macOS) or `envelock-assistant.exe` (Windows) |
+| Standalone executable | Shipped in the complete distribution under `prebuilt/assistant/` (Linux x86-64, Windows x64 and macOS on Apple silicon; the macOS app is also a GitHub Release asset, `envelock-assistant-<version>-macos-arm64.zip`); the source-only distribution has none, build it first. Run `envelock-assistant` (Linux) or `envelock-assistant.exe` (Windows), or open `Envelock Assistant.app` (macOS 13+) |
 | From source | `python gui/envelock_gui.py` (after installing the encoder, see [MANUAL](MANUAL.md) §4; on Linux also `python3-tk`) |
-| Build the executable | `bash scripts/build-gui.sh` (one per OS; Windows can be built under Wine, see [BUILDING](BUILDING.md) §5) |
+| Build the executable | `bash scripts/build-gui.sh` (one per OS; on macOS it builds `dist/Envelock Assistant.app`; Windows can be built under Wine, see [BUILDING](BUILDING.md) §5) |
+
+**macOS:** the app is not signed with a developer identity nor notarized, so the first time open it
+with right-click → *Open* (or remove the quarantine flag with
+`xattr -dr com.apple.quarantine "Envelock Assistant.app"`). It is built and started once with
+`--selftest` by CI (GitHub's macOS 15 runners); the authors have not run it on a real Mac.
 
 The language selector (*Language* / *Idioma*) is at the top of the window. The executable also accepts `--selftest`
 (builds the window and exits) and `--e2e <folder>` (creates test keys and encrypts a small project
-in that folder, without a window).
+in that folder, without a window); on macOS pass them to
+`"Envelock Assistant.app/Contents/MacOS/envelock-assistant"` from a terminal.
 
 Command-line equivalents below use `python encoder/envelock.py …` from the repository root,
 after installing the requirements. The optional launchers use the portable Python in
@@ -44,6 +52,60 @@ expected extension.
 | `servidor1.pub.json` | That server's public key | Used when encrypting; may be shared |
 | `developer.json` | Your public developer descriptor | Used to trust your signer in identity files |
 | `identity-servidor1.bin` | The server identity file, **secret** | Only on that server (see [MANUAL](MANUAL.md) §10–12) |
+
+### Projects and Store tabs
+
+The first two tabs keep your keys and projects in the per-user store ([MANUAL](MANUAL.md) §7.1), so
+a project is chosen instead of retyped: its UUID, folders, signing key, server keys and every option are
+saved with it. When the store has a master password, the assistant asks for it when it starts (*Use the
+recovery code* if it was forgotten); *Not now* opens the rest of the assistant without the store.
+
+| Button | Command |
+|---|---|
+| Projects → *New project* | `envelock.py project new NAME` |
+| Projects → *Import from a package…* | `envelock.py project import <package folder>` (keeps its UUID and recorded options) |
+| Projects → *Save* | `envelock.py project set NAME --source … --output … --owner-key … --recipient-key … <options>` |
+| Projects → *Recommended options* | `envelock.py recommend --source <folder>` (applied to the checkboxes; review and Save) |
+| Projects → *Encrypt now* | `envelock.py project pack NAME` |
+| Store → *New signing key* / *New server key* | `envelock.py store add-owner --label L` / `store add-recipient --label L` |
+| Store → *Import a key file…* | `envelock.py store import-key FILE...` (owner, recipient, `.pub.json`, developer; encrypted or not) |
+| Store → *Export public key…* / *Export key (encrypted)…* | `envelock.py store export-key LABEL --out FILE [--public]` |
+| Store → *Set / Change / Remove master password* | `envelock.py store set-master-password` / `change-master-password` / `remove-master-password` |
+| Store → *New recovery code* / *Forgot it: use the recovery code* | `envelock.py store new-recovery-code` / `store recover` |
+| Store → *Create backup…* / *Restore backup…* | `envelock.py store backup --out FILE` / `store restore --in FILE` |
+
+Setting a master password shows the **recovery code** once and asks you to type it back: keep it
+away from the computer. Without the password and without the code the store cannot be opened by
+anyone. A restore keeps a copy of the replaced store next to it as
+`store.sqlite.before-restore-<date>-<random>`. Changing or removing the master password, and exporting
+a private key, ask for the current master password again.
+
+**Step by step with projects.** The same flow as the *Keys* and *Encrypt a project* tabs, saved so
+every later release is one click:
+
+1. **Store → New signing key** (label `me`) and **New server key** (label `servidor1`), or **Import a
+   key file…** for the `owner.enc.json` and `servidor1.enc.json` you already have (you can pick several;
+   the assistant says which went in and which did not, and asks for another label when one is taken).
+   Without a master password each private key keeps its own password. A key created here exists only
+   in the store: the assistant reminds you to make a backup (step 6).
+2. **Projects → New project** and give it a name. Choose its *Project folder* and *Output folder*, its
+   *Signing key* and one or more *Server keys*.
+3. **Recommended options**: the checkboxes and exclusions take what `recommend` finds safe for that
+   folder (options the editor has no box for, such as name obfuscation or flattening, are listed under
+   the boxes, with *Clear these*). Review them and **Save**.
+4. **Encrypt now**: the assistant checks PHP when an option needs it (and offers to download it on
+   Windows), asks for the signing key's password if it has one, encrypts, and records the release in the
+   project (*Last release* under the editor). The output folder must be new or empty: for the next
+   release choose another one (for example `…-1.1`) and press *Encrypt now* again.
+5. **Server identity**: in the *Store* tab, **Export key (encrypted)…** the server key and **Export public
+   key…** your signing key (it is saved as `me.developer.json`), then build the identity file in the
+   *Server identity* tab with them, as in section 5.
+6. **Protect and back up**: **Set master password** (the recovery code is shown once, after the key
+   passwords are checked), and **Create backup…** to another disk or machine. **Restore backup…** puts a
+   backup back.
+
+While an operation runs, the project list, the language selector and the other buttons wait for it; if
+you close the window meanwhile, it hides and the operation finishes before the assistant exits.
 
 ## 2. Keys tab
 

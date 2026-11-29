@@ -47,8 +47,16 @@
 # include <stdint.h>
 #endif
 
-#if PHP_VERSION_ID < 80200 || PHP_VERSION_ID >= 80600
-# error "This prototype targets PHP 8.2-8.5; audit newer Zend versions before enabling them."
+#if PHP_VERSION_ID < 80200 || PHP_VERSION_ID >= 80700
+# error "This prototype targets PHP 8.2-8.6; audit newer Zend versions before enabling them."
+#endif
+
+/* PHP 8.6 removed the INI_STR() macro. Without it the call compiled as an implicitly declared function
+ * returning int -- a truncated pointer -- and the module failed to load ("undefined symbol: INI_STR");
+ * -Werror=implicit-function-declaration (config.m4) now makes that a build error. This is the PHP 8.5
+ * definition. */
+#ifndef INI_STR
+# define INI_STR(name) zend_ini_string_ex((name), strlen(name), 0, NULL)
 #endif
 
 /* Generic binary: no embedded secret. The recipient private keys and the trusted signer
@@ -88,17 +96,22 @@ static struct {
  *    X25519 + HKDF key agreement runs once per package instead of once per file. Keys are
  *    secrets like the identity file already in memory: cleansed on eviction and shutdown. */
 #define ENVELOCK_VERIFIED_MAX 65536
-/* Manifest fast-path seeding (envelock.manifest_fastpath) stops this far below the cap, so the
- * inert digests a manifest seeds (it lists every file, assets included) cannot fill the table and
- * make envelock_signature_ok() clean out genuinely verified warm entries. Headroom, not a limit on
- * real files. */
-#define ENVELOCK_SEED_RESERVE 8192
+/* Manifest fast-path seeds (envelock.manifest_fastpath) live in their own table, capped here: a
+ * manifest lists every file, assets included, and its digests must not grow a worker without bound.
+ * Past the cap a file simply takes its own Ed25519 once. (The seeds used to share the verified table,
+ * stopping 8 192 below its cap; this keeps that same total.) */
+#define ENVELOCK_SEEDS_MAX (ENVELOCK_VERIFIED_MAX - 8192)
 #define ENVELOCK_KEYS_MAX 1024
 /* Per request (no code either): the project|release of each package folder (no mixed
  * releases), and which protected files were compiled: filename -> pointer to that folder's
  * project|release (include protection; no allocation per file). */
 ZEND_BEGIN_MODULE_GLOBALS(envelock)
     HashTable verified;
+    HashTable seeds;             /* per WORKER: SHA-256 of a file listed in a verified runtime manifest
+                                  * -> signer+1 (manifest fast path). Kept apart from `verified`,
+                                  * whose key is the cache digest, which need not be SHA-256. */
+    HashTable seeded;            /* per WORKER: manifests (by their 'M' key) already seeded into
+                                  * `seeds`, so a manifest is not re-seeded on every request */
     HashTable keys;
     HashTable packages;          /* per WORKER: container SHA-256 -> its package digest (32 bytes) */
     HashTable loaded;
@@ -107,6 +120,8 @@ ZEND_BEGIN_MODULE_GLOBALS(envelock)
                                   * old release reached through a directory symlink (release-mixing, C-11). */
     HashTable litvault;          /* filename -> array of this file's vaulted string literals (FLAG_VAULT) */
     HashTable litvault_enc;      /* filename -> envelock_enc_vault (FLAG_VAULT_ENC, objective O7) */
+    HashTable bc_images;         /* per-REQUEST: address of each decrypted bytecode image -> its size,
+                                  * wiped at the end of the request (audit 2026-11-29) */
     HashTable sealed_roots;      /* per-WORKER set of every sealed-package root this worker has seen,
                                   * so plain PHP under a sealed tree is refused even on a request that
                                   * has not yet loaded a sealed file (closes an order-dependent gap). */
@@ -150,6 +165,8 @@ static PHP_GINIT_FUNCTION(envelock)
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
     zend_hash_init(&envelock_globals->verified, 64, NULL, NULL, 1);
+    zend_hash_init(&envelock_globals->seeds, 64, NULL, NULL, 1);
+    zend_hash_init(&envelock_globals->seeded, 4, NULL, NULL, 1);
     zend_hash_init(&envelock_globals->keys, 8, NULL, envelock_key_dtor, 1);
     zend_hash_init(&envelock_globals->packages, 64, NULL, envelock_package_dtor, 1);
     zend_hash_init(&envelock_globals->sealed_roots, 4, NULL, NULL, 1);
@@ -165,6 +182,8 @@ static PHP_GINIT_FUNCTION(envelock)
 static PHP_GSHUTDOWN_FUNCTION(envelock)
 {
     zend_hash_destroy(&envelock_globals->verified);
+    zend_hash_destroy(&envelock_globals->seeds);
+    zend_hash_destroy(&envelock_globals->seeded);
     zend_hash_destroy(&envelock_globals->keys);   /* cleanses every cached key */
     zend_hash_destroy(&envelock_globals->packages);
     zend_hash_destroy(&envelock_globals->sealed_roots);
@@ -205,23 +224,50 @@ static int envelock_ed25519_small_order(const unsigned char key[32])
  * verified it in *signer: that identity is bound into the per-folder/per-file tracking so a
  * developer cannot pass off a container under another developer's project (ENV-04). The signer
  * index is stored in the verified cache (as index+1) so a cache hit still returns it. */
+static void envelock_remember_verified(const unsigned char digest[32], int s)
+{
+    if (zend_hash_num_elements(&ENVELOCK_G(verified)) >= ENVELOCK_VERIFIED_MAX) {
+        zend_hash_clean(&ENVELOCK_G(verified));
+    }
+    zend_hash_str_update_ptr(&ENVELOCK_G(verified), (const char *)digest, 32, (void *)(uintptr_t)(s + 1));
+}
+
 static int envelock_signature_ok(const unsigned char *blob, size_t length, int *signer,
                                  unsigned char digest[32])
 {
     void *cached;
     int s;
     /* `digest` is a parameter, so sizeof(digest) would be a pointer's size: the cache key is the
-     * whole 32-byte SHA-256, spelled out (a draft of this change keyed it by 8 bytes). */
-    if (!envelock_sha256(blob, length, digest)) return 0;
+     * whole 32-byte digest, spelled out (a draft of this change keyed it by 8 bytes). It is the
+     * cache digest (envelock_cache_digest: SHA-256, or BLAKE2b on a CPU without SHA instructions),
+     * the one per-request cost of a warm file that grows with its size. */
+    if (!envelock_cache_digest(blob, length, digest)) return 0;
     cached = zend_hash_str_find_ptr(&ENVELOCK_G(verified), (const char *)digest, 32);
     if (cached) { *signer = (int)(uintptr_t)cached - 1; return 1; }
+    /* Manifest fast path (envelock_check_manifest): a container whose SHA-256 a verified manifest
+     * of this developer lists skips its own Ed25519. Looked up only on a miss and only when some
+     * manifest seeded anything, so a warm file pays no second digest. */
+    if (zend_hash_num_elements(&ENVELOCK_G(seeds)) > 0) {
+        unsigned char sha[32];
+        const unsigned char *key = digest;
+        int have = 1;
+        if (!envelock_cache_digest_is_sha256()) {
+            have = envelock_sha256(blob, length, sha);
+            key = sha;
+        }
+        if (have) {
+            cached = zend_hash_str_find_ptr(&ENVELOCK_G(seeds), (const char *)key, 32);
+            if (cached) {
+                s = (int)(uintptr_t)cached - 1;
+                envelock_remember_verified(digest, s);
+                *signer = s;
+                return 1;
+            }
+        }
+    }
     for (s = 0; s < envelock_identity.signer_count; s++) {
         if (envelock_verify(blob, length, envelock_identity.signing_public[s])) {
-            if (zend_hash_num_elements(&ENVELOCK_G(verified)) >= ENVELOCK_VERIFIED_MAX) {
-                zend_hash_clean(&ENVELOCK_G(verified));
-            }
-            zend_hash_str_update_ptr(&ENVELOCK_G(verified), (const char *)digest, 32,
-                                     (void *)(uintptr_t)(s + 1));
+            envelock_remember_verified(digest, s);
             *signer = s;
             return 1;
         }
@@ -420,6 +466,11 @@ PHP_INI_BEGIN()
      * verify; a missing, malformed or wrongly signed manifest seeds nothing and refuses the request.
      * Set to 0 to force the per-file verify even under --enforce-manifest. */
     PHP_INI_ENTRY("envelock.manifest_fastpath", "1", PHP_INI_SYSTEM, NULL)
+    /* Digest that keys the per-worker "already verified" caches, recomputed over every protected
+     * file on every request: "auto" (default) = SHA-256 where the CPU has SHA instructions, else
+     * BLAKE2b (about 1.8x faster in software); "sha256" or "blake2b" force one. Speed only: either
+     * is a collision-resistant digest of the whole file, and signatures are not affected. */
+    PHP_INI_ENTRY("envelock.cache_digest", "auto", PHP_INI_SYSTEM, NULL)
     /* Extensions that can dump or trace the decrypted code (see envelock_debugger) make
      * protected files fail closed unless this is set to 1 (e.g. on a development machine). */
     PHP_INI_ENTRY("envelock.allow_debuggers", "0", PHP_INI_SYSTEM, NULL)
@@ -478,6 +529,24 @@ PHP_INI_END()
     (unsigned)ENVELOCK_MAX_RECIPIENTS_ID * ENVELOCK_ID_RECIPIENT + \
     (unsigned)ENVELOCK_MAX_DEVELOPERS * ENVELOCK_ID_DEVELOPER + \
     (unsigned)ENVELOCK_MAX_MINIMUMS * ENVELOCK_ID_MINIMUM)
+/* A rejected identity. The private keys already copied out of it live in the secret store (the
+ * memfd_secret/arena block when envelock.secret_memory=1, which shutdown deliberately never wipes),
+ * not in this record: they are wiped there first, then the record. The record keeps its pointer to
+ * the store, as a loaded one does (audit 2026-11-29: the keys of a refused identity stayed resident
+ * for the life of the process and of every worker forked from it). */
+static void envelock_identity_forget(void)
+{
+    const unsigned char (*keys)[32] = envelock_identity.x25519_private;
+    int in_record = keys == (const unsigned char (*)[32]) envelock_identity.x25519_private_fallback;
+
+    if (keys != NULL && !in_record) {
+        OPENSSL_cleanse((void *) keys, (size_t) ENVELOCK_MAX_RECIPIENTS_ID * 32);
+    }
+    OPENSSL_cleanse(&envelock_identity, sizeof(envelock_identity));
+    envelock_identity.x25519_private = in_record
+        ? (const unsigned char (*)[32]) envelock_identity.x25519_private_fallback : keys;
+}
+
 static const char *envelock_load_identity(const char *path)
 {
     static const unsigned char magic[8] = {'E', 'N', 'V', 'L', 'K', 'I', 'D', '3'};
@@ -573,11 +642,29 @@ static const char *envelock_load_identity(const char *path)
         /* Key-pair self-check once here, not on every include. */
         if (!envelock_check_keypair(e, e + 32)) {
             OPENSSL_cleanse(buffer, sizeof(buffer));
-            OPENSSL_cleanse(&envelock_identity, sizeof(envelock_identity));
+            envelock_identity_forget();
             return "malformed (recipient key pair mismatch)";
         }
         memcpy((void *)envelock_identity.x25519_private[i], e, 32);
         memcpy(envelock_identity.x25519_public[i], e + 32, 32);
+    }
+    /* One signing key belongs to one developer: the first developer whose key verifies a package
+     * owns it, so a key trusted for two (one's recovery key set to another's primary, which is public)
+     * hands one developer's packages to the other, minimums included (audit 2026-11-29). The encoder
+     * never writes such a file; one that has it is refused whole. */
+    for (i = 0; i < dc * 2; i++) {
+        const unsigned char *k = developers + (size_t)(i / 2) * ENVELOCK_ID_DEVELOPER + (i % 2) * 32;
+        unsigned int j;
+        if (memcmp(k, zero32, 32) == 0) {
+            continue;
+        }
+        for (j = i + 1; j < dc * 2; j++) {
+            if (memcmp(k, developers + (size_t)(j / 2) * ENVELOCK_ID_DEVELOPER + (j % 2) * 32, 32) == 0) {
+                OPENSSL_cleanse(buffer, sizeof(buffer));
+                envelock_identity_forget();
+                return "malformed (a signing key is trusted for two developers)";
+            }
+        }
     }
     envelock_identity.developer_count = 0;
     for (i = 0; i < dc; i++) {
@@ -585,7 +672,7 @@ static const char *envelock_load_identity(const char *path)
         if ((memcmp(e, zero32, 32) != 0 && envelock_ed25519_small_order(e)) ||
             (memcmp(e + 32, zero32, 32) != 0 && envelock_ed25519_small_order(e + 32))) {
             OPENSSL_cleanse(buffer, sizeof(buffer));
-            OPENSSL_cleanse(&envelock_identity, sizeof(envelock_identity));
+            envelock_identity_forget();
             return "malformed (a trusted signing key is a small-order point that would accept forged signatures)";
         }
         if (memcmp(e, zero32, 32) != 0 || memcmp(e + 32, zero32, 32) != 0) {
@@ -602,7 +689,7 @@ static const char *envelock_load_identity(const char *path)
     }
     OPENSSL_cleanse(buffer, sizeof(buffer));
     if (signers == 0) {
-        OPENSSL_cleanse(&envelock_identity, sizeof(envelock_identity));
+        envelock_identity_forget();
         return "malformed (no trusted signer)";
     }
     envelock_identity.recipient_count = (int)rc;
@@ -610,6 +697,17 @@ static const char *envelock_load_identity(const char *path)
     envelock_identity.minimum_count = (int)mc;
     return NULL;
 }
+
+#if ENVELOCK_HAVE_BYTECODE
+/* A decrypted bytecode image the request keeps (the op_array points into it): wiped at the end of
+ * the request, in the post-deactivate hook, instead of being released with its plaintext intact. */
+static void envelock_bc_wipe_later(unsigned char *image, size_t size)
+{
+    zval value;
+    ZVAL_LONG(&value, (zend_long) size);
+    zend_hash_index_update(&ENVELOCK_G(bc_images), (zend_ulong) (uintptr_t) image, &value);
+}
+#endif
 
 /* Read a boolean directive exactly as OPcache does (zend_ini_parse_bool accepts "on",
  * "yes", "true"). INI_INT would read a quoted "On" as 0 while OPcache treats it as enabled. */
@@ -965,7 +1063,7 @@ static int envelock_is_entry_script(zend_file_handle *file_handle)
 static const char *envelock_check_manifest(const char *name, size_t root, const envelock_header *h,
                                            int dev)
 {
-    char *mpath, *entry;
+    char *mpath, *entry = NULL;
     FILE *file;
     unsigned char *buf = NULL;
     size_t len, off, i;
@@ -979,6 +1077,8 @@ static const char *envelock_check_manifest(const char *name, size_t root, const 
     int fastpath = ENVELOCK_INI_BOOL("envelock.manifest_fastpath") && envelock_identity.developer_count == 1;
     const char *reason = NULL;
     zend_stat_t st;
+    unsigned char mkey[33];
+    int have_key = 0;
 
     mpath = (char *)malloc(root + sizeof(ENVELOCK_MANIFEST_NAME));
     if (!mpath) return "manifest enforcement: out of memory";
@@ -1019,13 +1119,12 @@ static const char *envelock_check_manifest(const char *name, size_t root, const 
     /* The signature is verified once per worker, like a container's: this runs for EVERY request (once
      * per package), and with the manifest on by default each request paid a full Ed25519 verification
      * (~120-155 us) per package for bytes it had already verified (audit 2026-11-17). The verified
-     * cache records SHA-256(manifest) -- under a 33-byte key ending in 'M', so it can never match a
-     * container's 32-byte entry -- with the signer slot; the trust store is fixed for the process, so
-     * identical bytes verify identically. The bytes are still read and hashed, and the release
-     * binding and the per-file presence checks below still run, on every request. */
+     * cache records the cache digest of the manifest -- under a 33-byte key ending in 'M', so it can
+     * never match a container's 32-byte entry -- with the signer slot; the trust store is fixed for
+     * the process, so identical bytes verify identically. The bytes are still read and hashed, and the
+     * release binding and the per-file presence checks below still run, on every request. */
     {
-        unsigned char mkey[33];
-        int have_key = envelock_sha256(buf, len, mkey);
+        have_key = envelock_cache_digest(buf, len, mkey);
         mkey[32] = 'M';
         if (have_key) {
             void *hit = zend_hash_str_find_ptr(&ENVELOCK_G(verified), (const char *)mkey, sizeof(mkey));
@@ -1088,16 +1187,19 @@ static const char *envelock_check_manifest(const char *name, size_t root, const 
                 goto done;
             }
         }
-        entry = (char *)malloc(root + plen + 1);
-        if (!entry) { reason = "manifest enforcement: out of memory"; goto done; }
-        memcpy(entry, name, root);
+        /* One path buffer for every entry (the root prefix copied once): this loop runs for every
+         * listed file on every request, and allocating each path was a malloc and a free per file. */
+        if (!entry) {
+            entry = (char *)malloc(root + ENVELOCK_MAX_PATH + 1);
+            if (!entry) { reason = "manifest enforcement: out of memory"; goto done; }
+            memcpy(entry, name, root);
+        }
         memcpy(entry + root, buf + off, plen);
         entry[root + plen] = '\0';
         /* lstat, not stat: a deleted file replaced by a SYMLINK to any readable regular file elsewhere
          * would otherwise satisfy the "still present and regular" check and hide the deletion. Reject a
          * symlink outright (ENV-2026-25). */
         if (VCWD_LSTAT(entry, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) {
-            free(entry);
             reason = "manifest enforcement: a file listed in the signed manifest is missing, a symlink, or not a regular file (the package is incomplete or tampered)";
             goto done;
         }
@@ -1111,34 +1213,41 @@ static const char *envelock_check_manifest(const char *name, size_t root, const 
                 0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,
                 0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55};
             if (memcmp(buf + off + plen, EMPTY_SHA256, 32) != 0) {
-                free(entry);
                 reason = "manifest enforcement: a file in the signed manifest is empty but should not be (truncated or tampered)";
                 goto done;
             }
         }
-        free(entry);
         off += plen + 32;
     }
     if (off != len - ENVELOCK_SIG_SIZE) {
         reason = "manifest enforcement: the manifest has trailing data";
-    } else if (fastpath) {
+    } else if (fastpath && !(have_key && zend_hash_str_exists(&ENVELOCK_G(seeded), (const char *)mkey,
+                                                               sizeof(mkey)))) {
         /* Cold-start fast path (envelock.manifest_fastpath, default on under --enforce-manifest, single
          * developer only, see above). Seeded only once the WHOLE manifest validated, so a refused
-         * manifest leaves nothing behind. Each entry is path (u16 length + bytes) then the 32-byte
-         * SHA-256 of the packaged file; a container whose bytes hash to it skips its per-file Ed25519
-         * in envelock_signature_ok(). Altered bytes hash differently and take the full verify.
-         * add, not update: never overwrite the developer a container was genuinely verified under. */
+         * manifest leaves nothing behind, and only once per worker for the same manifest bytes (the
+         * seeds are never removed, so re-adding them on every request only cost a hash insert per
+         * listed file). Each entry is path (u16 length + bytes) then the 32-byte SHA-256 of the
+         * packaged file; a container whose bytes hash to it skips its per-file Ed25519 in
+         * envelock_signature_ok(). Altered bytes hash differently and take the full verify.
+         * add, not update: the first developer a digest was seeded under keeps it. */
         size_t o = 54;
-        for (i = 0; i < count &&
-             zend_hash_num_elements(&ENVELOCK_G(verified)) < ENVELOCK_VERIFIED_MAX - ENVELOCK_SEED_RESERVE; i++) {
+        for (i = 0; i < count && zend_hash_num_elements(&ENVELOCK_G(seeds)) < ENVELOCK_SEEDS_MAX; i++) {
             unsigned int plen = ((unsigned int)buf[o] << 8) | (unsigned int)buf[o + 1];
             o += 2;
-            zend_hash_str_add_ptr(&ENVELOCK_G(verified), (const char *)(buf + o + plen), 32,
+            zend_hash_str_add_ptr(&ENVELOCK_G(seeds), (const char *)(buf + o + plen), 32,
                                   (void *)(uintptr_t)(s + 1));
             o += plen + 32;
         }
+        if (have_key) {
+            if (zend_hash_num_elements(&ENVELOCK_G(seeded)) >= ENVELOCK_KEYS_MAX) {
+                zend_hash_clean(&ENVELOCK_G(seeded));
+            }
+            zend_hash_str_add_empty_element(&ENVELOCK_G(seeded), (const char *)mkey, sizeof(mkey));
+        }
     }
 done:
+    free(entry);
     free(buf);
     return reason;
 }
@@ -1469,6 +1578,20 @@ static const char *envelock_policy(const envelock_header *h, zend_file_handle *f
     }
     if (!seen) {
         zval value;
+        /* C9: the eval() gate (our zend_compile_string hook) is what refuses eval() while a sealed
+         * package is active. If it was replaced after MINIT, eval would run unguarded here, so refuse
+         * the sealed package rather than run it with the gate gone. A chaining hook cannot be told
+         * from a replacing one at this point, so sealed mode requires our hook on top (fail closed).
+         * Non-sealed packages are unaffected. Checked FIRST, before the root is recorded: a refusal
+         * that left the root in `roots` let a later file of the package (a shutdown function) find it
+         * "seen" and run with sealed_active never raised, eval() and plain includes allowed for the
+         * rest of the request (audit 2026-11-29; the ENV-AUD-03 rule for the manifest). */
+        if (identity[36] && envelock_own_compile_string != NULL
+            && zend_compile_string != envelock_own_compile_string) {
+            zend_string_release(key);
+            return "the eval() gate (zend_compile_string) was replaced after start-up; a sealed "
+                   "package refuses to run without it";
+        }
         /* Verify the signed manifest BEFORE registering the package as seen or marking it sealed: a
          * failed check must not leave the root recorded, or a later file of the same package in this
          * request (from a shutdown function or __destruct) would take the !seen branch as already
@@ -1511,16 +1634,6 @@ static const char *envelock_policy(const envelock_header *h, zend_file_handle *f
         ZVAL_STRINGL(&value, (const char *)identity, sizeof(identity));
         seen = zend_hash_add_new(&ENVELOCK_G(roots), key, &value);
         if (identity[36]) {
-            /* C9: the eval() gate (our zend_compile_string hook) is what refuses eval() while this
-             * sealed package is active. If it was replaced after MINIT, eval would run unguarded here,
-             * so refuse the sealed package rather than run it with the gate gone. A chaining hook cannot
-             * be told from a replacing one at this point, so sealed mode requires our hook on top
-             * (fail closed). Non-sealed packages are unaffected. */
-            if (envelock_own_compile_string != NULL && zend_compile_string != envelock_own_compile_string) {
-                zend_string_release(key);
-                return "the eval() gate (zend_compile_string) was replaced after start-up; a sealed "
-                       "package refuses to run without it";
-            }
             ENVELOCK_G(sealed_active)++;   /* a sealed package is now active (C9) */
             /* Remember this sealed root for the WORKER's lifetime, so a plain file injected into the
              * tree and requested directly (before any sealed file loads this request) is still
@@ -1680,10 +1793,12 @@ static zend_op_array *envelock_compile_string(zend_string *source, const char *f
  * has loaded this request, once the worker has seen the sealed package. The set is empty (and this is
  * a cheap no-op) when no sealed package has ever loaded in this worker.
  *
- * The second case is the important one: while sealed, NO unprotected PHP runs, wherever it lives —
- * so an LFI, an uploaded /tmp/evil.php, or a phar://wrapper include cannot execute plain code merely
- * by sitting OUTSIDE the tree (ENV-2026-28). The operator's sealed_cleartext allowlist is the only
- * exception (its config and the PHP a CMS generates at run time). */
+ * The second case is the important one: while sealed, NO unprotected PHP that reaches this compile
+ * hook runs, wherever it lives — so an LFI, an uploaded /tmp/evil.php, or a phar://wrapper include
+ * cannot execute plain code merely by sitting OUTSIDE the tree (ENV-2026-28). A script OPcache serves
+ * from shared memory never reaches the hook: SEGURIDAD.md says to run sealed packages with OPcache off
+ * or with every includable folder blacklisted (audit 2026-11-29). The operator's sealed_cleartext
+ * allowlist is the only exception (its config and the PHP a CMS generates at run time). */
 static void envelock_refuse_plain_if_sealed(zend_file_handle *file_handle)
 {
     int under_root = 0;
@@ -1867,6 +1982,7 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
         zend_hash_init(&ENVELOCK_G(releases), 4, NULL, ZVAL_PTR_DTOR, 0);
         zend_hash_init(&ENVELOCK_G(litvault), 8, NULL, envelock_vault_wipe, 0);
         zend_hash_init(&ENVELOCK_G(litvault_enc), 8, NULL, envelock_enc_vault_free, 0);
+        zend_hash_init(&ENVELOCK_G(bc_images), 4, NULL, NULL, 0);
         ENVELOCK_G(sealed_active) = 0;
         ENVELOCK_G(request_ready) = 1;
     }
@@ -1927,12 +2043,10 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
                 "Envelock: invalid protected file or not addressed to this installation");
         }
         memset(work + h.size, 0, ENVELOCK_BC_SLACK);
-        /* The plaintext exists only in `work`. Clear exactly the ciphertext in the request buffer
-         * plus Zend's look-ahead padding — NOT "from the ciphertext to the end of the blob": the
-         * container is header, path, recipient table and ciphertext, so that span overshoots by
-         * the whole file length and scribbles over the heap behind it. */
-        OPENSSL_cleanse((void *)h.ciphertext, h.size);
-        OPENSSL_cleanse(blob + blob_length, ZEND_MMAP_AHEAD);
+        /* The plaintext exists only in `work`: it was decrypted there, never into the request buffer,
+         * which still holds just the file as it is on disk (public ciphertext). So nothing is wiped
+         * in that buffer. It used to be, a full pass over the image on every request for bytes that
+         * were never secret. */
 
         {
             int retain = 0;
@@ -1947,6 +2061,8 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
                 if (!retain) {
                     OPENSSL_cleanse(work, h.size + ENVELOCK_BC_SLACK);
                     efree(work);
+                } else {
+                    envelock_bc_wipe_later(work, h.size + ENVELOCK_BC_SLACK);
                 }
                 zend_error_noreturn(E_COMPILE_ERROR,
                     "Envelock: the bytecode image does not match this PHP build or is malformed (it is "
@@ -1954,10 +2070,12 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
                     "ship source");
             }
         }
-        /* On success the op_array points INTO `work`, so it must stay mapped for the worker's life and
-         * cannot be freed or cleansed. Keep it out of core dumps instead (MADV_DONTDUMP), the same
-         * marking envelock_bc_adopt applies on its own uncached path (ENV-2026-09). */
+        /* On success the op_array points INTO `work`, so it must stay mapped for the rest of the request
+         * (it is request memory, released with it; see above) and cannot be freed or cleansed before.
+         * Keep it out of core dumps meanwhile (MADV_DONTDUMP), the same marking envelock_bc_adopt
+         * applies on its own path (ENV-2026-09). */
         envelock_bc_keep(work, h.size + ENVELOCK_BC_SLACK);
+        envelock_bc_wipe_later(work, h.size + ENVELOCK_BC_SLACK);
         /* Same bookkeeping as the source path: from now on this file counts as a trusted caller
          * for --include-protection. No literal vault can be attached (refused above). */
         if (result->filename) {
@@ -2151,6 +2269,12 @@ PHP_MINIT_FUNCTION(envelock)
 #endif
     REGISTER_INI_ENTRIES();
     envelock_crypto_init();   /* optional speed-up: without it each call fetches on its own */
+    {
+        const char *mode = INI_STR("envelock.cache_digest");
+        size_t n = mode ? strlen(mode) : 0;
+        envelock_cache_digest_select(mode && zend_binary_strcasecmp(mode, n, "sha256", 6) == 0 ? 1
+                                     : mode && zend_binary_strcasecmp(mode, n, "blake2b", 7) == 0 ? 2 : 0);
+    }
 #if ENVELOCK_HAVE_BYTECODE
     envelock_bc_startup();    /* O1: persistence state for the bytecode layer (no SHM, no files) */
 #endif
@@ -2361,6 +2485,19 @@ static ZEND_MODULE_POST_ZEND_DEACTIVATE_D(envelock)
         /* O7: wipes the data key, the still-encrypted table and every literal decrypted during
          * the request (envelock_enc_vault_free does all three). */
         zend_hash_destroy(&ENVELOCK_G(litvault_enc));
+        /* The decrypted bytecode images: the plaintext program (opcodes, literals, strings) the
+         * request ran. The memory manager would release them without clearing them, into chunks
+         * later requests of this worker reuse. By now the function and class tables that pointed
+         * into them are destroyed and nothing runs any more; the memory manager has not shut down,
+         * so they are still mapped (audit 2026-11-29). */
+        {
+            zend_ulong address;
+            zval *size;
+            ZEND_HASH_FOREACH_NUM_KEY_VAL(&ENVELOCK_G(bc_images), address, size) {
+                OPENSSL_cleanse((void *) (uintptr_t) address, (size_t) Z_LVAL_P(size));
+            } ZEND_HASH_FOREACH_END();
+        }
+        zend_hash_destroy(&ENVELOCK_G(bc_images));
         ENVELOCK_G(sealed_active) = 0;
         ENVELOCK_G(request_ready) = 0;
     }
@@ -2381,6 +2518,7 @@ PHP_MINFO_FUNCTION(envelock)
             ? "allowed; protected tree MUST be in opcache.blacklist_filename"
             : "refused for protected files (set envelock.allow_opcache=1 to opt in)");
     php_info_print_table_row(2, "OPcache file_cache/preload", "always refused (persist decrypted opcodes)");
+    php_info_print_table_row(2, "Verification cache digest", envelock_cache_digest_name());
     php_info_print_table_end();
     DISPLAY_INI_ENTRIES();
 }
@@ -2460,10 +2598,11 @@ static PHP_FUNCTION(__envelock_lit)
 }
 
 /* O1 proof of concept (see envelock_bcpoc.c): the two ends of the bytecode round-trip. These are NOT
- * part of a server loader. envelock_bc_run() deserializes a caller-supplied image through the
- * OPcache-derived unserializer, which does not validate internal offsets at run time, so exposing it
- * to untrusted in-process PHP is a remote-code-execution surface: it is compiled and registered ONLY
- * under ENVELOCK_BCRUN (TEST ONLY). envelock_bc_emit() is the pack-side compile primitive, compiled
+ * part of a server loader. envelock_bc_run() deserializes and runs a caller-supplied image WITHOUT the
+ * Ed25519 signature check a protected file gets. The deserializer itself validates the image's
+ * internal offsets, jumps and ownership (BC-16/17/18, fuzzed), but a well-formed image is arbitrary
+ * code by definition, so exposing this to in-process PHP is a remote-code-execution surface whatever
+ * the deserializer checks: it is compiled and registered ONLY under ENVELOCK_BCRUN (TEST ONLY). envelock_bc_emit() is the pack-side compile primitive, compiled
  * under ENVELOCK_BCEMIT (a pack-time loader) or ENVELOCK_BCRUN. Each is gated by its OWN flag, set by
  * an explicit configure option, never by an inherited environment variable (ENV-2026-02). A
  * production/server loader defines neither and exposes neither. */

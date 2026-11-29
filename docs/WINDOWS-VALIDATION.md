@@ -1,5 +1,7 @@
 # Native Windows validation prompt (for an AI coding agent on a real Windows machine)
 
+**English** · [Español](es/WINDOWS-VALIDATION.md)
+
 This prompt drives a full native validation of the Windows x64 binaries. It was written when the DLLs
 were still cross-built under Wine and the **crash-safety guard in the bytecode loader (Windows SEH,
 `__try`/`__except`)** had never run on a real Windows. It was run on 2026-11-10 on Windows 11 x64: the

@@ -10,6 +10,11 @@
 #if OPENSSL_VERSION_NUMBER < 0x30000000L
 # error "Envelock requires OpenSSL 3.x"
 #endif
+#if defined(__x86_64__) || defined(__i386__)
+# include <cpuid.h>
+#elif defined(_M_X64) || defined(_M_IX86)
+# include <intrin.h>
+#endif
 
 /* Domain string bound into every wrapped key (HKDF info and GCM AAD). The trailing
  * NUL is deliberate and part of the 16-byte domain. Must match the encoder. */
@@ -22,12 +27,18 @@ static const unsigned char KEM_DOMAIN[16] = "Envelock/kem/v2\0";
 static EVP_CIPHER *envelock_aes_gcm = NULL;
 static EVP_KDF *envelock_hkdf = NULL;
 static EVP_MD *envelock_sha256_md = NULL;
+static EVP_MD *envelock_blake2b_md = NULL;
+/* The cache digest (see envelock_cache_digest): 1 = SHA-256, 2 = BLAKE2b-512 truncated to 256 bits.
+ * Chosen once at MINIT, before any thread runs, then only read. */
+static int envelock_cache_alg = 1;
 
 int envelock_crypto_init(void)
 {
     if (!envelock_aes_gcm) envelock_aes_gcm = EVP_CIPHER_fetch(NULL, "AES-256-GCM", NULL);
     if (!envelock_hkdf) envelock_hkdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
     if (!envelock_sha256_md) envelock_sha256_md = EVP_MD_fetch(NULL, "SHA256", NULL);
+    /* Optional: absent under a FIPS-only provider configuration, where the cache stays on SHA-256. */
+    if (!envelock_blake2b_md) envelock_blake2b_md = EVP_MD_fetch(NULL, "BLAKE2B-512", NULL);
     return envelock_aes_gcm && envelock_hkdf && envelock_sha256_md;
 }
 
@@ -36,9 +47,73 @@ void envelock_crypto_shutdown(void)
     EVP_CIPHER_free(envelock_aes_gcm);
     EVP_KDF_free(envelock_hkdf);
     EVP_MD_free(envelock_sha256_md);
+    EVP_MD_free(envelock_blake2b_md);
     envelock_aes_gcm = NULL;
     envelock_hkdf = NULL;
     envelock_sha256_md = NULL;
+    envelock_blake2b_md = NULL;
+    envelock_cache_alg = 1;
+}
+
+/* Does this CPU compute SHA-256 in hardware? x86: the SHA extensions (CPUID leaf 7, EBX bit 29:
+ * every AMD Zen, Intel from Goldmont and Ice Lake on). Elsewhere (ARMv8 has its own SHA-2
+ * instructions; anything else has no faster portable choice) SHA-256 is kept. */
+static int envelock_cpu_has_sha(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned int a, b, c, d;
+    if (__get_cpuid_max(0, NULL) < 7) return 0;
+    __cpuid_count(7, 0, a, b, c, d);
+    (void)a; (void)c; (void)d;
+    return (int)((b >> 29) & 1U);
+#elif defined(_M_X64) || defined(_M_IX86)
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return 0;
+    __cpuidex(r, 7, 0);
+    return (r[1] >> 29) & 1;
+#else
+    return 1;
+#endif
+}
+
+/* mode: 0 = automatic (SHA-256 where the CPU has SHA instructions, else BLAKE2b), 1 = SHA-256,
+ * 2 = BLAKE2b. BLAKE2b is used only if OpenSSL provides it. Call after envelock_crypto_init(). */
+void envelock_cache_digest_select(int mode)
+{
+    int want = mode == 1 ? 1 : mode == 2 ? 2 : (envelock_cpu_has_sha() ? 1 : 2);
+    envelock_cache_alg = (want == 2 && envelock_blake2b_md) ? 2 : 1;
+}
+
+const char *envelock_cache_digest_name(void)
+{
+    return envelock_cache_alg == 2 ? "BLAKE2b-256 (BLAKE2b-512, truncated)" : "SHA-256";
+}
+
+int envelock_cache_digest_is_sha256(void)
+{
+    return envelock_cache_alg != 2;
+}
+
+/* The key of the per-worker "already verified" caches: a collision-resistant digest of the WHOLE
+ * container, recomputed on every request because the file may have changed since (the cache key
+ * must cover every byte, ciphertext included: a key-holder can forge a ciphertext for a given GCM
+ * tag, so a key without the ciphertext would let them run modified code under the developer's
+ * signature). It is the largest per-request cost of a warm protected file -- measured on a CPU
+ * without SHA instructions (Core i3-9100), SHA-256 ran at about 470 MB/s and BLAKE2b-512 at about
+ * 820 MB/s, and a 20 KB file's request cost fell by about 30 us, a bytecode image's by over 100 us,
+ * with a cheaper digest. So SHA-256 where the hardware computes it, BLAKE2b (RFC 7693, the same
+ * 128-bit collision resistance once truncated to 256 bits) where it does not. Not a signature
+ * input: the Ed25519 verification and the manifest digests are unchanged. */
+int envelock_cache_digest(const unsigned char *data, size_t length, unsigned char out[32])
+{
+    unsigned char wide[64];
+    unsigned int n = 0;
+    if (!data || !out) return 0;
+    if (envelock_cache_alg != 2) return envelock_sha256(data, length, out);
+    if (EVP_Digest(data, length, wide, &n, envelock_blake2b_md, NULL) != 1 || n != 64) return 0;
+    memcpy(out, wide, 32);
+    return 1;
 }
 
 static int decrypt_gcm(const unsigned char key[32], const unsigned char nonce[12],

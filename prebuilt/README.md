@@ -1,5 +1,7 @@
 # Prebuilt binaries
 
+**English** · [Español](../docs/es/PREBUILT.md)
+
 Compiled forms of the Envelock loader (Linux and Windows), of the assistant (Linux and Windows),
 of the Python libraries the encoder and the assistant use, and a portable Python ready to run the
 commands, so nothing has to be compiled, downloaded or
@@ -75,7 +77,7 @@ and thread safety (`php -i | findstr /C:"PHP Extension Build"` on Windows,
   `.so` on AlmaLinux 8 (986 to 992 passed, 0 failed); the 1.1.0 set's 8.3 loader also on Ubuntu 24.04
   with its own PHP 8.3.6 and OpenSSL 3.0.13, earlier sets also with the system's OpenSSL 1.1.1k in the
   same PHP process and real PHP-FPM requests.
-  Install: [MANUAL](../docs/MANUAL.md) §10, or `pie install envelock/loader`.
+  Install: [MANUAL](../docs/MANUAL.md) §10, or `pie install miguelenred/envelock`.
 
 **Windows x64**
 

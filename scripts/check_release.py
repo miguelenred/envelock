@@ -181,22 +181,49 @@ ALLOWED_EMAIL = re.compile(r"@(?:example\.(?:com|org|net)|localhost)$", re.I)
 # address anywhere past the header is still a finding.
 UPSTREAM_HEADER_PARTS = ("extension", "opcache")
 UPSTREAM_HEADER_EMAIL_LINES = 80
-UPSTREAM_HEADER_MARKERS = ("| Zend OPcache ", "PHP License 3.01", "Copyright (c) The PHP Group")
+# The upstream block's licence, as each PHP release words it: the PHP License 3.01 up to PHP 8.5,
+# the Modified BSD License from PHP 8.6 (php-src relicensed). Both markers of one variant must be
+# inside the Zend OPcache block itself; text elsewhere in the file (Envelock's own header) counts
+# for nothing (audit 2026-11-29: "PHP License 3.01" in Envelock's header satisfied the old check).
+UPSTREAM_HEADER_VARIANTS = (
+    ("Copyright (c) The PHP Group", "version 3.01 of the PHP license"),
+    ("Copyright \u00a9 The PHP Group", "SPDX-License-Identifier: BSD-3-Clause"),
+)
+_UPSTREAM_BLOCK = re.compile(r"/\*\r?\n((?:[ \t]*[|+][^\n]*\n)+)")   # LF or CRLF files
+
+
+def upstream_block_lines(text: str) -> tuple[int, int, str] | None:
+    """(first line, last line, text) of the upstream Zend OPcache licence comment: a /* block of
+    framed lines whose first title line is "| Zend OPcache", within the first lines of the file."""
+    head = text[:8192]
+    for match in _UPSTREAM_BLOCK.finditer(head):
+        block = match.group(1)
+        titles = [line.strip() for line in block.splitlines() if line.strip().startswith("| ")]
+        if titles and titles[0].startswith("| Zend OPcache"):
+            first = head.count("\n", 0, match.start(1)) + 1
+            return first, first + block.count("\n") - 1, block
+    return None
 
 
 def upstream_email_allowed(relp, n: int, line: str, text: str) -> bool:
-    """True only for an author address inside the PHP license header of a vendored OPcache file.
+    """True only for an author address inside the licence header of a vendored OPcache file.
 
     Narrow on purpose: the file must live under extension/opcache/, the address must sit on one of
-    the header's own framed lines within the first lines of the file, and the file must actually
-    carry the upstream attribution block. An address anywhere else is still a finding.
+    the framed lines OF the upstream Zend OPcache block, within the first lines of the file, and
+    that block must carry one of the upstream licence notices. An address anywhere else is still a
+    finding.
     """
     if relp.parts[:2] != UPSTREAM_HEADER_PARTS or n > UPSTREAM_HEADER_EMAIL_LINES:
         return False
     if not line.lstrip(" ").startswith("| ") or "@" not in line:
         return False
-    head = text[:4096]
-    return all(marker in head for marker in UPSTREAM_HEADER_MARKERS)
+    found = upstream_block_lines(text)
+    if found is None:
+        return False
+    first, last, block = found
+    if not first <= n <= last:
+        return False
+    return any(all(marker in block for marker in variant) for variant in UPSTREAM_HEADER_VARIANTS)
 
 
 def terms_path(root: Path, terms_file: Path | None = None) -> Path:
@@ -587,9 +614,10 @@ EVIDENCE_PATTERNS = (
     "extension/*.c", "extension/*.h", "extension/config.m4", "extension/config.w32",
     "extension/opcache/*.h", "extension/opcache/php8*/*.c", "extension/opcache/php8*/*.h",
     "encoder/*.py", "encoder/*.php", "gui/*.py", "gui/*.spec", "tests/*.py", "tests/*.c",
-    "scripts/build-unix.sh", "scripts/build-windows.ps1", "scripts/build-gui.sh",
-    "scripts/check_release.py", "scripts/check_bc_layers.py", "scripts/regen-reports.sh",
-    "scripts/demo_material.py", "scripts/bench.py", "scripts/fpm_smoke.py", "CMakeLists.txt",
+    # Every script: the suite runs more of them than a hand-kept list named (packaging, the static PHP
+    # and Wine builds, the fuzzers, preflight, the framework smoke test; audit 2026-11-29).
+    "scripts/*.py", "scripts/*.sh", "scripts/*.ps1", "scripts/*.php", "CMakeLists.txt",
+    "docker/*", "Dockerfile",
 )
 
 

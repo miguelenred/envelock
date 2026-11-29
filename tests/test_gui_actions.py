@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import platform
 import shutil
 import subprocess as _subprocess
 import sys
@@ -583,10 +584,41 @@ def _frozen_bundle_spec(monkeypatch):
         captured.update(kwargs)
         return types.SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[])
 
+    stub = lambda *args, **kwargs: None  # noqa: E731
+    # COLLECT and BUNDLE: the macOS branch builds an application bundle.
     runpy.run_path(str(ROOT / "gui" / "envelock-assistant.spec"), init_globals={
-        "Analysis": analysis, "PYZ": lambda *args, **kwargs: None, "EXE": lambda *args, **kwargs: None,
+        "Analysis": analysis, "PYZ": stub, "EXE": stub, "COLLECT": stub, "BUNDLE": stub,
     })
     return captured
+
+
+def test_frozen_bundle_spec_makes_a_macos_application(monkeypatch):
+    """On macOS the spec builds "Envelock Assistant.app" (a folder build inside a bundle); elsewhere a
+    single executable."""
+    import runpy
+    import types
+
+    hooks = types.ModuleType("PyInstaller.utils.hooks")
+    hooks.collect_all = lambda _package: ([], [], [])
+    monkeypatch.setitem(sys.modules, "PyInstaller", types.ModuleType("PyInstaller"))
+    monkeypatch.setitem(sys.modules, "PyInstaller.utils", types.ModuleType("PyInstaller.utils"))
+    monkeypatch.setitem(sys.modules, "PyInstaller.utils.hooks", hooks)
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    made = {}
+
+    def record(kind):
+        def build(*args, **kwargs):
+            made[kind] = kwargs
+            return kind
+        return build
+
+    runpy.run_path(str(ROOT / "gui" / "envelock-assistant.spec"), init_globals={
+        "Analysis": lambda _scripts, **kwargs: types.SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[]),
+        "PYZ": record("PYZ"), "EXE": record("EXE"), "COLLECT": record("COLLECT"), "BUNDLE": record("BUNDLE"),
+    })
+    assert made["EXE"]["exclude_binaries"] is True and made["EXE"]["console"] is False
+    assert made["BUNDLE"]["name"] == "Envelock Assistant.app"
 
 
 def test_frozen_bundle_spec_includes_vendored_php_parser(monkeypatch):
@@ -660,18 +692,44 @@ def test_gui_builder_falls_back_to_hashed_requirements_when_wheels_are_absent(tm
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts" / "build-gui.sh", scripts / "build-gui.sh")
+    for lock in (ROOT / "scripts").glob("pyinstaller-*.lock"):   # PyInstaller only from its hash lock
+        shutil.copy2(lock, scripts / lock.name)
     (root / "requirements.lock").write_text("")
     shim = tmp_path / "python-shim"
     shim.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$GUI_BUILD_LOG"\nexit 0\n')
     shim.chmod(0o755)
     environment = os.environ.copy()
     environment["GUI_BUILD_LOG"] = str(tmp_path / "calls.txt")
+    locked = (scripts / f"pyinstaller-{platform.system()}-{platform.machine()}.lock").exists()
+    if not locked:                       # no lock for this platform (Linux ARM64): a throwaway build
+        environment["ENVELOCK_ALLOW_UNHASHED_BUILD_TOOLS"] = "1"
     result = _subprocess.run(["bash", str(scripts / "build-gui.sh"), str(shim)],
                              cwd=root, env=environment, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     calls = (tmp_path / "calls.txt").read_text()
     assert "--require-hashes -r " in calls and "requirements.lock" in calls
     assert "--no-index --find-links" not in calls
+    if locked:
+        assert "pyinstaller-" in calls and "pyinstaller==" not in calls     # never an unhashed PyInstaller
+
+
+def test_gui_builder_refuses_pyinstaller_without_its_hash_lock(tmp_path):
+    """Audit 2026-11-29: a missing lock used to fall back to an unchecked PyInstaller install."""
+    root = tmp_path / "project"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "build-gui.sh", scripts / "build-gui.sh")
+    (root / "requirements.lock").write_text("")
+    shim = tmp_path / "python-shim"
+    shim.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$GUI_BUILD_LOG"\nexit 0\n')
+    shim.chmod(0o755)
+    environment = os.environ.copy()
+    environment["GUI_BUILD_LOG"] = str(tmp_path / "calls.txt")
+    environment.pop("ENVELOCK_ALLOW_UNHASHED_BUILD_TOOLS", None)
+    result = _subprocess.run(["bash", str(scripts / "build-gui.sh"), str(shim)],
+                             cwd=root, env=environment, capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0 and "installed only with its hashes checked" in result.stderr
+    assert "pyinstaller" not in (tmp_path / "calls.txt").read_text().lower()
 
 
 def test_actions_recommend_returns_report_and_is_conservative(tmp_path):

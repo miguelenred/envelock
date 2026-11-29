@@ -3,18 +3,20 @@
 Usage:
     python scripts/package-pie-assets.py --version 1.0.0 [--prebuilt prebuilt] [--out dist/pie]
 
-PIE (the PHP Installer for Extensions, https://github.com/php/pie) installs `envelock/loader` from
-Packagist and, for each server, looks in the GitHub Release of that version for an asset with an
-exact name (docs/BUILDING.md, "Publishing a release for PIE"):
+PIE (the PHP Installer for Extensions, https://github.com/php/pie) installs `miguelenred/envelock`
+from Packagist and, for each server, looks in the GitHub Release of that version for an asset with
+an exact name (docs/BUILDING.md, "Publishing a release for PIE"):
 
   Windows  php_envelock-{version}-{8.x}-{nts|ts}-{vs16|vs17}-x86_64.zip
            holding the DLL under the same base name (PIE installs it as ext\\php_envelock.dll),
            plus LICENSE and NOTICE (PIE puts other files in php\\extras\\envelock\\).
   Linux    php_envelock-{version}_php{8.x}-x86_64-linux-glibc-{nts|zts}.zip
            holding envelock.so at the top level (plus LICENSE and NOTICE).
+  macOS    php_envelock-{version}_php{8.x}-arm64-darwin-bsdlibc-nts.zip (Apple silicon; PIE names
+           the C library of every macOS "bsdlibc"), holding envelock.so at the top level, as on Linux.
 
 Every binary must be listed with its hash in prebuilt/SHA256SUMS (the tested build, nothing else).
-Each DLL's compiler tag is read from its PE header (linker 14.2x = vs16, 14.3x/14.4x = vs17) and must
+Each DLL's compiler tag is read from its PE header (linker 14.2x = vs16, 14.3x/14.4x = vs17, 14.5x = vs18) and must
 match the compiler of the official PHP build for that minor. The ZIPs are deterministic, and a
 SHA256SUMS of the assets is written next to them. An existing output folder is never overwritten.
 """
@@ -29,11 +31,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTENSION = "envelock"
-PHP_MINORS = ("8.2", "8.3", "8.4", "8.5")
-OFFICIAL_COMPILER = {"8.2": "vs16", "8.3": "vs16", "8.4": "vs17", "8.5": "vs17"}
+PHP_MINORS = ("8.2", "8.3", "8.4", "8.5", "8.6")
+OFFICIAL_COMPILER = {"8.2": "vs16", "8.3": "vs16", "8.4": "vs17", "8.5": "vs17", "8.6": "vs18"}
 # ZEND_MODULE_API_NO of each minor: every extension carries its build id ("API20240924,NTS" on
 # Linux, "API20240924,TS,VS17" on Windows), which is what PHP checks when it loads the module.
-MODULE_API = {"8.2": "20220829", "8.3": "20230831", "8.4": "20240924", "8.5": "20250925"}
+MODULE_API = {"8.2": "20220829", "8.3": "20230831", "8.4": "20240924", "8.5": "20250925",
+              "8.6": "20261112"}
 BUILD_ID_RE = re.compile(rb"API[0-9]{8},(?:NTS|TS)(?:,VS[0-9]{2})?")
 
 
@@ -81,13 +84,26 @@ def pe_compiler(data):
     major, minor = data[optional + 2], data[optional + 3]
     if major == 14 and 20 <= minor <= 29:
         return "vs16"
-    if major == 14 and minor >= 30:
+    if major == 14 and 30 <= minor <= 49:
         return "vs17"
+    if major == 14 and minor >= 50:
+        return "vs18"            # Visual Studio 2026: the compiler of the official PHP 8.6 builds
     raise ValueError(f"unexpected linker version {major}.{minor}")
+
+
+def macos_asset(version, minor, ts):
+    return f"php_{EXTENSION}-{version}_php{minor}-arm64-darwin-bsdlibc-{ts}"
 
 
 def is_elf_x86_64(data):
     return data[:4] == b"\x7fELF" and data[4] == 2 and struct.unpack_from("<H", data, 18)[0] == 62
+
+
+def is_macho_arm64(data):
+    """A 64-bit little-endian Mach-O for arm64 (CPU_TYPE_ARM64 = 0x0100000C), a loadable bundle or
+    dylib, which is what phpize builds on macOS."""
+    return len(data) >= 16 and data[:4] == b"\xcf\xfa\xed\xfe" and \
+        struct.unpack_from("<I", data, 4)[0] == 0x0100000C and struct.unpack_from("<I", data, 12)[0] in (6, 8)
 
 
 def deterministic_zip(path, members):
@@ -128,6 +144,9 @@ def main(argv=None):
             rel = f"loader/linux-x86_64/php-{minor}-{ts}/{EXTENSION}.so"
             if (prebuilt / rel).is_file():
                 plan.append(("linux", minor, ts, rel))
+        rel = f"loader/macos-arm64/php-{minor}-nts/{EXTENSION}.so"
+        if (prebuilt / rel).is_file():
+            plan.append(("macos", minor, "nts", rel))
     if not plan:
         sys.exit(f"no loaders under {prebuilt / 'loader'}")
     if out.exists():
@@ -156,6 +175,16 @@ def main(argv=None):
                 continue
             base = windows_asset(args.version, minor, ts, compiler)
             members = [(base + ".dll", data)] + extras
+        elif system == "macos":
+            if not is_macho_arm64(data):
+                errors.append(f"{rel}: not an arm64 Mach-O module")
+                continue
+            problem = build_id_problem(data, expected_build_id(system, minor, ts))
+            if problem:
+                errors.append(f"{rel}: {problem}")
+                continue
+            base = macos_asset(args.version, minor, ts)
+            members = [(f"{EXTENSION}.so", data)] + extras
         else:
             if not is_elf_x86_64(data):
                 errors.append(f"{rel}: not an x86-64 ELF object")

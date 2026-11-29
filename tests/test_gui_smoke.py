@@ -3,6 +3,7 @@ Tkinter or no display (the encoder and its CLI do not need either); run under a 
 `xvfb-run python tests/... ` or the GUI check in CI."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 
@@ -18,6 +19,12 @@ try:
     tkinter.Tk().destroy()
 except tkinter.TclError:
     pytest.skip("no usable display", allow_module_level=True)
+
+
+@pytest.fixture(autouse=True)
+def _private_store(tmp_path, monkeypatch):
+    """Never touch the user's real store: every window in these tests gets its own."""
+    monkeypatch.setenv("ENVELOCK_STORE", str(tmp_path / "store" / "store.sqlite"))
 
 
 def _load():
@@ -52,11 +59,11 @@ def test_window_builds_and_switches_language():
     app = _assistant(g)
     try:
         en = [app.nb.tab(i, "text") for i in range(len(app.nb.tabs()))]
-        assert en[0] == "Encrypt a project" and len(en) == 8 and "Recommend" in en
+        assert en[:3] == ["Projects", "Store", "Encrypt a project"] and len(en) == 10 and "Recommend" in en
         assert "Verify" in en and "Licence" in en
         app._switch_language(1)
         es = [app.nb.tab(i, "text") for i in range(len(app.nb.tabs()))]
-        assert es[0] == "Cifrar un proyecto" and len(es) == 8 and "Recomendar" in es
+        assert es[:3] == ["Proyectos", "Almacén", "Cifrar un proyecto"] and len(es) == 10 and "Recomendar" in es
         assert "Verificar" in es and "Licencia" in es
     finally:
         app.destroy()
@@ -311,17 +318,23 @@ def test_every_action_handler_checks_busy_before_anything_else(tmp_path, monkeyp
         monkeypatch.setattr(app, "_ask_password", lambda *a, **k: other.append("password"))
         monkeypatch.setattr(g.actions, "check_php", lambda *a, **k: other.append("check_php"))
         # A filled-in Encrypt tab whose output folder exists and is empty.
-        pack_tab = _tab(app, 0)
+        pack_tab = _tab(app, 2)
         output = tmp_path / "out"
         output.mkdir()
         for entry, value in zip(_entries(pack_tab), ["o.json", "p", str(tmp_path), str(output)]):
             _set(app, entry, value)
         app._busy = True
         recipients_frame = next(w for w in _widgets(pack_tab) if w.winfo_class() == "TLabelframe")
-        actions_texts = {app.t(k) for k in ("run", "create", "add", "remove", "inspect", "recommend_btn")}
+        actions_texts = {app.t(k) for k in (
+            "run", "create", "add", "remove", "inspect", "recommend_btn", "unlock", "lock",
+            "project_new", "project_import", "project_rename", "project_delete", "project_save",
+            "project_recommend", "project_encrypt", "master_set", "master_change", "master_remove",
+            "master_new_code", "master_recover", "store_create_owner", "store_create_recipient",
+            "store_import", "store_export_public", "store_export_private", "store_remove_key",
+            "backup_create", "backup_restore")}
         buttons = [w for w in _widgets(app) if w.winfo_class() == "TButton"
                    and w.cget("text") in actions_texts and not _inside(w, recipients_frame)]
-        assert len(buttons) >= 14
+        assert len(buttons) >= 38          # 14 before the store tabs, 24 in them
         for button in buttons:
             busy.clear()
             button.invoke()
@@ -334,26 +347,36 @@ def test_every_action_handler_checks_busy_before_anything_else(tmp_path, monkeyp
 def test_closing_while_busy_asks_and_workers_are_not_daemons(monkeypatch):
     """T-13: closing the window mid-operation used to kill the daemon worker (a key's .tmp file,
     a half-written package). Now the close asks first, and the worker is a normal thread, which
-    the interpreter lets finish before the program exits."""
+    the interpreter lets finish before the program exits. Audit 2026-11-29: the store the worker
+    uses is closed only once it has finished (closing it under the worker aborted the operation)."""
     import threading
     g = _load()
     app = _assistant(g)
-    closed = []
+    closed, events = [], []
+
+    class FakeStore:
+        def close(self):
+            events.append("store closed")
+
     try:
         app._detector.join(60)
         release = threading.Event()
-        app._run_async(lambda: release.wait(20), lambda r: None)
+        app._run_async(lambda: release.wait(20), lambda r: events.append("result shown"))
         assert app._busy and app._worker.daemon is False
+        app._store = FakeStore()
         monkeypatch.setattr(app, "destroy", lambda: closed.append(1))
         monkeypatch.setattr(g.messagebox, "askyesno", lambda *a, **k: False)
         app._on_close()
         assert closed == []                                     # refused: still running
         monkeypatch.setattr(g.messagebox, "askyesno", lambda *a, **k: True)
         app._on_close()
-        assert closed == [1]                                    # confirmed
+        assert closed == [] and events == [] and app._closing   # confirmed: hidden, waiting
         release.set()
         app._worker.join(20)
-        _drain_until(app, lambda: not app._busy)
+        _drain_until(app, lambda: closed == [1])
+        assert closed == [1] and events == ["store closed"]     # then the store, then the window
+        assert not app._busy
+        app._closing = False
         monkeypatch.setattr(g.messagebox, "askyesno", lambda *a, **k: pytest.fail("not busy: no question"))
         app._on_close()
         assert closed == [1, 1]
@@ -377,7 +400,7 @@ def test_php_probe_and_inspect_run_off_the_ui_thread(tmp_path, monkeypatch):
         monkeypatch.setattr(g.actions, "check_php", fake_check)
         monkeypatch.setattr(app, "_fix_php", lambda *a: False)          # the caller explains
         # Encrypt with "Remove comments": the PHP check happens in a worker, then the error shows.
-        pack_tab = _tab(app, 0)
+        pack_tab = _tab(app, 2)
         for entry, value in zip(_entries(pack_tab), ["o.json", "p", str(tmp_path), str(tmp_path / "o")]):
             _set(app, entry, value)
         next(w for w in _widgets(pack_tab) if w.winfo_class() == "Listbox").insert("end", "r.pub.json")
@@ -391,7 +414,7 @@ def test_php_probe_and_inspect_run_off_the_ui_thread(tmp_path, monkeypatch):
         inspected = []
         monkeypatch.setattr(g.actions, "inspect", lambda path: inspected.append(
             threading.current_thread()) or {"kind": "inspected", "path": path.name})
-        inspect_tab = _tab(app, 6)                 # 0 pack,1 recommend,2 keys,3 identity,4 rotate,5 licence,6 inspect,7 verify
+        inspect_tab = _tab(app, 8)                 # 0 projects,1 store,2 pack,3 recommend,4 keys,5 identity,6 rotate,7 licence,8 inspect,9 verify
         _set(app, _entries(inspect_tab)[0], str(tmp_path / "pkg.php"))
         _button(inspect_tab, app.t("inspect")).invoke()
         text = next(w for w in _widgets(inspect_tab) if w.winfo_class() == "Text")
@@ -430,7 +453,7 @@ def test_verify_and_licence_tabs_drive_end_to_end(tmp_path, monkeypatch):
     try:
         app._detector.join(60)
         # Verify tab (index 7): package + developer descriptor -> OK
-        verify_tab = _tab(app, 7)
+        verify_tab = _tab(app, 9)
         v_entries = _entries(verify_tab)
         _set(app, v_entries[0], str(pkg))
         _set(app, v_entries[1], str(dev))
@@ -444,7 +467,7 @@ def test_verify_and_licence_tabs_drive_end_to_end(tmp_path, monkeypatch):
         shown = []
         monkeypatch.setattr(g.messagebox, "showinfo", lambda *a, **k: shown.append(a[1]))
         monkeypatch.setattr(g.messagebox, "showwarning", lambda *a, **k: shown.append(a[1]))
-        lic_tab = _tab(app, 5)
+        lic_tab = _tab(app, 7)
         l_entries = _entries(lic_tab)
         _set(app, l_entries[0], str(owner))                 # owner file
         lic_path = tmp_path / "lic.bin"
@@ -477,5 +500,165 @@ def test_drain_survives_a_throwing_callback(monkeypatch):
         app._queue.put(("ok", "payload", boom))
         app._drain()                       # must not propagate the exception
         assert app._busy is False and errs  # cleared and surfaced, not wedged
+    finally:
+        app.destroy()
+
+
+def test_projects_tab_shows_and_saves_a_stored_project(tmp_path, monkeypatch):
+    """The Projects tab lists the store's projects, fills the editor from the one chosen, and Save
+    writes the options back (the store is the test's own, see _private_store)."""
+    g = _load()
+    store = g.actions.a.Store()
+    owner = store.add_key(g.actions.a.make_owner(), "me", b"a-long-enough-password")
+    server = store.add_key(g.actions.a.make_recipient("srv"), "srv", b"a-long-enough-password")
+    store.create_project("Shop", {"no_prepend": True}, str(tmp_path), str(tmp_path / "out"), owner, [server])
+    store.close()
+    app = _assistant(g)
+    try:
+        app._detector.join(60)
+        info = []
+        monkeypatch.setattr(g.messagebox, "showinfo", lambda *a, **k: info.append(a[1]))
+        app._startup_unlock()                         # opens the (unprotected) store, refreshes the tabs
+        projects_tab = _tab(app, 0)
+        listbox = next(w for w in _widgets(projects_tab) if w.winfo_class() == "Listbox")
+        assert listbox.get(0, "end") == ("Shop",)
+        app._project_id = app._store.project("Shop")["id"]      # as choosing it in the list does
+        app._refresh_store_views()
+        checks = [w for w in _widgets(projects_tab) if w.winfo_class() == "TCheckbutton"]
+        sealed = next(w for w in checks if w.cget("text") == app.t("opt_sealed"))
+        sealed.invoke()                               # tick "sealed"
+        _button(projects_tab, app.t("project_save")).invoke()
+        _drain_until(app, lambda: info)
+        assert info == [app.t("project_saved")]
+        assert app._store.project("Shop")["options"] == {"no_prepend": True, "sealed": True}
+    finally:
+        app._close_store()
+        app.destroy()
+
+
+def _projects_app(g, tmp_path, options=None):
+    store = g.actions.a.Store()
+    owner = store.add_key(g.actions.a.make_owner(), "me", b"a-long-enough-password")
+    server = store.add_key(g.actions.a.make_recipient("srv"), "srv", b"a-long-enough-password")
+    store.create_project("Shop", options or {"no_prepend": True}, str(tmp_path), str(tmp_path / "out"),
+                         owner, [server])
+    store.create_project("Other", {}, str(tmp_path), str(tmp_path / "out2"), owner, [server])
+    store.close()
+    app = _assistant(g)
+    app._detector.join(60)
+    app._startup_unlock()
+    return app
+
+
+def test_store_tabs_are_safe_while_an_operation_runs(tmp_path, monkeypatch):
+    """Audit 2026-11-29: the language switch rebuilt the window under a running operation, and the
+    project list could be switched under a running Encrypt now; both are refused while busy, and an
+    unsaved edit survives a refresh of the store views."""
+    import threading
+    g = _load()
+    app = _projects_app(g, tmp_path)
+    try:
+        monkeypatch.setattr(g.messagebox, "showinfo", lambda *a, **k: None)
+        projects_tab = _tab(app, 0)
+        listbox = next(w for w in _widgets(projects_tab) if w.winfo_class() == "Listbox")
+        app.update()
+        listbox.selection_set(0)
+        listbox.event_generate("<<ListboxSelect>>")
+        app.update()
+        shop = app._project_id
+        assert shop == app._store.project("Shop")["id"]
+        # An unsaved tick survives a refresh (as after creating a key in the Store tab).
+        checks = [w for w in _widgets(projects_tab) if w.winfo_class() == "TCheckbutton"]
+        sealed = next(w for w in checks if w.cget("text") == app.t("opt_sealed"))
+        sealed.invoke()
+        app._refresh_store_views()
+        assert "selected" in sealed.state()
+        release = threading.Event()
+        app._run_async(lambda: release.wait(20), lambda r: None)
+        listbox.selection_clear(0, "end")
+        listbox.selection_set(1)
+        listbox.event_generate("<<ListboxSelect>>")
+        app.update()
+        assert app._project_id == shop                       # still the project being worked on
+        combo = next(w for w in _widgets(app) if w.winfo_class() == "TCombobox" and w.cget("values"))
+        combo.current(1)
+        app._switch_language(1, combo)
+        assert app.lang == 0 and combo.current() == 0       # refused, and the choice put back
+        release.set()
+        app._worker.join(20)
+        _drain_until(app, lambda: not app._busy)
+    finally:
+        app._close_store()
+        app.destroy()
+
+
+def test_a_store_that_cannot_be_read_does_not_break_the_window(tmp_path, monkeypatch):
+    g = _load()
+    app = _projects_app(g, tmp_path)
+    try:
+        def broken():
+            raise ValueError("Damaged or tampered store: its rows were changed")
+        monkeypatch.setattr(app._store, "projects", broken)
+        app._refresh_store_views()
+        assert app.t("err_tampered") in app.status.cget("text") or "tampered" in app.status.cget("text")
+        app._switch_language(1)                               # rebuilds without raising
+        assert app.lang == 1 and app.status.winfo_exists()
+    finally:
+        app._close_store()
+        app.destroy()
+
+
+def test_hidden_options_are_shown_and_bytecode_is_refused_clearly(tmp_path, monkeypatch):
+    g = _load()
+    app = _projects_app(g, tmp_path, {"bytecode": True, "obfuscate_flatten": True})
+    try:
+        errors = []
+        monkeypatch.setattr(g.messagebox, "showerror", lambda *a, **k: errors.append(a[1]))
+        app._project_id = app._store.project("Shop")["id"]
+        app._refresh_store_views()
+        projects_tab = _tab(app, 0)
+        labels = [w.cget("text") for w in _widgets(projects_tab) if w.winfo_class() == "TLabel"]
+        assert any("--bytecode" in text and "--obfuscate-flatten" in text for text in labels)
+        _button(projects_tab, app.t("project_encrypt")).invoke()
+        assert errors == [app.t("project_bytecode")]
+    finally:
+        app._close_store()
+        app.destroy()
+
+
+def test_importing_several_key_files_reports_each(tmp_path, monkeypatch):
+    g = _load()
+    a = g.actions.a
+    good = tmp_path / "srv-b.pub.json"
+    a.write_public(good, json.dumps(a.recipient_public(a.make_recipient("srv-b"))).encode())
+    dup = tmp_path / "srv-again.pub.json"
+    a.write_public(dup, json.dumps(a.recipient_public(a.make_recipient("srv"))).encode())   # label "srv" taken
+    app = _projects_app(g, tmp_path)
+    try:
+        shown, asked = [], []
+        monkeypatch.setattr(g.filedialog, "askopenfilenames", lambda **k: (str(dup), str(good)))
+        monkeypatch.setattr(g.messagebox, "showinfo", lambda *a, **k: shown.append(a[1]))
+        monkeypatch.setattr(g.messagebox, "showwarning", lambda *a, **k: shown.append(a[1]))
+        monkeypatch.setattr(app, "_ask_text", lambda *a, **k: asked.append(a[1]) or "srv-renamed")
+        _button(_tab(app, 1), app.t("store_import")).invoke()
+        _drain_until(app, lambda: len(app._store.keys()) == 4)
+        labels = sorted(k["label"] for k in app._store.keys())
+        assert labels == ["me", "srv", "srv-b", "srv-renamed"]
+        assert any("srv-b.pub.json" in text for text in shown)
+        assert asked and "srv-again.pub.json" in asked[0]
+    finally:
+        app._close_store()
+        app.destroy()
+
+
+def test_store_errors_are_shown_in_the_users_language():
+    g = _load()
+    app = _assistant(g)
+    try:
+        app.lang = 1
+        text = app._store_error(ValueError("Wrong master password"))
+        assert text.startswith(g.STRINGS["err_wrong_master"][1])
+        app.lang = 0
+        assert app._store_error(ValueError("Wrong master password")) == "Wrong master password"
     finally:
         app.destroy()

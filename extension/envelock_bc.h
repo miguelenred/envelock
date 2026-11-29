@@ -8,7 +8,7 @@
   The loader talks to the bytecode layer through this header only. It never sees the adapted
   OPcache structures, which keeps the vendored code contained in extension/opcache/<version>/.
 
-  Version support: the layer is per PHP version (extension/opcache/8.2, /8.3, /8.4, /8.5) because
+  Version support: the layer is per PHP version (extension/opcache/8.2, /8.3, /8.4, /8.5, /8.6) because
   it adapts Zend-internal files that are not part of the stable extension API. The build selects
   the directory that matches the engine it is being compiled against.
 */

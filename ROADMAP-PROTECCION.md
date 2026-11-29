@@ -1,12 +1,14 @@
 # Envelock — source-protection roadmap
 
+**English** · [Español](docs/es/ROADMAP-PROTECCION.md)
+
 Goal: raise the cost of reading or extracting the protected PHP source as high as possible while the
 application keeps working unchanged on a real web server. Reliability is part of the strength, not a
 brake: a protector that breaks the app protects nothing.
 
 > **Version note.** The anti-root architecture this roadmap calls "2.0" is the internal **codename** for
 > the work, not a released version number. It shipped in Envelock's first release, 1.0.0 (2026-11-12), and is part of the current
-> **1.1.2** release (all of it opt-in and off by default). "2.0" throughout this file means that codename.
+> **1.2.0** release (all of it opt-in and off by default). "2.0" throughout this file means that codename.
 
 **Honest threat model.** Envelock does not fully defeat the administrator/root of the server that
 runs the application: with full control, root can still read process memory. No tool in this class
@@ -33,7 +35,7 @@ and current status:
 
 | # | Objective | Status |
 |---|-----------|--------|
-| O1 | Precompile to a serialized `zend_op_array`, ship it encrypted+signed instead of source (`--bytecode`). Bound to the exact PHP build (an Envelock bytecode identity — PHP version, Zend build id, data layout, VM kind — fail-closed; it replaced `zend_system_id`, which differs between the CLI and FPM of one build). Per-version layer under `extension/opcache/<ver>/`, optional. | Done; per-version layers for 8.2–8.5; round-trip verified on Linux. AST→bytecode combination verified on 8.3.6. |
+| O1 | Precompile to a serialized `zend_op_array`, ship it encrypted+signed instead of source (`--bytecode`). Bound to the exact PHP build (an Envelock bytecode identity — PHP version, Zend build id, data layout, VM kind — fail-closed; it replaced `zend_system_id`, which differs between the CLI and FPM of one build). Per-version layer under `extension/opcache/<ver>/`, optional. | Done; per-version layers for 8.2–8.6; round-trip verified on Linux. AST→bytecode combination verified on 8.3.6. |
 | O2 | `memfd_secret` (Linux ≥5.14) for transient plaintext and keys; `mlock`+`MADV_DONTDUMP` fallback. | Done. |
 | O3 | Anti-rehook self-check (own `compile_file` intact, foreign `zend_ast_process`/`TracerPid`), opt-in paranoid mode. | Done. |
 | O4 | Opcode mini-VM for marked functions. | **Experimental / laboratory only**, behind `--unsafe-vm-laboratory`; not part of the production recommendation. |
@@ -54,10 +56,12 @@ and current status:
   flattening and constant mixing are unfinished, and the opcode VM (O4) is laboratory-only and not
   production-hardened. A competent analyst can still recover logic, especially from bytecode.
 - **Windows 2.0 — done (built and validated natively on Windows 11).** The 2.0 native modules and the
-  bytecode layer (O1) were ported to the MSVC/Windows toolchain; all 8 DLLs are built natively on
-  Windows 11 x64 (VS Build Tools 2022) and pass `tests/test_native.py` (the bytecode layer ships in
-  the NTS builds; TS is source-only). Linux 2.0 is complete and tested; macOS source is portable,
-  validated by CI.
+  bytecode layer (O1) were ported to the MSVC/Windows toolchain; the eight PHP 8.2–8.5 DLLs were
+  built natively on Windows 11 x64 (VS Build Tools 2022) and passed `tests/test_native.py` there, and
+  since 1.2.0 all ten DLLs (PHP 8.2–8.6, NTS and TS; 8.6 with Visual Studio 2026) are built and pass
+  it in the release workflow (`release.yml`) on GitHub's runners (the bytecode layer ships in the NTS
+  builds; TS is source-only). Linux 2.0 is complete and tested; the macOS (Apple silicon) loaders for
+  PHP 8.2–8.6 are built and tested by CI since 1.2.0, not yet on a real Mac.
 - **OPcache.** Protected files are refused under OPcache SHM by default (fail-closed); coexistence is
   opt-in via `opcache.blacklist_filename`. Decrypted code is never cached between requests, by design.
 
@@ -66,10 +70,10 @@ and current status:
 - The AST→bytecode combination on 8.2/8.5 and the real Laravel/Symfony boot-and-compare (O11): run in
   CI (no tokenizer on those builds here, and running downloaded application code is not possible in
   the development sandbox).
-- Rebuild and publish the 2.0 loaders for every target (Linux/Windows/ARM64 × versions) from CI and
-  regenerate `prebuilt/SHA256SUMS`.
-- Build and validate the macOS 2.0 loader on a real Mac / CI (the Windows 2.0 DLLs are already built
-  and validated natively on Windows 11).
+- Prebuilt loaders for Linux ARM64: build, test and publish them from CI like the 21 loaders
+  `release.yml` already builds for Linux x86-64, Windows x64 and macOS arm64.
+- Run the macOS loaders and assistant on a real Mac (since 1.2.0 they are built and tested by CI
+  only; the Windows 2.0 DLLs were also validated natively on Windows 11).
 - An accredited external audit of the C/Zend and of the packaging.
 
 See `docs/AUDITORIA.md` for the per-pass review record and `docs/VERIFICACION.md` for measured

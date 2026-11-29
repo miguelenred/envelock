@@ -1,8 +1,10 @@
-# Native builders: PHP 8.2, 8.3, 8.4, and 8.5
+# Native builders: PHP 8.2, 8.3, 8.4, 8.5 and 8.6
+
+**English** · [Español](es/PLATAFORMAS.md)
 
 The encrypted format is common, but you must build one loader per **OS + CPU + PHP minor + TS/NTS + toolchain/ABI**. A Linux `.so` does not work on macOS or Windows. The binary is generic: it contains no keys, and the same module serves any identity file.
 
-See `VERIFICACION.md` to separate completed tests from pending recipes. **Linux x86-64 and Windows x64 are built and tested; macOS has NOT been tested on a real Mac** — the authors do not have one, and no macOS binary is shipped. The build, signing and notarization recipe below is our best effort; anyone on macOS can build and use the loader, but build and test it yourself first. **If you hit a problem or a bug on macOS — or on any platform — please open an issue; we'll be glad to receive it and fix it.** The Windows x64 DLLs in `prebuilt/loader/windows-x64/` are built natively on Windows 11 with `scripts/build-windows.ps1` and tested there with the official PHP for Windows builds ([BUILDING.md](BUILDING.md) §2); `docs/WINDOWS-VALIDATION.md` is the checklist to re-run that validation. Building every other component (OpenSSL, cryptography, the assistant executables) is in [BUILDING.md](BUILDING.md).
+See `VERIFICACION.md` to separate completed tests from pending recipes. **Linux x86-64 and Windows x64 are built and tested. macOS on Apple silicon has NOT been tested on a real Mac** — the authors do not have one: since 1.2.0 its prebuilt loaders (PHP 8.2–8.6 NTS) and the assistant app are built and tested by CI only (`.github/workflows/release.yml`, on GitHub's macOS 15 runners). The build, signing and notarization recipe below is our best effort; test the prebuilt loader, or one you build, on your Mac before relying on it. **If you hit a problem or a bug on macOS — or on any platform — please open an issue; we'll be glad to receive it and fix it.** The Windows x64 DLLs in `prebuilt/loader/windows-x64/` are built with `scripts/build-windows.ps1` by the release workflow on GitHub's Windows runners and tested there with `tests/test_native.py` (Windows section below; [BUILDING.md](BUILDING.md) §2); the earlier sets were built and tested natively on Windows 11 with the official PHP for Windows builds, and `docs/WINDOWS-VALIDATION.md` is the checklist to re-run that validation. Building every other component (OpenSSL, cryptography, the assistant executables) is in [BUILDING.md](BUILDING.md).
 
 ## Linux
 
@@ -54,7 +56,8 @@ The prebuilt loaders are built so that they load on almost any current Linux ser
 linked in** (static, its symbols hidden), so the module needs only `libc`, `libdl` and `libpthread`
 and does not care which OpenSSL — 1.1.1 or 3.x — the PHP process itself uses.
 
-1. On AlmaLinux 8 (a VM, a container or WSL — WSL1 was used here):
+1. On AlmaLinux 8 (a VM, a container or WSL — the release workflow uses a container; WSL1 was used
+   for the earlier sets):
    `dnf install gcc make autoconf pkgconf-pkg-config perl perl-IPC-Cmd perl-Pod-Html perl-Time-Piece`.
 2. OpenSSL 3 (an LTS release; check its SHA-256 against the project's published one), static and
    position-independent, without dynamic modules, engines or automatic config loading:
@@ -86,11 +89,25 @@ certificate folder, so the loader also loads the system's CA bundle from where e
 family keeps it (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
 `/etc/ssl/ca-bundle.pem`, `/etc/ssl/cert.pem`); `SSL_CERT_FILE` still applies.
 
-The Linux x86-64 loaders in [`prebuilt/loader/`](../prebuilt/README.md) (PHP 8.2, 8.3, 8.4 NTS and ZTS, 8.5) are portable builds made as described above (2026-11-16/17, AlmaLinux 8.10 under WSL1, gcc 8.5, OpenSSL 3.5.9 static, PHP 8.2.35, 8.3.36, 8.4.27 and 8.5.12 built from the php.net tarballs). Each needs only `libc`, `libdl` and `libpthread`, GLIBC_2.25 at most, and exports only `get_module` (measured). The 8.4 ZTS loader is compiled against the normal ZTS headers and was load-tested and tested with a ZTS PHP built without max-execution timers, because WSL1 lacks the `timer_create` those timers use; the option only changes the end of `executor_globals`, which the loader does not touch. Tests: `TEST-STATUS.md`. musl/Alpine and ARM64: build on the target with `scripts/build-unix.sh`.
+The six Linux x86-64 loaders in [`prebuilt/loader/`](../prebuilt/README.md) (PHP 8.2, 8.3, 8.4 NTS and ZTS, 8.5, 8.6; `loader/linux-x86_64/php-8.x-nts/envelock.so` and `php-8.4-zts`) are portable builds made as described above by `.github/workflows/release.yml`: in an AlmaLinux 8.10 container (gcc 8.5, glibc 2.28), with OpenSSL 3.5.9 static and PHP 8.2.36, 8.3.37, 8.4.28, 8.5.13 and 8.6.0 built from the php.net tarballs, each then tested there with `tests/test_native.py` (throwaway identity) and attested. The two gates above refuse any of them that needs a glibc newer than 2.28 or a system OpenSSL, or exports anything but `get_module`; the 2026-11-16/17 set (PHP 8.2–8.5, built the same way under WSL1) measured GLIBC_2.25 at most. Under WSL1 the 8.4 ZTS loader (compiled against the normal ZTS headers) was tested with a ZTS PHP built without max-execution timers, because WSL1 lacks the `timer_create` those timers use; the option only changes the end of `executor_globals`, which the loader does not touch. Tests: `TEST-STATUS.md`. musl/Alpine and ARM64: build on the target with `scripts/build-unix.sh`.
 
 ## macOS
 
-Requires native macOS, Xcode Command Line Tools, development PHP of the chosen version, OpenSSL 3, autoconf, and pkg-config. Indicative Homebrew example, subject to formula availability:
+**Prebuilt loaders (Apple silicon, since 1.2.0).** `prebuilt/loader/macos-arm64/php-8.x-nts/envelock.so`
+for PHP 8.2, 8.3, 8.4, 8.5 and 8.6 NTS, also attached to the GitHub Release as PIE assets
+(`pie install miguelenred/envelock`; PIE's os/libc name for them is `arm64-darwin-bsdlibc`). They
+are built by `.github/workflows/release.yml` on GitHub's `macos-15` runners with Xcode's clang and
+`MACOSX_DEPLOYMENT_TARGET=13.0` (so they need macOS 13 or newer), against PHP built from the php.net
+tarballs, with **OpenSSL 3.5.9 linked in statically** like the Linux ones: Homebrew's `openssl@3` is
+not needed, and the module exports only `get_module`. Each is tested there with
+`tests/test_native.py` (throwaway identity) and attested. They work with an NTS PHP of the same
+minor version (Homebrew's `php`, for example); a ZTS PHP or an Intel Mac needs its own build
+(below). They are not notarized (only the linker's ad-hoc signature): a copy downloaded with a
+browser carries the quarantine flag, and Gatekeeper refuses it until the flag is removed (next
+section); `pie install` downloads it without that flag. **The authors have not run them on a real
+Mac**: they are built and tested by CI only.
+
+**Building it yourself** requires native macOS, Xcode Command Line Tools, development PHP of the chosen version, OpenSSL 3, autoconf, and pkg-config. Indicative Homebrew example, subject to formula availability:
 
 ```bash
 xcode-select --install
@@ -102,9 +119,9 @@ PHP_CONFIG="$(brew --prefix php@8.5)/bin/php-config" \
 bash scripts/build-unix.sh release/macos-php85/envelock.so
 ```
 
-Repeat with the tools for 8.2, 8.3, and 8.4. The extension usually keeps `.so`. Intel and Apple Silicon require their own builds or a universal process validated explicitly.
+Repeat with the tools for 8.2, 8.3, 8.4 and 8.6. The extension usually keeps `.so`. Intel and Apple Silicon require their own builds or a universal process validated explicitly.
 
-Review `file`, `otool -L`, OpenSSL paths, code signing, and execution on a clean Mac. A module linked to your local Homebrew path is not automatically redistributable. These recipes have not been run in this session.
+Review `file`, `otool -L`, OpenSSL paths, code signing, and execution on a clean Mac. A module linked to your local Homebrew path is not automatically redistributable; the prebuilt ones avoid that by linking a static OpenSSL 3 in, as in the Linux "Portable build" (OpenSSL configured for `darwin64-arm64-cc`, then `ENVELOCK_OPENSSL_STATIC`; see the `macos` job of `release.yml`). This Homebrew recipe has not been run by the authors (no Mac).
 
 ### Signing, quarantine and the Gatekeeper exception
 
@@ -117,9 +134,14 @@ signature (no identity) automatically. What decides whether macOS loads it is wh
 - **Downloaded with a browser or copied from a ZIP** extracted by the Finder: the file carries the
   `com.apple.quarantine` flag, and Gatekeeper refuses to load an ad-hoc signed (not notarized)
   library ("cannot be opened because Apple cannot check it for malicious software"). That is why
-  a module built elsewhere and signed only ad hoc does not work as it is.
+  a module built elsewhere and signed only ad hoc — the prebuilt loaders included — does not work
+  as it is.
+- **Installed with `pie install`**: PIE downloads the prebuilt loader itself, without the
+  quarantine flag, so PHP loads it like a module built on the same Mac.
 
-**Adding the exception** (only for a module you built or checked yourself):
+**Adding the exception** (only for a module you built or checked yourself; for a prebuilt loader,
+compare its hash with `prebuilt/SHA256SUMS` or check its attestation with `gh attestation verify`,
+`docs/HOSTING.md` §4.1):
 
 ```bash
 shasum -a 256 envelock.so                          # compare with the hash you published
@@ -131,7 +153,10 @@ php -d extension="$PWD/envelock.so" --ri envelock
 
 Alternatively, after the first refusal, open *System Settings → Privacy & Security* and press
 *Allow Anyway* next to the message about `envelock.so`, then load it again. Never disable
-Gatekeeper globally (`spctl --master-disable`). The same applies to the assistant executable.
+Gatekeeper globally (`spctl --master-disable`). The same applies to the assistant app,
+`Envelock Assistant.app` (not signed with a developer identity nor notarized either): open it the
+first time with right-click → *Open*, or remove the flag from the whole bundle with
+`xattr -dr com.apple.quarantine "Envelock Assistant.app"`.
 
 **Signing it properly with a registered developer account** (for modules you distribute to
 other people's Macs). It needs a paid membership of the Apple Developer Program and Xcode's
@@ -182,10 +207,11 @@ own team. Not run in this session (no Mac); follow Apple's current notarization 
 > (ENV-2026-03) — `config.w32` now leaves it out of a TS build instead of failing it. Results:
 > `TEST-STATUS.md` and `docs/AUDITORIA.md` (Pass 32). Windows-specific behaviour of the licence
 > bindings (machine, domain and IP bindings are refused) is described in MANUAL §14.
-> macOS: the source is portable (POSIX plus `__APPLE__` branches); it is not built or tested here and
-> is validated by CI / on a real Mac. See `docs/AUDITORIA.md`.
+> macOS: the source is portable (POSIX plus `__APPLE__` branches); it was not built or tested here, and
+> its validation was left to CI or a real Mac (since 1.2.0 CI builds and tests the macOS loaders; no
+> real Mac yet). See `docs/AUDITORIA.md`.
 
-Ready-made DLLs for PHP 8.2–8.5 (NTS and TS) are in `prebuilt/loader/windows-x64/`; they were built natively with `scripts/build-windows.ps1` ([BUILDING.md](BUILDING.md) §2, which also keeps the older Wine cross-build recipe). To build them yourself:
+Ready-made DLLs for PHP 8.2–8.6 (NTS and TS, ten in all) are in `prebuilt/loader/windows-x64/php-8.x-{nts,ts}/php_envelock.dll` and attached to the GitHub Release as PIE assets. For 1.2.0 they are built with `scripts/build-windows.ps1` and the pinned official `php/php-windows-builder` by `.github/workflows/release.yml` on GitHub's runners, with the compiler of the official PHP build of each version — VS16 for 8.2/8.3 and VS17 for 8.4/8.5 on `windows-2022`, VS18 (Visual Studio 2026) for 8.6 on `windows-2025`, which is what the official PHP 8.6 Windows builds use — and each is tested there with `tests/test_native.py` (throwaway identity) and attested ([BUILDING.md](BUILDING.md) §2, which also keeps the older Wine cross-build recipe). To build them yourself:
 
 `scripts/build-windows.ps1` runs natively with the **official** `BuildPhpExtension` module from `php/php-windows-builder`. It does not use the former `setup-php-sdk`, archived in its repository.
 
@@ -210,8 +236,8 @@ git -C C:\tools\php-windows-builder checkout 5f63433eb2bda2ca8d0d970fe487be84f7a
 Import-Module C:\tools\php-windows-builder\extension\BuildPhpExtension\BuildPhpExtension.psm1 -Force
 ```
 
-The same module is published in the PowerShell Gallery; the committed DLLs were built with that
-release: `Install-Module BuildPhpExtension -RequiredVersion 1.9.0 -Scope CurrentUser`, then
+The same module is published in the PowerShell Gallery; the DLLs built natively on Windows 11 on
+2026-11-16/17 used that release: `Install-Module BuildPhpExtension -RequiredVersion 1.9.0 -Scope CurrentUser`, then
 `Import-Module BuildPhpExtension`.
 
 From the Envelock root:
@@ -224,11 +250,11 @@ From the Envelock root:
 
 The Windows module is also generic. The `-Owner` and `-Recipient` parameters are optional and only serve to run the native integration tests after building; they do not inject keys into the binary.
 
-Repeat with `8.2`, `8.3`, `8.4`; use `-ThreadSafety ts` if your target PHP is TS. The script targets x64; no support for other architectures is declared.
+Repeat with `8.2`, `8.3`, `8.4` and `8.6` (8.6 needs Visual Studio 2026, VS18); use `-ThreadSafety ts` if your target PHP is TS. The script targets x64; no support for other architectures is declared.
 
 The builder uses a temporary copy of the sources, collects the DLL and the relevant runtime libraries, excludes PDB/headers/JSON/logs, locates the SDK's test PHP, checks loading, checks that the production DLL exposes neither `envelock_bc_emit` nor `envelock_bc_run`, and refuses a DLL that embeds a path of the build machine (user profile, TEMP build folder, source folder; `config.w32` builds with `OPENSSL_NO_FILENAMES` and `/PDBALTPATH:php_envelock.pdb` so none is embedded). If `-Owner` and `-Recipient` are provided — both **private** test files (`init-owner`/`init-recipient --no-encrypt`); a `.pub` is refused — it also runs `tests/test_native.py` on the built DLL; on a test failure it keeps the DLL (without its `SHA256SUMS.txt`) and fails. The official `BuildPhpExtension` module adds its temporary build folders to the user's persistent `PATH`; the script saves and restores the user and machine `PATH` around the build. The standalone C core tests can be skipped if their test library is absent; the PHP integration uses that core within the DLL itself.
 
-If the structure of the official builder changes, if it does not find OpenSSL 3, or if the tests fail, it **stops the delivery**; it does not turn a recipe into a certified binary. Read the logs, fix the environment, and validate before distributing. Run natively on Windows 11 x64 on 2026-11-16/17 (Visual Studio Build Tools 2022 with the v142 and v143 toolsets, `BuildPhpExtension` 1.9.0): all eight DLLs (8.2–8.5, NTS and TS) build; those in `prebuilt/loader/windows-x64/` come from that run (see `prebuilt/README.md`). Two notes from that run: the official builder needs `cmd` to run its relative `task.bat`, which fails in a shell that sets `NoDefaultCurrentDirectoryInExePath=1`; and a flaky network can truncate its downloads (it does not verify them), which shows up as a ZIP extraction error — rerun.
+If the structure of the official builder changes, if it does not find OpenSSL 3, or if the tests fail, it **stops the delivery**; it does not turn a recipe into a certified binary. Read the logs, fix the environment, and validate before distributing. Run natively on Windows 11 x64 on 2026-11-16/17 (Visual Studio Build Tools 2022 with the v142 and v143 toolsets, `BuildPhpExtension` 1.9.0): all eight DLLs (8.2–8.5, NTS and TS) build; the 1.1.0 set came from that run, and for 1.2.0 the ten DLLs (8.2–8.6) are built by `release.yml` as described above (see `prebuilt/README.md`). Two notes from that run: the official builder needs `cmd` to run its relative `task.bat`, which fails in a shell that sets `NoDefaultCurrentDirectoryInExePath=1`; and a flaky network can truncate its downloads (it does not verify them), which shows up as a ZIP extraction error — rerun.
 
 Check dependencies and ABI. Do not deliver `.pdb`, `.obj`, identity files (`identity*.bin`), or the private tree. Install the appropriate VC Runtime. If you distribute OpenSSL or other DLLs, include notices/licenses and verify that they load from a trusted location.
 
@@ -236,11 +262,15 @@ Check dependencies and ABI. Do not deliver `.pdb`, `.obj`, identity files (`iden
 
 `.github/workflows/checks.yml` defines:
 
-- Linux/macOS: PHP 8.2–8.5, native NTS build and tests on the selected runner.
-- Windows x64: PHP 8.2–8.5, NTS and TS, official builder and external PHP tests.
+- Linux/macOS: PHP 8.2–8.6, native NTS build and tests on the selected runner.
+- Windows x64: PHP 8.2–8.6, NTS and TS, official builder and external PHP tests.
+- Linux ARM64 (PHP 8.3/8.4), PHP-FPM, Laravel/Symfony smoke tests, a static PHP build, fuzzing of the
+  loader's crypto core and of the bytecode deserializer (ASan/UBSan), static analysis and a benchmark.
 - `DEMO-*` artifacts, with public deterministic identities, not production.
 
-The workflow is ready to be run in a repository, but **it has not been run remotely from this release**. Its future results must be reviewed before changing the support matrix. The pinned actions also download tools/dependencies: review that supply chain, not just their names.
+It runs on GitHub for every push and pull request (results: the repository's Actions tab; the runs a
+release was checked with are recorded in `TEST-STATUS.md`). Review its results before changing the
+support matrix. The pinned actions also download tools/dependencies: review that supply chain, not just their names.
 
 ## Acceptance criteria before announcing a target
 

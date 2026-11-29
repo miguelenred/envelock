@@ -38,6 +38,15 @@ HEADER_REQUIRED = [
     "ENVELOCK_FC_CLAIM(s, _ZSTR_HEADER_SIZE + ZSTR_LEN(s) + 1, ENVELOCK_FC_K_STRING);",
     "ENVELOCK_FC_CLAIM(data, data_size, ENVELOCK_FC_K_TABLE_DATA);",
     'ENVELOCK_FC_FAIL("hash table without data");',
+    # Audit 2026-11-29: PHP 8.6's TYPE_ASSERT refused, closure indexes and cache slots bounded,
+    # partial-application operands, constant-expression calls and enum cases checked.
+    "refused = refused || opline->opcode == ZEND_TYPE_ASSERT;",
+    'ENVELOCK_FC_FAIL("closure index out of range");',
+    "static zend_always_inline void envelock_fc_check_cache_slot(",
+    "static zend_always_inline void envelock_fc_check_partial(",
+    "static zend_always_inline void envelock_fc_check_call_ast(",
+    "static zend_always_inline void envelock_fc_check_fcc(",
+    "static void envelock_fc_check_enum_cases(",
     'ENVELOCK_FC_FAIL("special node in a constant expression");',
     'ENVELOCK_FC_FAIL("hash table data overlaps the table");',
     'ENVELOCK_FC_FAIL("enum table in the image");',
@@ -87,6 +96,8 @@ HEADER_REQUIRED = [
 
 # Required in every layer's envelock_file_cache.c. (needle, minimum count)
 FILE_CACHE_REQUIRED = [
+    # A string zval with a NULL string (fuzzing on 8.6, audit 2026-11-29).
+    ('ENVELOCK_FC_FAIL("string value without a string");', 1),
     ('#include "../envelock_bc_harden.h"', 1),
     ("#define IS_SERIALIZED(ptr) \\\n\t((size_t)(ptr) <= envelock_fc_size)", 1),
     ("(const char*)(ptr) >= envelock_fc_base", 1),
@@ -188,6 +199,25 @@ FILE_CACHE_REQUIRED_85 = [
     # (audit 2026-11-17: valid PHP 8.5 code could not be packed).
     ("if (!IS_SERIALIZED(zend_ast_get_op_array(ast)->op_array)) {", 1),
     ("if (!IS_UNSERIALIZED(zend_ast_get_op_array(ast)->op_array)) {", 1),
+    # A call in a constant expression: its callable node and names checked once relocated.
+    ("envelock_fc_check_call_ast(ast);", 1),
+]
+# PHP 8.6: partial function application. The callable node carries a file, a name and an argument
+# list (walked and claimed like any node), and both it and ZEND_CALLABLE_CONVERT_PARTIAL can ask to be
+# cached in OPcache's shared memory, keyed by addresses inside the image: the image is request memory,
+# so the flag is cleared on every load, whatever the image says.
+FILE_CACHE_REQUIRED_86 = [
+    ("fcc->attr &= ~ZEND_PARTIAL_CACHEABLE_IN_SHM;", 1),
+    ("opline->extended_value &= ~ZEND_PARTIAL_CACHEABLE_IN_SHM;", 1),
+    ("UNSERIALIZE_PTR(fcc->args);", 1),
+    ("UNSERIALIZE_STR(p->doc_comment);", 1),
+    # Audit 2026-11-29: the operands of ZEND_CALLABLE_CONVERT_PARTIAL, the callable node's argument
+    # list and names, and enum case nodes (only as a case constant's value, checked per class).
+    ("envelock_fc_check_partial(op_array, opline);", 1),
+    ("envelock_fc_check_fcc(fcc);", 1),
+    ('ENVELOCK_FC_FAIL("enum case outside an enum case constant");', 1),
+    ("envelock_fc_enum_root = false;", 2),
+    ("envelock_fc_check_enum_cases(ce);", 1),
 ]
 
 # Never allowed on the deserialization side (from the unserialize_hash definition to the end).
@@ -360,6 +390,8 @@ def check_layer(layer):
         check_counts(text, FILE_CACHE_REQUIRED_84, f"{version}/envelock_file_cache.c", problems)
     if minor >= 85:
         check_counts(text, FILE_CACHE_REQUIRED_85, f"{version}/envelock_file_cache.c", problems)
+    if minor >= 86:
+        check_counts(text, FILE_CACHE_REQUIRED_86, f"{version}/envelock_file_cache.c", problems)
     for needle, why in FILE_FORBIDDEN + EVERY_FILE_FORBIDDEN:
         if needle in text:
             problems.append(f"{version}/envelock_file_cache.c: forbidden {needle!r}: {why}")

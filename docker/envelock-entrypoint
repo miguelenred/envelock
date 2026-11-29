@@ -1,0 +1,92 @@
+#!/bin/sh
+# Entrypoint of the Envelock image: install the server identity from a secret, then run the command.
+#
+# Mount your identity file at /run/secrets/envelock-identity: a Docker or Compose secret, a Kubernetes
+# secret volume, or a plain bind mount (-v ./identity.bin:/run/secrets/envelock-identity:ro). Another
+# path: ENVELOCK_IDENTITY_SECRET (which must then exist). The loader refuses an identity file that is
+# a symbolic link (Kubernetes presents each secret key as one), that is not owned by the user starting
+# PHP, or that others can read (a bind mount keeps the host's owner and mode). So the secret is COPIED
+# into a private in-memory folder, owned by the user this container runs as (mode 0700, the copy
+# 0400), and PHP is pointed at the copy:
+#   - through ENVELOCK_IDENTITY_PATH, which the image's 50-envelock-identity.ini reads, for this
+#     command and everything it starts;
+#   - and, when the container runs as root, through conf.d/zz-envelock-identity.ini, so that PHP
+#     started later with `docker exec` finds it too.
+# Where the copy goes: ENVELOCK_PRIVATE_DIR if set; else /run/envelock when a tmpfs is mounted there
+# (docker run --tmpfs /run/envelock, or a Kubernetes emptyDir of medium Memory mounted in this
+# container only), which no other container sees; else /dev/shm, which containers sharing this one's
+# IPC namespace (every container of a Kubernetes pod, --ipc=host or shareable) also see. The folder is
+# envelock-<uid> inside it.
+# Without a secret nothing is configured: plain PHP runs as usual and protected files are refused
+# ("no identity configured"). If you set ENVELOCK_IDENTITY_PATH yourself, it is used as it is (the
+# file must then already be a regular file owned by this user, mode 0600 or stricter).
+set -eu
+
+secret="${ENVELOCK_IDENTITY_SECRET:-/run/secrets/envelock-identity}"
+ini_dir="${PHP_INI_DIR:-/usr/local/etc/php}/conf.d"
+runtime_ini="$ini_dir/zz-envelock-identity.ini"
+
+# A file written by an earlier start must not outlive the configuration that wrote it.
+if [ -w "$ini_dir" ]; then
+    rm -f "$runtime_ini"
+fi
+
+# A secret path chosen on purpose must be there: a typo would otherwise run with no identity, quietly.
+if [ -n "${ENVELOCK_IDENTITY_SECRET:-}" ] && [ ! -e "$secret" ]; then
+    echo "envelock: ENVELOCK_IDENTITY_SECRET is set but $secret does not exist" >&2
+    exit 1
+fi
+
+if [ -z "${ENVELOCK_IDENTITY_PATH:-}" ] && [ -e "$secret" ]; then
+    if [ ! -f "$secret" ] || [ ! -r "$secret" ]; then
+        echo "envelock: $secret is not a readable file" >&2
+        exit 1
+    fi
+    if [ -n "${ENVELOCK_PRIVATE_DIR:-}" ]; then
+        base="$ENVELOCK_PRIVATE_DIR"
+    elif awk '$2 == "/run/envelock" && $3 == "tmpfs" { found = 1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+        base=/run/envelock
+    else
+        base=/dev/shm
+        echo "envelock: note: the identity copy is in /dev/shm, which other containers sharing this" \
+             "one's IPC namespace (a Kubernetes pod, --ipc=host or shareable) can read when they run" \
+             "as the same user; mount a tmpfs at /run/envelock to keep it to this container" >&2
+    fi
+    # The path goes into an ini file: an absolute path of plain characters only.
+    case "$base" in
+        /*) ;;
+        *) echo "envelock: ENVELOCK_PRIVATE_DIR must be an absolute path" >&2; exit 1 ;;
+    esac
+    case "$base" in
+        *[!A-Za-z0-9/._-]*)
+            echo "envelock: ENVELOCK_PRIVATE_DIR may only hold letters, digits and / . _ -" >&2
+            exit 1 ;;
+    esac
+    private="$base/envelock-$(id -u)"
+    # Made here with mode 0700, or one this user made before: checked AFTER mkdir, so nothing can
+    # appear in between, and never followed if it is a link.
+    mkdir -m 0700 "$private" 2>/dev/null || :
+    if [ -L "$private" ] || [ ! -d "$private" ] || [ ! -O "$private" ]; then
+        echo "envelock: $private is not this user's private folder" >&2
+        exit 1
+    fi
+    chmod 0700 "$private"
+    # Copies an interrupted start left behind (0400, so a fixed name would fail to be reused).
+    for stale in "$private"/identity.??????; do
+        if [ -f "$stale" ] && [ ! -L "$stale" ]; then
+            rm -f "$stale"
+        fi
+    done
+    tmp="$(mktemp "$private/identity.XXXXXX")"
+    cp "$secret" "$tmp"
+    chmod 0400 "$tmp"
+    mv -f "$tmp" "$private/identity.bin"
+    ENVELOCK_IDENTITY_PATH="$private/identity.bin"
+    export ENVELOCK_IDENTITY_PATH
+    if [ -w "$ini_dir" ]; then
+        printf 'envelock.identity = "%s"\n' "$ENVELOCK_IDENTITY_PATH" > "$runtime_ini"
+        chmod 0644 "$runtime_ini"
+    fi
+fi
+
+exec docker-php-entrypoint "$@"

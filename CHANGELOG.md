@@ -1,5 +1,151 @@
 # Changelog
 
+**English** · [Español](docs/es/CHANGELOG.md)
+
+## 1.2.0 — 2026-11-29 (PHP 8.6, projects and keys in a store, faster protected files, internal audit)
+
+**PHP 8.6.** Supported, including bytecode mode: a new `extension/opcache/php86` layer is php85's
+hardened deserializer plus exactly what OPcache changed from 8.5 to 8.6 (a three-way merge of the
+generated upstream code). PHP 8.6's partial function application adds three pointers to the callable
+AST node (its file, name and argument list) and a new opcode; they are bounds-checked, claimed and
+walked like the rest, and their "cacheable in shared memory" flag is cleared on every load, since an
+image lives in request memory (`scripts/check_bc_layers.py` now requires it). Composer/PIE
+(`>=8.2.0 <8.7.0`), the CI and release matrices, the PIE asset packaging (API 20261112; on Windows VS18, Visual Studio 2026, as the official PHP 8.6 builds) and the
+container images include 8.6. `NOTICE` now records that the bytecode layers derive from PHP's OPcache
+(PHP License 3.01 for 8.2–8.5, BSD-3-Clause for 8.6, as PHP relicensed it).
+
+**Prebuilt binaries: 21 loaders, now also for PHP 8.6 and macOS.** `.github/workflows/release.yml`
+builds, tests (`tests/test_native.py` against each loader, with a throwaway identity) and attests every
+loader of the release; they are the PIE assets of the GitHub Release and the `prebuilt/loader/` of the
+complete distribution: Linux x86-64 PHP 8.2–8.6 NTS and 8.4 ZTS (6; portable builds on AlmaLinux 8.10
+with OpenSSL 3.5.9 linked in), Windows x64 PHP 8.2–8.6 NTS and TS (10; 8.6 with VS18, Visual Studio 2026)
+and, new, macOS on Apple silicon PHP 8.2–8.6 NTS (5; macOS 13+, OpenSSL 3.5.9 linked in, so Homebrew's
+`openssl@3` is not needed; PIE asset `arm64-darwin-bsdlibc`). Also new: the graphical assistant as a
+macOS application, `Envelock Assistant.app` (Apple silicon, macOS 13+), built with PyInstaller from its
+hash lock and started once with `--selftest` (Release asset `envelock-assistant-1.2.0-macos-arm64.zip`).
+The macOS loaders and app are not notarized
+([how to open them](docs/PLATAFORMAS.md#signing-quarantine-and-the-gatekeeper-exception)) and have been
+built and tested by CI only, not on a real Mac. Still no prebuilt loader for Linux ARM64, musl/Alpine,
+macOS on Intel or FreeBSD.
+
+**Docker with nothing to configure.** Mount your identity file as `/run/secrets/envelock-identity` (a
+Docker, Compose or Kubernetes secret, or a bind mount) and the image runs protected code: its entrypoint
+copies the file where the loader accepts it (owned by the container's user, mode 0400, in memory) and
+points PHP at it, so a host bind mount with another owner or a Kubernetes secret (a symbolic link) work
+as they are. Without it, plain PHP runs as usual. New guide: [docs/DOCKER.md](docs/DOCKER.md), with how
+to choose the PHP version (one tag per version).
+
+**Faster protected files, same protection.** No format change: packages, identity files and licences
+of 1.1.x work unchanged.
+- The digest that keys the per-worker "already verified" cache, recomputed over every protected file
+  on every request and the largest per-request cost of a warm file, is now BLAKE2b on CPUs without SHA
+  instructions (about 1.8x faster in software) and stays SHA-256 where the CPU computes it in hardware
+  (`envelock.cache_digest`, default `auto`; phpinfo() shows which). Still a collision-resistant digest
+  of the WHOLE file, ciphertext included; signatures and manifest digests are unchanged.
+- Bytecode mode no longer wipes the request buffer's public ciphertext (a full pass over the image per
+  request, for bytes that were never secret: the plaintext lives only in its own buffer).
+- The runtime manifest check reuses one path buffer and seeds the fast-path digests once per worker
+  instead of on every request (they now live in their own table).
+- Measured (PHP 8.4, warm `php-cgi` requests, 150 files of about 20 KB, a Core i3-9100 without SHA
+  instructions, min of 5 alternated rounds): bytecode 295.9 → 234.7 µs/file (−21 %, now 13 % faster
+  than the same code unencrypted without OPcache), source 330.2 → 312.1 (−5.5 %; the encryption
+  overhead −29 %), default pack with the runtime manifest 340.1 → 329.2 (−3 %).
+- `scripts/bench.py` also measures warm requests (`php-cgi -T`), the runtime manifest and peak memory.
+- Outdated comments corrected: the test-only `envelock_bc_run()` (the deserializer DOES validate
+  offsets; that entry stays test-only because it runs an image without the signature check), and the
+  leftovers of the dropped per-worker image cache (objective O9).
+
+**Projects and keys in a per-user store (SQLite), optional master password, backups.**
+- `store …` and `project …` commands, and two new tabs in the assistant (Projects, Store). A project
+  keeps its UUID, folders, signing and server keys, every pack option and its release history;
+  `project pack` packs exactly what `pack` with the same flags does.
+- Key files made before (owner, recipient, `.pub.json`, developer descriptor; encrypted or not) import
+  into the store, and a package packed before becomes a project with its UUID and recorded options
+  (`project import`). Keys export back to the same JSON files, a private key always encrypted.
+- Nothing secret is kept in clear: without a master password each private key keeps its own
+  scrypt + AES-GCM envelope; with one, every row (names, options, keys) is sealed with AES-256-GCM under
+  a data key wrapped to the master password AND to a recovery code shown once (125 random bits). Lose
+  both and the store cannot be opened by anyone, which the user is told when turning it on.
+- With a master password an HMAC over the whole row set and the two slots' public keys catches a row
+  added, removed, moved or put back from an older copy; changing the password or the recovery code, or
+  recovering, replaces the data key and re-encrypts every row, so an older copy opened with an old
+  password reveals nothing written since.
+- Every change is one SQLite transaction: two windows or commands on one store take turns, and an
+  operation prepared outside one is refused when the store changed in between. The store's folder must
+  be the user's alone (it is checked, and created so), since SQLite's journal takes its permissions.
+- `store backup` / `store restore`: the whole store, encrypted again under a backup password. A restore
+  checks the backup (integrity, nothing but the store's tables) and copies it INTO the store under
+  SQLite's own locking, keeping a copy of the replaced one as `.before-restore-<date>-<random>`.
+- Folders are stored as absolute paths; `project new --recommend` keeps recommend's file exclusions;
+  `project pack` prints `pack`'s notes and warnings; only commands that add something create a store.
+- Developer side only: the loader never reads the store.
+
+**Container image.** Built for PHP 8.2 to 8.6 (`<version>-php8.x`; `<version>` is the PHP 8.3 image, and
+`latest` the PHP 8.3 image of the newest stable release only). Each image is built from its release's tag
+on a base image pinned by digest; the loader asset's attestation is verified as made by `release.yml`
+for that tag, and its SHA-256 checked inside the build; the published image has no curl or unzip; each
+image is smoke-tested before it is pushed and carries a build-provenance attestation (`gh attestation
+verify oci://ghcr.io/miguelenred/envelock:<tag> --repo miguelenred/envelock --signer-workflow
+miguelenred/envelock/.github/workflows/docker.yml`). The entrypoint keeps its copy of the identity in a
+tmpfs at `/run/envelock` when one is mounted there (every container of a Kubernetes pod shares
+`/dev/shm`); the Kubernetes recipe mounts the secret with `subPath`.
+
+**Internal audit (2026-11-29).** A full review of the loader, the bytecode layers, the encoder, the store
+and assistant, and the build and container supply chain. Fixed, each with a regression test:
+- Bytecode (PHP 8.6): an image can no longer hold `TYPE_ASSERT` (it indexes the process' function table
+  with a value from the image), and the operands of partial application, named placeholders and
+  first-class callables are checked (names are strings, named positions are 0..n-1, constant-argument
+  bits are zero, cache slots lie inside the runtime cache). A constant-expression call must hold a
+  callable node and string names (8.5+), a callable node's argument list and names are checked, and an
+  enum case node is accepted only as the value of its own case constant, with its own class, name and
+  number. Every version: a closure's index into its op_array's nested functions is checked, and a
+  string value whose string pointer is NULL is refused (found by the deserializer fuzzer).
+- Loader: a sealed package whose `eval()` gate was replaced is refused before its folder is recorded (a
+  later file of it could otherwise run unsealed); a refused identity file's private keys are wiped from
+  the secret memory; the decrypted bytecode image is wiped at the end of the request; an identity file
+  that trusts one signing key for two developers is refused.
+- Encoder: `--vault-strings` reads only the fatal error's line from `php -l` (a deprecation printed first
+  left runtime literals in clear); `--bytecode` refuses a deploy root other accounts can write to and
+  checks each compiled source is still the file it wrote; the manifests list the digests of what the
+  packer wrote, and the staging folder is checked before publishing (a file dropped into it was signed);
+  a name the runtime manifest would refuse is refused at pack; `--encode-strings` keeps line numbers;
+  `minimum set --package` reads every protected file and refuses a folder mixing releases; identity
+  edits refuse to overwrite a file another command changed meanwhile; a large Envelock JSON (a store
+  backup) is not copied as an asset; one signing key belongs to one developer, and `developer set` with
+  a promoted recovery key now replaces that developer's keys in place, keeping its minimums (the manual's
+  rotation is now that one command).
+- Assistant: an operation can no longer be redirected to another project, interrupted by a language
+  switch or by closing the window; unsaved project edits survive a refresh; key imports report each file;
+  the master password is asked again before it is changed or removed or a private key exported; store
+  errors are shown in Spanish; the Encrypt, Keys, Identity and Rotation tabs no longer read the window's
+  fields from a worker thread.
+- Build and release: the release guard accepts PHP 8.6's BSD license header (CI was red); Windows PHP 8.6
+  legs run on the image that has Visual Studio 2026 instead of downloading it mid-job; the release is
+  gated by `check_release.py --require-complete` and attested only for a tag; the evidence pins every
+  script, and its regeneration requires every tool; PyInstaller is installed only from per-OS hash locks;
+  `setup-php` is pinned to a commit.
+
+**Packagist name.** The loader's Composer/PIE package is now `miguelenred/envelock`, named like the
+GitHub repository: `pie install miguelenred/envelock`. Packagist cannot rename a package, so
+`envelock/loader` (1.0.0–1.1.2) is marked abandoned with `miguelenred/envelock` as its replacement and
+gets no further versions. The extension itself (`envelock`), its binaries and the Release asset names
+are unchanged.
+
+**Documentation.** New [docs/TECHNICAL.md](docs/TECHNICAL.md): a condensed technical overview of how
+Envelock works end to end (encoder and loader, identities, the ENVLK02 container and its cryptography,
+the loader's validation order, limits and performance), linking to the detailed references.
+
+**Documentation in Spanish.** Every document of the repository now also exists in Spanish:
+[README.es.md](README.es.md) and the [docs/es/](docs/es/) folder. English stays the primary version, and
+each document has a link under its title to switch between the two languages.
+`docs/AUDITORIA-EXTERNA-ENV2026.md`, until now only in Spanish, is translated into English (its Spanish
+original is in `docs/es/`). The generated `docs/reports/README.md` and the upstream
+`third_party/php-parser/README.md` keep their single language.
+
+**Disclaimer.** A new section of the README states that Envelock is provided "AS IS", under sections 7
+and 8 of the Apache License 2.0, and that its authors are not liable for what a malicious party may do
+to the applications, servers or data it is used with. `SECURITY.md` and the manual point to it.
+
 ## 1.1.2 — 2026-11-20 (end-to-end audit: deserializer hardening, attestations, continuous fuzzing)
 
 No format change: 1.1.x packages, identity files and licences are unchanged and interoperate in both

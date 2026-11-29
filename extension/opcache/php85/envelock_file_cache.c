@@ -1135,6 +1135,8 @@ static void envelock_file_cache_unserialize_ast(zend_ast                *ast,
 				envelock_file_cache_unserialize_ast(ast->child[i], script, buf);
 			}
 		}
+		/* a call's children are the callable node and its names: checked once relocated */
+		envelock_fc_check_call_ast(ast);
 	}
 }
 
@@ -1150,6 +1152,12 @@ static void envelock_file_cache_unserialize_zval(zval                    *zv,
 	envelock_fc_check_zval_type(zv, 0);
 	switch (Z_TYPE_P(zv)) {
 		case IS_STRING:
+			/* A string zval always holds a string. NULL passed IS_SERIALIZED (offset 0) and the
+			 * relocation leaves NULL alone, so it survived the walk and was dereferenced later, by
+			 * whatever reads the value (bytecode deserializer fuzzing on 8.6, audit 2026-11-29). */
+			if (UNEXPECTED(Z_STR_P(zv) == NULL)) {
+				ENVELOCK_FC_FAIL("string value without a string");
+			}
 			/* We can't use !IS_UNSERIALIZED here, because that does not recognize unserialized
 			 * interned strings in non-shm mode. */
 			if (IS_SERIALIZED(Z_STR_P(zv)) || IS_SERIALIZED_INTERNED(Z_STR_P(zv))) {

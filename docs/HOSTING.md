@@ -1,5 +1,7 @@
 # Server requirements and hosting compatibility
 
+**English** · [Español](es/HOSTING.md)
+
 What a server needs to run Envelock-protected PHP, what the loader depends on, and what can stop it
 on each kind of hosting. Written for whoever decides where a protected application will run: the
 vendor, the client, or the hosting provider.
@@ -38,13 +40,14 @@ options (`INFO`). It changes nothing.
 Before the loader is installed it tells you which loader file to use and whether the system has
 what that loader needs; after it is installed it confirms that the identity file was accepted and
 that OPcache is set up in a way the loader accepts. Tested on Windows: from the command line with
-all eight shipped DLLs (PHP 8.2–8.5, NTS and TS, with and without the loader; two tests in
+the eight PHP 8.2–8.5 DLLs (NTS and TS, with and without the loader; two tests in
 `tests/test_native.py`), and as a web page through `php-cgi` on 8.4 and 8.5. On Linux, run on
 Ubuntu 24.04 with its own PHP 8.3 (the glibc check); the musl branch has not been run.
 
 ## 2. What the loader depends on
 
-The loader is one file per PHP version: `php_envelock.dll` on Windows, `envelock.so` on Linux. It
+The loader is one file per PHP version: `php_envelock.dll` on Windows, `envelock.so` on Linux and
+macOS. It
 needs **no other PHP extension** (not even PHP's own `openssl` extension) and no Internet access.
 
 ### Dependencies by operating system
@@ -59,8 +62,8 @@ packages.
 | **Linux x86-64, glibc 2.28+** (Ubuntu 20.04+, Debian 11+, RHEL/Alma/Rocky/CloudLinux 8+, Amazon Linux 2023) | Prebuilt portable `.so`: needs only glibc (part of the system); OpenSSL is inside. **Nothing to install.** | Portable Python included (glibc 2.28+). **Nothing to install.** | Prebuilt executable: needs glibc 2.28+, `libxcb.so.1` (on any X11/XWayland desktop) and a graphical desktop; everything else is inside. |
 | **Linux ARM64, glibc 2.28+** | No prebuilt loader: build it on the server (below). Not tested. | Portable Python included. | Run it from source with the portable Python (Tkinter included). |
 | **Alpine and other musl Linux** | No prebuilt loader: build it on the server (below). Not tested. | Install Python 3.10+ and the locked requirements. | Run it from source (needs Python's Tkinter). |
-| **macOS on Apple silicon (11+)** | No prebuilt loader: build it (below). It then needs Homebrew's `openssl@3` on that Mac. Not tested on a real Mac (CI builds and tests it). | Portable Python included. | Run it from source with the portable Python (Tkinter included). |
-| **macOS on Intel** | Build it as on Apple silicon. Not tested. | Not supported out of the box: cryptography 50.0.2 publishes no Intel-Mac build (building it needs Rust). | As the encoder. |
+| **macOS on Apple silicon** | Prebuilt `.so` for an NTS PHP 8.2–8.6, macOS 13+: OpenSSL is inside. **Nothing to install.** Not notarized: a copy downloaded with a browser needs its quarantine flag removed (§2.3). Built and tested by CI only, not on a real Mac. | Portable Python included (macOS 11+). | Prebuilt `Envelock Assistant.app` (macOS 13+), not notarized: open it the first time with right-click → Open (§2.5). Or run it from source with the portable Python (Tkinter included). |
+| **macOS on Intel** | No prebuilt loader: build it on that Mac (below). Not tested. | Not supported out of the box: cryptography 50.0.2 publishes no Intel-Mac build (building it needs Rust). | As the encoder. |
 | **FreeBSD** | Not supported; the source may build (PHP development files, OpenSSL 3), not tested. | Install Python 3.10+ and the requirements. | — |
 
 **Installing what is missing:**
@@ -79,18 +82,21 @@ packages.
   the 8 family OpenSSL 3 comes from EPEL (`openssl3-devel`, after `sudo dnf install epel-release`).
 - **Alpine.** Encoder: `apk add python3 py3-pip` and the requirements. To build the loader:
   `apk add php84-dev openssl-dev pkgconf autoconf make gcc musl-dev` (adapt the PHP version).
-- **macOS.** Xcode Command Line Tools (`xcode-select --install`) and Homebrew
-  (<https://brew.sh>); to build the loader: `brew install php openssl@3 autoconf pkgconf`
-  (`docs/PLATAFORMAS.md`, macOS). Python, if not using the portable one:
-  <https://www.python.org/downloads/macos/> (includes Tkinter).
+- **macOS.** The prebuilt loader needs only an NTS PHP of its version (Homebrew's `php`, for
+  example: `brew install php`). To build the loader yourself: Xcode Command Line Tools
+  (`xcode-select --install`) and Homebrew (<https://brew.sh>), then
+  `brew install php openssl@3 autoconf pkgconf` (`docs/PLATAFORMAS.md`, macOS). Python, if not
+  using the portable one: <https://www.python.org/downloads/macos/> (includes Tkinter).
 - **Any system, building the loader:** `bash scripts/build-unix.sh` (`docs/BUILDING.md` §2), or
-  `pie install envelock/loader`, which builds it when no prebuilt one fits (§4.1).
+  `pie install miguelenred/envelock`, which builds it when no prebuilt one fits (§4.1).
 
 The details per platform follow.
 
 ### 2.1 Windows x64
 
-Measured in all eight DLLs (`prebuilt/loader/windows-x64/`):
+Measured in the eight PHP 8.2–8.5 DLLs (`prebuilt/loader/windows-x64/`); the PHP 8.6 DLLs added in
+1.2.0 have the same requirements (the official PHP 8.6 build, with its own `libcrypto-3-x64.dll`, and
+the Visual C++ runtime):
 
 | Library | What it is | Where it comes from |
 |---|---|---|
@@ -165,18 +171,28 @@ or let PIE do it (§4.1). A loader built that way uses the system's OpenSSL 3 dy
 **Maintenance:** with OpenSSL inside the loader, each OpenSSL security release means rebuilding
 and republishing the Linux loaders (`docs/PLATAFORMAS.md`, "Portable build").
 
-### 2.3 Other systems
+### 2.3 macOS and other systems
 
-There is no prebuilt loader for **ARM64** servers (AWS Graviton, Ampere, Raspberry Pi), **Alpine /
-musl**, **macOS** or **FreeBSD**. The loader's source needs only PHP's development files, OpenSSL 3,
-`pkg-config` and a C compiler, so it can be built on such a system, but none of these builds has
-been tested here (status: `docs/VERIFICACION.md`).
+**macOS on Apple silicon (macOS 13+).** Since 1.2.0 there are prebuilt loaders for PHP 8.2–8.6 NTS
+(`prebuilt/loader/macos-arm64/php-8.x-nts/envelock.so`, and the PIE assets of the GitHub Release).
+Like the Linux ones they carry OpenSSL 3.5.9 inside, so Homebrew's `openssl@3` is **not** needed;
+they load in an NTS PHP of the same minor version (Homebrew's `php`, for example). They are built
+and tested (`tests/test_native.py`) by `.github/workflows/release.yml` on GitHub's macOS 15 runners;
+the authors have not run them on a real Mac. They are not notarized: a copy downloaded with a
+browser carries the `com.apple.quarantine` flag and Gatekeeper refuses it until the flag is removed
+([how](PLATAFORMAS.md#signing-quarantine-and-the-gatekeeper-exception)); `pie install` (§4.1)
+downloads it without that flag. Machine-bound licences do not work on macOS (no machine identity).
+
+There is no prebuilt loader for **Linux ARM64** servers (AWS Graviton, Ampere, Raspberry Pi),
+**Alpine / musl**, **macOS on Intel** or **FreeBSD**. The loader's source needs only PHP's
+development files, OpenSSL 3, `pkg-config` and a C compiler, so it can be built on such a system, but
+none of these builds has been tested here (status: `docs/VERIFICACION.md`).
 
 ### 2.4 PHP itself
 
-- **PHP 8.2, 8.3, 8.4 or 8.5**, with the loader built for that minor version and the same thread
+- **PHP 8.2, 8.3, 8.4, 8.5 or 8.6**, with the loader built for that minor version and the same thread
   safety (NTS or TS/ZTS); on Windows also the same compiler generation (VS16 for 8.2/8.3, VS17 for
-  8.4/8.5, which the official builds use). `php -i | grep "PHP Extension Build"` shows it
+  8.4/8.5, VS18 for 8.6, which the official builds use). `php -i | grep "PHP Extension Build"` shows it
   (e.g. `API20240924,NTS`).
 - **NTS** runs both kinds of package. **TS/ZTS** (e.g. Apache with PHP as a module on Windows) runs
   source packages only; `--bytecode` packages are refused there.
@@ -196,7 +212,11 @@ Not needed on the server — only where packages are created:
 - **Assistant executable:** the Windows `.exe` is self-contained (it bundles Python, Tk and its Visual
   C++ runtime). The Linux one bundles Python, Tk and its X11 libraries too and needs glibc 2.28+
   (measured over everything it bundles), `libxcb.so.1` from the system and a desktop session
-  (X11 or XWayland).
+  (X11 or XWayland). The macOS one is an application, `Envelock Assistant.app` (Apple silicon,
+  macOS 13+; GitHub Release asset `envelock-assistant-<version>-macos-arm64.zip`), built with
+  PyInstaller by `release.yml` and started there once with `--selftest`; it is not signed with a
+  developer identity nor notarized, so open it the first time with right-click → Open (or run
+  `xattr -dr com.apple.quarantine "Envelock Assistant.app"`).
 
 ## 3. What the PHP configuration must allow
 
@@ -230,7 +250,8 @@ The server's private keys (`docs/MANUAL.md` §6, §10, §11). The loader reads i
 Almost every server has OPcache on, and PHP 8.5 always includes it. By default the loader refuses
 protected files while OPcache's shared-memory cache is on (it would keep the decrypted program in
 memory between requests). Measured with the shipped Windows DLLs — every row by tests that pass on
-all eight (`tests/test_native.py`), the fourth row with `allow_opcache=1` on PHP 8.4 and 8.5:
+the eight PHP 8.2–8.5 DLLs (`tests/test_native.py`), the fourth row with `allow_opcache=1` on PHP 8.4
+and 8.5:
 
 | OPcache setup | Result |
 |---|---|
@@ -323,13 +344,18 @@ Everything is in your hands; follow `docs/MANUAL.md` §10 (Linux) or §11 (Windo
 picks the right loader for the PHP it is pointed at and enables it:
 
 ```bash
-pie install envelock/loader                                   # the PHP on the PATH
-pie install --with-php-config=/usr/bin/php-config8.3 envelock/loader   # a specific one (Linux)
+pie install miguelenred/envelock                              # the PHP on the PATH
+pie install --with-php-config=/usr/bin/php-config8.3 miguelenred/envelock   # a specific one (Linux)
 ```
 
 ```powershell
-pie install --with-php-path=C:\php\php.exe envelock/loader     # Windows
+pie install --with-php-path=C:\php\php.exe miguelenred/envelock     # Windows
 ```
+
+Releases up to 1.1.2 were published on Packagist as `envelock/loader`. Packagist cannot rename a
+package, so that name is marked abandoned in favour of `miguelenred/envelock` (the same loader,
+named like the GitHub repository) and receives no further versions: if a server, script or
+Dockerfile still says `envelock/loader`, replace it.
 
 - **Windows:** PIE downloads the DLL for that PHP version, thread safety and compiler from the
   GitHub Release and installs it as `ext\php_envelock.dll`.
@@ -338,9 +364,15 @@ pie install --with-php-path=C:\php\php.exe envelock/loader     # Windows
   needs PHP's development files, OpenSSL 3 headers, `pkg-config` and a compiler
   (`sudo apt install php8.4-dev libssl-dev pkg-config` or the `dnf` equivalent); the build is
   hardened as the prebuilt one is (`extension/config.m4`).
+- **macOS on Apple silicon:** for an NTS PHP 8.2–8.6, PIE downloads the prebuilt `envelock.so`
+  (asset os/libc name `arm64-darwin-bsdlibc`; §2.3). Downloaded this way it carries no quarantine
+  flag, so macOS loads it as it is. Where none matches (an Intel Mac, a ZTS PHP), it builds the
+  loader from source as on Linux (it needs Xcode Command Line Tools and
+  `brew install openssl@3 pkgconf`; not tested).
 - **Provenance of the downloaded binary (optional).** Every loader and PIE asset attached to the
-  GitHub Release carries a GitHub artifact attestation; verify one against the repository with
-  `gh attestation verify <file> --repo miguelenred/envelock`.
+  GitHub Release carries a GitHub artifact attestation; verify that it was made by the release workflow
+  for that version's tag, on GitHub's own runners:
+  `gh attestation verify <file> --repo miguelenred/envelock --signer-workflow miguelenred/envelock/.github/workflows/release.yml --source-ref refs/tags/<version> --deny-self-hosted-runners`.
 - PIE then adds `extension=envelock` (to a `conf.d` file, through `phpenmod` or
   `docker-php-ext-enable`, or to `php.ini`), using `sudo` if it has to.
 - **What PIE does not do:** the identity file and the `envelock.identity` line (§3.1–3.2), the
@@ -356,6 +388,91 @@ a release is published (docs/BUILDING.md §8).
 
 ### 4.2 Docker and Kubernetes
 
+Step by step, with Compose and Kubernetes: [DOCKER.md](DOCKER.md).
+
+**The quickest way: the project's image.** `ghcr.io/miguelenred/envelock` is the official PHP CLI
+image with the release loader already installed and enabled, and no keys. Give it your server
+identity file as `/run/secrets/envelock-identity` and protected code runs; there is nothing to
+configure.
+
+1. Create the server's identity file on your trusted machine (`export-identity`, [MANUAL](MANUAL.md)
+   §6, or the assistant's *Server identity* tab).
+2. Run the protected package with it:
+
+   ```bash
+   docker run --rm --tmpfs /run/envelock \
+     -v "$PWD/private/identity.bin:/run/secrets/envelock-identity:ro" \
+     -v "$PWD/release/cliente-001/proyecto-a:/app:ro" \
+     ghcr.io/miguelenred/envelock:1.2.0-php8.4 php /app/index.php
+   ```
+
+   Without a command the container prints the loader's status: `Trust store => loaded` means the
+   identity is in.
+3. With Compose, as a secret:
+
+   ```yaml
+   services:
+     app:
+       image: ghcr.io/miguelenred/envelock:1.2.0-php8.4
+       command: ["php", "-S", "0.0.0.0:8080", "-t", "/app"]   # PHP's built-in server, to try it
+       ports: ["8080:8080"]
+       volumes: ["./release/cliente-001/proyecto-a:/app:ro"]
+       tmpfs: ["/run/envelock"]
+       secrets: [envelock-identity]
+   secrets:
+     envelock-identity:
+       file: ./private/identity.bin
+   ```
+4. With Kubernetes, mount the Secret's key alone at `/run/secrets/envelock-identity` (`subPath`; a
+   Secret mounted on all of `/run/secrets` hides the service-account token and the pod does not start),
+   with an `emptyDir` of medium `Memory` at `/run/envelock` for the copy, and give the command as
+   `args:` (a `command:` replaces the entrypoint): the full example is in [DOCKER.md](DOCKER.md) §4.
+
+**Choosing the PHP version.** One image per PHP minor; choose it with the tag, the part after the
+colon. Take the version your project needs (its `composer.json` `"php"`, or your server's PHP):
+
+| Tag | PHP |
+|---|---|
+| `ghcr.io/miguelenred/envelock:<version>-php8.2` | 8.2 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.3`, also `:<version>` and `:latest` | 8.3 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.4` | 8.4 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.5` | 8.5 |
+| `ghcr.io/miguelenred/envelock:<version>-php8.6` | 8.6 |
+
+The same name goes in `docker run`, in Compose's `image:` and in a `FROM` line, and
+`docker run --rm <image> php -v` shows what you got. A source package runs on any of them that
+meets your code's own requirement; a bytecode package (`--bytecode`) is tied to the exact PHP build
+that compiled it, so pack it with the PHP of the image you deploy. (The per-version tags are
+published from 1.2.0; 1.1.2 exists only for PHP 8.3.)
+
+How it works, and what to know:
+- The image's entrypoint copies the identity file into a private in-memory folder (`envelock-<uid>`
+  in a tmpfs mounted at `/run/envelock`, else in `/dev/shm`, which every container of a Kubernetes pod
+  shares: [DOCKER.md](DOCKER.md) §5), owned by the user the container runs as, mode `0400`, and points
+  PHP at the copy. That is why a bind mount that keeps your host's owner and mode, or a Kubernetes secret key
+  (a symbolic link), works with no changes: the loader itself (§3.2) would refuse both.
+- It is the loader's own configuration: `docker exec <container> php …` finds it too when the
+  container runs as root (the default). With `--user`, set `ENVELOCK_IDENTITY_PATH` for those
+  processes yourself, or start them through `envelock-entrypoint`.
+- Without the secret nothing is configured: plain PHP runs as usual and protected files are refused
+  ("no identity configured"). Another secret path: `ENVELOCK_IDENTITY_SECRET`. A file you have already
+  placed correctly (a regular file owned by the container's user, mode `0600` or stricter):
+  `ENVELOCK_IDENTITY_PATH`, used as it is.
+- Tags: `<version>-php8.2`, `-php8.3`, `-php8.4`, `-php8.5` and `-php8.6`; `<version>` is the PHP 8.3
+  one, and `latest` the PHP 8.3 one of the newest stable release. It is a CLI image: for a web server, use PHP's built-in server to try it, and for production
+  build your own image on `php:8.x-fpm` or `php:8.x-apache` as below.
+- Supply chain: each image is built from its release's tag on a base image pinned by digest, the
+  loader in it is checked against the SHA-256 of the release asset whose attestation (made by the
+  release workflow for that tag) the build verified, it is smoke-tested before it is pushed, and the
+  image carries a build-provenance attestation. Check it before you build on it:
+
+  ```bash
+  gh attestation verify oci://ghcr.io/miguelenred/envelock:1.2.0-php8.4 --repo miguelenred/envelock \
+    --signer-workflow miguelenred/envelock/.github/workflows/docker.yml \
+    --source-ref refs/tags/1.2.0 --deny-self-hosted-runners
+  ```
+
+**Your own image.**
 Add the loader to the image and give it a `.ini` in the image's configuration folder. With the
 official `php` images:
 
@@ -367,13 +484,13 @@ RUN printf 'extension=/opt/envelock/envelock.so\nenvelock.identity=/run/secrets/
 ```
 
 Or with PIE, which picks the loader and enables it (`docker-php-ext-enable`); only the identity
-line is left:
+line is left (in production, pin `ghcr.io/php/pie:bin` by its digest, `@sha256:…`, as any build input):
 
 ```dockerfile
 FROM php:8.4-fpm
 RUN --mount=type=bind,from=ghcr.io/php/pie:bin,source=/pie,target=/usr/local/bin/pie \
     set -eux; apt-get update; apt-get install -y --no-install-recommends unzip; \
-    pie install --no-cache envelock/loader; \
+    pie install --no-cache miguelenred/envelock; \
     apt-get purge -y --auto-remove unzip; rm -rf /var/lib/apt/lists/*; \
     echo 'envelock.identity=/run/secrets/envelock-identity' > /usr/local/etc/php/conf.d/50-envelock-identity.ini
 ```
@@ -390,6 +507,7 @@ RUN --mount=type=bind,from=ghcr.io/php/pie:bin,source=/pie,target=/usr/local/bin
   container. Check the result inside the container with `ls -l`: a regular file, owner root, no
   group or other permissions (`-r--------` or `-rw-------`).
 - Configure OPcache as in §3.3 in the same `.ini`.
+
 
 ### 4.3 Shared hosting (cPanel, Plesk, DirectAdmin, CloudLinux)
 
@@ -484,9 +602,10 @@ the loader then refuses it. Run the pre-flight check there (§1) before relying 
 >    `opcache.blacklist_filename` listing my protected folder;
 > 4. make sure ionCube Loader, SourceGuardian and Xdebug are not loaded in that PHP.
 >
-> Requirements of the loader: PHP 8.2–8.5 on Linux x86-64 with glibc 2.28 or newer (no system
-> OpenSSL needed; otherwise it can be built on the server), or on Windows x64 with the official PHP
-> build. It can also be installed with PIE: `pie install envelock/loader`.
+> Requirements of the loader: PHP 8.2–8.6 on Linux x86-64 with glibc 2.28 or newer (no system
+> OpenSSL needed; otherwise it can be built on the server), on Windows x64 with the official PHP
+> build, or on macOS 13+ on Apple silicon (NTS). It can also be installed with PIE:
+> `pie install miguelenred/envelock`.
 
 ## 7. Known limitations
 
@@ -497,7 +616,10 @@ the loader then refuses it. Run the pre-flight check there (§1) before relying 
   protected files, by design (§3.4).
 - **Kubernetes secret volumes** need a `subPath` mount or an init container for the identity file
   (§4.2).
-- **No prebuilt loader** for ARM64, musl (Alpine) or macOS: build it on the target (§2.3).
+- **No prebuilt loader** for Linux ARM64, musl (Alpine), macOS on Intel or FreeBSD: build it on the
+  target (§2.3).
+- **macOS:** the prebuilt loaders and the assistant app are not notarized (a browser download needs
+  its quarantine flag removed) and have been built and tested by CI only, not on a real Mac (§2.3).
 
 Loaders built before 2026-11-11 also refused protected files when OPcache was switched off per site
 or when Debian/Ubuntu loaded Phar after them, and the prebuilt Linux ones needed glibc 2.38 and the
