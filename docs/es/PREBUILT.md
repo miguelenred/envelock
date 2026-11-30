@@ -19,7 +19,7 @@ está en este repositorio (`extension/` y [`third_party/`](THIRD-PARTY.md)); có
 > documentan los métodos; `TEST-STATUS.md` contiene los registros de compilación y `SHA256SUMS`, los
 > hashes de cada fichero.
 
-Todos los ficheros están enumerados en [`SHA256SUMS`](../../prebuilt/SHA256SUMS). Compruébalo antes de usarlos:
+Todos los ficheros están enumerados en `SHA256SUMS` (solo en la distribución completa). Compruébalo antes de usarlos:
 
 ```bash
 cd prebuilt && sha256sum -c SHA256SUMS                    # Linux

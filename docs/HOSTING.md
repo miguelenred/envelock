@@ -17,7 +17,7 @@ products link to their own documentation. Anything not run here is marked as suc
 | Where | Does it work? | What it takes |
 |---|---|---|
 | VPS, dedicated or cloud server (root access) | **Yes** | Install the loader for your PHP and set two `php.ini` lines (§4.1). Linux: the prebuilt loaders run on any x86-64 glibc system from 2.28 on (§2.2); elsewhere, build the loader on the server. |
-| Docker / Kubernetes | **Yes**, in an image you build | Add the loader and its `.ini` to the image; mount the identity file as a regular file (§4.2). The official `php` images (Debian 13) fit the prebuilt loader; Alpine does not. |
+| Docker / Kubernetes | **Yes** | The project's image, `ghcr.io/miguelenred/envelock:<version>-php8.x`, with the identity file mounted as a secret ([DOCKER.md](DOCKER.md)); or your own image with the loader, its `.ini` and the identity file as a regular file (§4.2). The official `php` images (Debian) fit the prebuilt loader (on PHP 8.6 only the `-nts` tags); Alpine does not. |
 | Windows server (IIS, Apache) | **Yes** | The DLL needs nothing beyond what the official PHP for Windows already ships (§2.1, §4.5). |
 | Shared hosting (cPanel, Plesk, DirectAdmin…) | **Only if the provider installs it** | A customer cannot load a PHP extension; the provider has to (§4.3, §6). |
 | Managed WordPress hosting, most PaaS | **Usually no** | They do not let customers add compiled PHP extensions (§4.4). |
@@ -40,9 +40,10 @@ options (`INFO`). It changes nothing.
 Before the loader is installed it tells you which loader file to use and whether the system has
 what that loader needs; after it is installed it confirms that the identity file was accepted and
 that OPcache is set up in a way the loader accepts. Tested on Windows: from the command line with
-the eight PHP 8.2–8.5 DLLs (NTS and TS, with and without the loader; two tests in
-`tests/test_native.py`), and as a web page through `php-cgi` on 8.4 and 8.5. On Linux, run on
-Ubuntu 24.04 with its own PHP 8.3 (the glibc check); the musl branch has not been run.
+the ten PHP 8.2–8.6 DLLs (NTS and TS, with and without the loader; tests in `tests/test_native.py`,
+which the 1.2.0 release workflow also ran on each Linux and macOS loader), and as a web page through
+`php-cgi` on 8.4 and 8.5. On Linux, run on Ubuntu 24.04 with its own PHP 8.3 (the glibc check); the
+musl branch has not been run.
 
 ## 2. What the loader depends on
 
@@ -105,9 +106,10 @@ Measured in the import table of each of the ten DLLs of 1.2.0 (`prebuilt/loader/
 
 **Nothing to install beyond what PHP already needs.** If `php.exe` starts, everything the DLL
 needs is there, with one exception: Apache loading PHP as a module (`php8apache2_4.dll`) looks for
-`libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` for PHP 8.6) on the DLL search path, not in PHP's folder. If PHP's own `openssl`
-extension works in that Apache, Envelock will too; if Apache says the module "could not be found",
-add PHP's folder to the system `PATH` (or `LoadFile "C:/php/libcrypto-3-x64.dll"` before
+`libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` for PHP 8.6) on the DLL search path, not in PHP's
+folder. If PHP's own `openssl` extension works in that Apache, Envelock will too; if Apache says the
+module "could not be found", add PHP's folder to the system `PATH` (or
+`LoadFile "C:/php/libcrypto-3-x64.dll"`, `libcrypto-4-x64.dll` for PHP 8.6, before
 `LoadModule php_module` in `httpd.conf`) and restart Apache.
 
 If PHP does not start because the Visual C++ runtime is missing, install the latest supported
@@ -138,7 +140,7 @@ The prebuilt loaders (`prebuilt/loader/linux-x86_64/`) are **portable**: built o
 | RHEL / AlmaLinux / Rocky / CloudLinux 8 | 2.28 | Yes |
 | RHEL / AlmaLinux / Rocky / CloudLinux 9, Amazon Linux 2023 | 2.34 | Yes |
 | RHEL / AlmaLinux / Rocky 10 | 2.39 | Yes |
-| Amazon Linux 2 | 2.26 | No — build on the server |
+| Amazon Linux 2 | 2.26 | Not supported (below the 2.28 baseline; not tested) — build on the server |
 | Alpine (any) | musl, not glibc | No — build on the server |
 
 Run here: on AlmaLinux 8 (glibc 2.28, system OpenSSL 1.1.1k, which PHP's own `openssl` extension
@@ -156,8 +158,8 @@ ldd --version | head -1                                # glibc version (first li
 php -n -d extension=/path/envelock.so --ri envelock    # the definitive test: loads it or says why not
 ```
 
-A loader that cannot load prints the reason, e.g. ``version `GLIBC_2.25' not found`` (system older
-than glibc 2.28).
+A loader that cannot load prints the reason, e.g. ``version `GLIBC_2.25' not found`` (a system
+older than glibc 2.25; 2.28 is the supported floor).
 
 **Building the loader on the server** (another architecture, musl, or a system older than glibc
 2.28) needs PHP's development files, OpenSSL 3 headers, `pkg-config` and a compiler — e.g.
@@ -234,7 +236,7 @@ and can restart PHP must do it — on shared hosting, that is the provider.
 
 ### 3.2 The identity file
 
-The server's private keys (`docs/MANUAL.md` §6, §10, §11). The loader reads it once, at startup:
+The server's private keys (`docs/MANUAL.md` §6, §10–§12). The loader reads it once, at startup:
 
 - **Linux/Unix:** a regular file (not a symlink: it is opened with `O_NOFOLLOW`), owned by the user
   that **starts** PHP (root for PHP-FPM and Apache) and mode `0600` — no group or other bits, or it
@@ -245,11 +247,11 @@ The server's private keys (`docs/MANUAL.md` §6, §10, §11). The loader reads i
 
 ### 3.3 OPcache
 
-Almost every server has OPcache on, and PHP 8.5 always includes it. By default the loader refuses
-protected files while OPcache's shared-memory cache is on (it would keep the decrypted program in
-memory between requests). Measured with the shipped Windows DLLs — every row by tests that pass on
-the eight PHP 8.2–8.5 DLLs (`tests/test_native.py`), the fourth row with `allow_opcache=1` on PHP 8.4
-and 8.5:
+Almost every server has OPcache on, and PHP 8.5 and 8.6 always include it. By default the loader
+refuses protected files while OPcache's shared-memory cache is on (it would keep the decrypted
+program in memory between requests). Measured with the shipped Windows DLLs — every row by tests
+that pass on the ten PHP 8.2–8.6 DLLs (`tests/test_native.py`), the fourth row with
+`allow_opcache=1` on PHP 8.4 and 8.5:
 
 | OPcache setup | Result |
 |---|---|
@@ -327,7 +329,7 @@ like OPcache's.
 
 ### 4.1 VPS, dedicated or cloud server (root access)
 
-Everything is in your hands; follow `docs/MANUAL.md` §10 (Linux) or §11 (Windows):
+Everything is in your hands; follow `docs/MANUAL.md` §10 (Linux), §11 (Windows) or §12 (macOS):
 
 1. Check the system (§2.2) or run the pre-flight check (§1).
 2. Install the loader for your PHP — with PIE in one command (below), or by copying the right file
@@ -350,10 +352,9 @@ pie install --with-php-config=/usr/bin/php-config8.3 miguelenred/envelock   # a 
 pie install --with-php-path=C:\php\php.exe miguelenred/envelock     # Windows
 ```
 
-Releases up to 1.1.2 were published on Packagist as `envelock/loader`. Packagist cannot rename a
-package, so that name is marked abandoned in favour of `miguelenred/envelock` (the same loader,
-named like the GitHub repository) and receives no further versions: if a server, script or
-Dockerfile still says `envelock/loader`, replace it.
+Releases up to 1.1.2 were published on Packagist as `envelock/loader`; from 1.2.0 the package is
+`miguelenred/envelock` (the same loader, named like the GitHub repository), and `envelock/loader` is
+the retired old name: if a server, script or Dockerfile still says `envelock/loader`, replace it.
 
 - **Windows:** PIE downloads the DLL for that PHP version, thread safety and compiler from the
   GitHub Release and installs it as `ext\php_envelock.dll`.
@@ -381,8 +382,8 @@ the picture on shared hosting (§4.3). Install PIE itself from its releases or p
 (`sudo dnf install pie` with EPEL, `brew install pie`), as its documentation explains:
 <https://github.com/php/pie/blob/main/docs/usage.md>. Checked: PIE 1.5.5 found the package from this
 repository's `composer.json`, built the loader from source with the hardening flags, and the
-module loaded in PHP 8.4 (AlmaLinux 8); downloading the prebuilt assets can only be checked once
-a release is published (docs/BUILDING.md §8).
+module loaded in PHP 8.4 (AlmaLinux 8); downloading the prebuilt assets of a published Release has
+not been checked here yet (docs/BUILDING.md §8, step 7).
 
 ### 4.2 Docker and Kubernetes
 
@@ -457,8 +458,11 @@ How it works, and what to know:
   placed correctly (a regular file owned by the container's user, mode `0600` or stricter):
   `ENVELOCK_IDENTITY_PATH`, used as it is.
 - Tags: `<version>-php8.2`, `-php8.3`, `-php8.4`, `-php8.5` and `-php8.6`; `<version>` is the PHP 8.3
-  one, and `latest` the PHP 8.3 one of the newest stable release. It is a CLI image: for a web server, use PHP's built-in server to try it, and for production
-  build your own image on `php:8.x-fpm` or `php:8.x-apache` as below.
+  one, and `latest` the PHP 8.3 one of the newest stable release. It is a CLI image: for a web
+  server, use PHP's built-in server to try it (on the `-php8.5` and `-php8.6` images,
+  `php -d opcache.enable=0 -S …`: PHP 8.5 and 8.6 always load OPcache, and the built-in server is not
+  the command line), and for production build your own image on `php:8.x-fpm` or `php:8.x-apache`
+  as below.
 - Supply chain: each image is built from its release's tag on a base image pinned by digest, the
   loader in it is checked against the SHA-256 of the release asset whose attestation (made by the
   release workflow for that tag) the build verified, it is smoke-tested before it is pushed, and the
@@ -466,9 +470,11 @@ How it works, and what to know:
 
   ```bash
   gh attestation verify oci://ghcr.io/miguelenred/envelock:1.2.0-php8.4 --repo miguelenred/envelock \
-    --signer-workflow miguelenred/envelock/.github/workflows/docker.yml \
-    --source-ref refs/tags/1.2.0 --deny-self-hosted-runners
+    --signer-workflow miguelenred/envelock/.github/workflows/docker.yml --deny-self-hosted-runners
   ```
+
+  The 1.2.0 images were built by a by-hand run of `docker.yml` from `main`, using the 1.2.0 tag's
+  sources, so their attestation names `refs/heads/main`: do not add `--source-ref`.
 
 **Your own image.**
 Add the loader to the image and give it a `.ini` in the image's configuration folder. With the

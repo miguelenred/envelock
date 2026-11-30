@@ -76,7 +76,7 @@ there. Compiling a large tree can exceed PHP's default `memory_limit`; raise it 
 
 The loader reads its identity file (the server's private keys) once at startup, from
 `envelock.identity`. Owned by the user that starts PHP, mode `0600` (root for PHP-FPM/Apache). See
-`docs/MANUAL.md` §13 and the `server-install` command.
+`docs/MANUAL.md` §6 (`export-identity`, `server-install`) and §10–12.
 
 ## 6. Code that reads its own source at runtime
 
@@ -152,8 +152,9 @@ cleartext baseline. Two Drupal-specific points:
   extensions to the packer with `--php-ext` so they are encrypted. Then copy `sites/default` in the clear.
 
 Drupal declares plugins with PHP 8 attributes and autoloads via Composer PSR-4, so it has none of the
-source-tokenizing annotation problem; `include_protection` stays off so the runtime-generated clear PHP
-(compiled Twig, the container) loads normally. See `docs/AUDITORIA.md` Pass 25.
+source-tokenizing annotation problem. `--include-protection` can stay on: it refuses only a cleartext
+file including a protected one, not protected code including the clear PHP Drupal generates (compiled
+Twig, the container). See `docs/AUDITORIA.md` Pass 25.
 
 ## Magento 2.4 (measured: the whole core, three profiles)
 
@@ -339,7 +340,7 @@ it flags the self-introspection patterns that the aggressive flags break.
 
 | Option | What it buys you | Cost / risk | Use it when | Avoid it when |
 |---|---|---|---|---|
-| **`--bytecode`** | Ships compiled op_arrays, not source text: the source never reaches `zend_compile_file`, so there is no decrypted source in memory to dump. The biggest single anti-root win. | ~9 µs/file slower than source (not faster — its value is protection, not speed); image is bound to the exact PHP build and to the deploy path (`--deploy-root`); incompatible with `--vault-strings`; on a host trusting more than one developer it is refused unless `envelock.allow_bytecode=1` (default `"auto"` allows bytecode only on single-developer hosts; C-16). | You want the strongest confidentiality and control the PHP version on the server. | The server's PHP build/version isn't fixed, or you can't compile at the deploy path. |
+| **`--bytecode`** | Ships compiled op_arrays, not source text: the source never reaches `zend_compile_file`, so there is no decrypted source in memory to dump. The biggest single anti-root win. | No longer slower on warm requests: measured on the published 1.2.0 loader at 234.1 µs/file against 282.7 for an encrypted default pack (PHP 8.4, 19 KB files); on a CPU without SHA instructions the first request of each worker is slower (`docs/RENDIMIENTO.md`) — choose it for protection, not speed; image is bound to the exact PHP build and to the deploy path (`--deploy-root`); incompatible with `--vault-strings`; on a host trusting more than one developer it is refused unless `envelock.allow_bytecode=1` (default `"auto"` allows bytecode only on single-developer hosts; C-16). | You want the strongest confidentiality and control the PHP version on the server. | The server's PHP build/version isn't fixed, or you can't compile at the deploy path. |
 | **`--include-protection`** | A protected file refuses to run if a *cleartext* file tries to include it — stops a dropped loader script from pulling your code into a readable scope. | Essentially none on the four CMSs (measured compatible). Order-dependent: every entry point must be protected. `pack` encrypts only files with a PHP extension, so a console script without one (`artisan`, `bin/console`) stays cleartext and its commands are refused (measured on Laravel: `php artisan route:list` → "it can only be loaded by its own application"); `recommend` turns it off for such projects. | Every entry point (web and console) is protected. | The app has console entry points without a `.php` extension. |
 | **`--no-ffi`** | Fails closed if FFI or `dl()` is reachable, so in-process code can't load a C shim to read decrypted memory. | None on the CMSs, **but a php.ini requirement**: `enable_dl = Off` (PHP's built-in default is On; the `php.ini-production`/`-development` templates set it Off) and FFI not armed (`ffi.enable = 0` or no ffi extension; FFI's default `preload` arms it in the CLI, and Debian/Ubuntu load FFI). Otherwise every protected file refuses to load (measured: 0 of 10 Laravel routes). | The app needs neither FFI nor `dl()` (most don't) and you control the server's php.ini. | The app legitimately uses FFI/`dl()`, or the server's php.ini is not yours to set. |
 | **`--no-prepend`** | Refuses `auto_prepend_file`/`auto_append_file`, a classic injection point. | None measured; requires both directives empty on the server. | Almost always. | The deployment relies on an auto-prepend bootstrap (some hosting security/monitoring agents use one). |

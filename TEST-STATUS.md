@@ -38,10 +38,10 @@ bytecode layer); the first release run found that the macOS export list broke PH
 passed to the module link only) and that the release gate ran after the loaders were staged into the
 checkout (it now runs first); the store's `--store` help held a bare `%`, so `store --help` and
 `project --help` failed (every command's help is now rendered by a test); and `project new --recommend`
-(and the assistant's Recommend) turned on `--bytecode`, which needs a deploy root and a pack-time loader
-only the user has, so the next `project pack` refused the project (a recommendation now leaves it off and
-says how to turn it on). One test checked ciphertext for a 3-byte fragment and failed by chance once in
-CI; its fragments are now 5 bytes or longer.
+(and the Projects tab's Recommended options) turned on `--bytecode`, which needs a deploy root and a
+pack-time loader only the user has, so the next `project pack` refused the project (a recommendation now
+leaves it off and says how to turn it on). One test checked ciphertext for a 3-byte fragment and failed
+by chance once in CI; its fragments are now 5 bytes or longer.
 
 ## Real applications: CodeIgniter 4 and Magento 2.4 (2026-11-19, GitHub's runners)
 

@@ -25,7 +25,8 @@ opt-in protection stack: comment stripping, compaction, string-literal encoding,
 obfuscation, conservative flow obfuscation, the in-C literal vault (`--vault-strings`), include
 protection, `--no-prepend`, `--no-ffi`, sealed mode (`--sealed`), and a signed manifest enforced at
 deploy (`verify`) and at runtime (`--enforce-manifest`). Three external audits were reproduced and
-fixed (see `docs/AUDITORIA.md`). Every capability is opt-in and off by default; a 1.0 source package
+fixed (see `docs/AUDITORIA.md`). Every capability is opt-in and off by default, except the signed
+runtime manifest, which `pack` writes by default (`--no-manifest` opts out); a 1.0 source package
 keeps running under 2.0.
 
 ## 2.0 — anti-root architecture (in development)
@@ -67,13 +68,14 @@ and current status:
 
 ## Remaining work to close 2.0
 
-- The AST→bytecode combination on 8.2/8.5 and the real Laravel/Symfony boot-and-compare (O11): run in
-  CI (no tokenizer on those builds here, and running downloaded application code is not possible in
-  the development sandbox).
+- The AST→bytecode combination on 8.2/8.5/8.6 and the real Laravel/Symfony boot-and-compare (O11):
+  run in CI (no tokenizer on those builds here, and running downloaded application code is not
+  possible in the development sandbox).
 - Prebuilt loaders for Linux ARM64: build, test and publish them from CI like the 21 loaders
   `release.yml` already builds for Linux x86-64, Windows x64 and macOS arm64.
 - Run the macOS loaders and assistant on a real Mac (since 1.2.0 they are built and tested by CI
-  only; the Windows 2.0 DLLs were also validated natively on Windows 11).
+  only; the PHP 8.2–8.5 Windows DLLs were also validated natively on Windows 11, the 8.6 ones only
+  in CI).
 - An accredited external audit of the C/Zend and of the packaging.
 
 See `docs/AUDITORIA.md` for the per-pass review record and `docs/VERIFICACION.md` for measured

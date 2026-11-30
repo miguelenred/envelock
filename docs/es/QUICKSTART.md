@@ -182,14 +182,12 @@ python encoder/envelock.py export-identity \
   --out       private/identity.bin
 ```
 
-Después ponlo en el servidor, legible solo por el proceso de PHP. En el propio servidor puedes
-instalarlo de forma segura en un solo paso (propiedad de root, modo 0400):
+Después copia `private/identity.bin` al servidor e instálalo allí en un solo paso, como root
+(propiedad de root, modo 0400; en el servidor no se escribe nada secreto), y borra la copia que
+subiste:
 
 ```bash
-python encoder/envelock.py server-install \
-  --recipient private/server-001.enc.json \
-  --owner     private/owner.enc.json \
-  --out       /etc/envelock/identity.bin
+python encoder/envelock.py server-install --identity identity.bin --out /etc/envelock/identity.bin
 ```
 
 Por último, apunta `php.ini` al loader y al fichero de identidad:
@@ -209,11 +207,15 @@ Copia al servidor la carpeta cifrada del paso 6 y ejecútala como lo harías nor
 comprobación rápida y puntual sin tocar `php.ini`:
 
 ```bash
-php -n -d opcache.enable=0 -d opcache.enable_cli=0 \
-  -d extension="$PWD/release/envelock.so" \
-  -d envelock.identity="$PWD/private/identity.bin" \
-  release/server-001/your-app/index.php
+sudo php -n -d opcache.enable=0 -d opcache.enable_cli=0 \
+  -d extension=envelock \
+  -d envelock.identity=/etc/envelock/identity.bin \
+  your-app/index.php
 ```
+
+Ejecútalo como root (`sudo`): tras el paso 8, el fichero de identidad es de root, con modo 0400.
+`your-app` es la carpeta que copiaste; `extension=envelock` carga el módulo que instaló PIE (si no,
+indica la ruta completa del `.so`).
 
 Si la página se muestra, has terminado. Un paquete dirigido a otra clave, o un fichero manipulado,
 se **rechaza**: de eso se trata.
@@ -240,16 +242,21 @@ o importa los ficheros que creaste en los pasos 2 y 3 (cifrados o no; cada uno c
 contraseña):
 
 ```bash
-python encoder/envelock.py store import-key private/owner.enc.json private/server-001.enc.json
+python encoder/envelock.py store import-key --label me private/owner.enc.json
+python encoder/envelock.py store import-key private/server-001.enc.json
 python encoder/envelock.py store keys        # las etiquetas que usarás abajo
 ```
+
+Un fichero owner no tiene etiqueta propia, de ahí `--label me` (nombra un solo fichero por orden); la
+clave del servidor conserva la suya, `server-001`.
 
 Ahora el almacén es la única copia de una clave que hayas creado dentro: haz una copia de seguridad
 enseguida (P6).
 
 **P2 — Crea el proyecto.** `--recommend` parte de lo que `recommend` (paso 5) considera seguro para tu
-código, exclusiones incluidas (no el modo bytecode, que antes hay que preparar: una nota indica cómo); usa `--uuid` para conservar el UUID de un proyecto que ya distribuiste, o
-créalo a partir de un paquete que ya cifraste con `project import release/server-001/your-app`:
+código, exclusiones incluidas (no el modo bytecode, que antes hay que preparar: una nota indica cómo);
+usa `--uuid` para conservar el UUID de un proyecto que ya distribuiste, o créalo a partir de un
+paquete que ya cifraste con `project import release/server-001/your-app --name "Your app"`:
 
 ```bash
 python encoder/envelock.py project new "Your app" \

@@ -6,7 +6,7 @@
 
 Evitar distribuir PHP en texto legible y elevar el coste de extraerlo. Los ficheros se protegen en reposo y se comprueba su autenticidad antes de descifrarlos. No se pretende crear un entorno de confianza dentro de un servidor totalmente controlado por el adversario. Ninguna protección por software es absoluta — cualquier programa que se ejecute en una máquina controlada por su propietario puede, en última instancia, inspeccionarse o descompilarse; el objetivo aquí es elevar ese coste, no prometer lo imposible.
 
-Esto es un prototipo, sin auditoría independiente. Los tests funcionales no demuestran la ausencia de vulnerabilidades. No debe venderse como equivalente en madurez o resistencia a un encoder comercial.
+Esto es un prototipo sin una auditoría independiente acreditada (las revisiones de [AUDITORIA.md](AUDITORIA.md), incluidas las externas, no son una certificación). Los tests funcionales no demuestran la ausencia de vulnerabilidades. No debe venderse como equivalente en madurez o resistencia a un encoder comercial.
 
 ## Adversarios
 
@@ -68,13 +68,13 @@ Comprometer el fichero de identidad de un servidor afecta a los proyectos cuyas 
 
 ## Custodia y distribución
 
-**Nunca entregues/publiques:** `owner.json`, los descriptores de destinatario (`recipient*.json`), los ficheros de identidad del servidor (`identity*.bin`), el código fuente original, los objetos de compilación, las cachés del encoder, los logs sensibles, los símbolos de depuración ni las copias de seguridad de estos ficheros. El módulo del loader es público (genérico, sin claves).
+**Nunca entregues/publiques:** `owner.json`, los descriptores de destinatario (`recipient*.json`), los ficheros de identidad del servidor (`identity*.bin`), el almacén de claves (`store.sqlite`) y sus copias de seguridad, el código de recuperación de la contraseña maestra, el código fuente original, los objetos de compilación, las cachés del encoder, los logs sensibles, los símbolos de depuración ni las copias de seguridad de estos ficheros. El módulo del loader es público (genérico, sin claves).
 
 **Binarios en este checkout.** `scripts/check_release.py` restringe los ficheros compilados a zonas permitidas y listadas en el manifiesto, y los ficheros de terceros se comprueban además contra su propio manifiesto. En la distribución completa, `prebuilt/` contiene los 21 loaders precompilados (seis `.so` de Linux x86-64, diez `.dll` de Windows x64, cinco `.so` de macOS en Apple silicon, todos compilados, probados y atestados por `.github/workflows/release.yml`), los asistentes de Linux y Windows (el de macOS es un asset atestado de la Release), las distribuciones portables de Python y el paquete de wheels, cada uno listado en `prebuilt/SHA256SUMS`; la distribución solo con código fuente no incluye ninguno. Véase [prebuilt/README.md](PREBUILT.md). Los árboles de código fuente upstream de CPython y de las bibliotecas de Python (con el OpenSSL que incluyen) solo están en `third_party/` de la distribución completa, comprobados contra `third_party/SHA256SUMS`. Instala dependencias de confianza contra `requirements.lock`; esto comprueba los artefactos descargados contra los hashes registrados, pero no autentica el repositorio ni su fichero lock. Los lanzadores opcionales usan `-E -s` si hay un intérprete portable aportado por separado; protege ese intérprete y sus bibliotecas contra modificaciones. Una lista de hashes guardada junto a un binario demuestra coherencia, no origen: verifica la procedencia y la distribución antes de confiar en él.
 
 El fichero de identidad del servidor contiene la clave privada X25519 del destinatario: protégelo con permisos `0600`, el propietario correcto y fuera del document root. Cualquiera que lo lea puede descifrar los paquetes destinados a ese servidor.
 
-Usa una máquina de empaquetado de confianza, disco cifrado, un usuario dedicado, ACL/permisos restrictivos, copias de seguridad cifradas y una CI privada sin rastros de secretos. Los JSON privados se cifran por defecto (scrypt con parámetros fijos y AES-GCM); el modo sin cifrar exige un `--no-encrypt` explícito, imprime un aviso y está pensado solo para material de prueba desechable. Siguen siendo necesarias contraseñas robustas, copias de seguridad y ACL. No pongas claves ni contraseñas en parámetros del shell: los comandos reciben rutas, no valores de claves; `ENVELOCK_PASSWORD_FILE` apunta a un fichero restringido.
+Usa una máquina de empaquetado de confianza, disco cifrado, un usuario dedicado, ACL/permisos restrictivos, copias de seguridad cifradas y una CI privada sin rastros de secretos. Los JSON privados se cifran por defecto (scrypt con parámetros fijos y AES-GCM); el modo sin cifrar exige un `--no-encrypt` explícito, imprime un aviso y está pensado solo para material de prueba desechable. Siguen siendo necesarias contraseñas robustas, copias de seguridad y ACL. No pongas claves ni contraseñas en parámetros del shell: los comandos reciben rutas, no valores de claves; `ENVELOCK_PASSWORD_FILE` (y, para el almacén, `ENVELOCK_MASTER_PASSWORD_FILE`, `ENVELOCK_NEW_MASTER_PASSWORD_FILE`, `ENVELOCK_BACKUP_PASSWORD_FILE` y `ENVELOCK_RECOVERY_CODE_FILE`) apuntan a ficheros restringidos.
 
 Para producir binarios, compila sin `-g` y aplica las prácticas de endurecimiento (hardening) y de firma de código de cada plataforma tras validarlas. Eliminar los símbolos aumenta modestamente la dificultad, no constituye una barrera criptográfica. Mantén actualizados OpenSSL/PHP y las dependencias y revisa las licencias al redistribuir bibliotecas.
 
@@ -112,7 +112,7 @@ recuperar un hook `zend_compile_file`, un motor modificado o un lector de memori
 verificada antes del descifrado es la frontera de confianza, pero el deserializador aun así **trata
 una imagen firmada como hostil** (defensa en profundidad): cada comprobación falla en cerrado — los
 destinos de las ramas y los saltos deben caer en una opline real del mismo op_array, los nombres de
-interfaces y traits no pueden ser NULL, y en PHP 8.5 se rechazan los zvals `IS_PTR` sueltos — además
+interfaces y traits no pueden ser NULL, y en PHP 8.5 y 8.6 se rechazan los zvals `IS_PTR` sueltos — además
 del endurecimiento anterior, guiado por fuzzing, del mapa de propiedad y del rechazo de solapamientos (véase FORMATO.md). Verificado en PHP 8.4: un paquete construido así ejecuta una aplicación de prueba con una salida
 idéntica a la de las fuentes en claro, y ningún texto PHP — ni la sintaxis ni los identificadores
 propios del programa — aparece en ninguna parte del paquete. Los identificadores siguen existiendo
@@ -159,11 +159,12 @@ protegido en modo código fuente, 174 µs/fichero en modo bytecode — **a la pa
 está dentro del ruido entre ejecuciones. El coste por fichero lo domina el contenedor (desenvolver,
 descifrar, verificar), no la compilación, así que la ganancia en el motor por no compilar (94.5 µs
 para cargar una imagen frente a 534.4 µs para compilar un código fuente de 5.7 KiB, medido dentro del
-proceso) no se nota con este tamaño de fichero. El bench arranca un proceso nuevo en cada ejecución,
-así que mide la ruta en frío; la ruta en caliente no puede medirse en absoluto dentro de un proceso,
-porque PHP se niega a declarar dos veces la misma función y, por tanto, un mismo worker no puede
-cargar un paquete dos veces. El bytecode no es más lento que lo que sustituye, que es el listón que
-fija este proyecto, y la ganancia que debe aportar espera a la caché descrita arriba.
+proceso) no se nota con este tamaño de fichero. El bench mide también peticiones en caliente
+(`php-cgi -T`, un proceso que atiende muchas peticiones): con el loader publicado de la 1.2.0, PHP 8.4 y
+300 ficheros de unos 19 KB, el bytecode tardó 234.1 µs/fichero frente a 282.7 con un paquete cifrado por
+defecto (mejor de 9 rondas; en una CPU sin instrucciones SHA la primera petición de cada worker es más
+lenta, `docs/RENDIMIENTO.md`). En caliente, el bytecode no es más lento que lo que sustituye, que es el
+listón que fija este proyecto; una caché de imágenes por worker (arriba) añadiría más.
 
 **Memoria secreta para las claves privadas (`envelock.secret_memory`, objetivo O2).** La clave
 privada de la identidad es lo único del proceso que descifra todo lo destinado a esta instalación,
@@ -205,6 +206,6 @@ Dicho claramente, porque una garantía que no se puede comprobar no vale nada:
   de memoria secreta cuando desaparecen el último mapeo y el último descriptor, y nada más puede
   leerlas antes de eso.
 
-Auditoría criptográfica y de C/Zend; fuzzing con ASan/UBSan y un corpus firmado malformado; revisión de los ciclos de vida en errores fatales; tests multihilo/ZTS; SAPI FPM/Apache; estrés y rendimiento; matriz nativa Windows/macOS; compatibilidad con extensiones que interceptan la compilación; estrategia de actualización y firma de binarios; gestión/rotación de secretos y recuperación tras compromisos.
+Auditoría criptográfica y de C/Zend; fuzzing con ASan/UBSan y un corpus firmado malformado; revisión de los ciclos de vida en errores fatales; tests multihilo/ZTS; SAPI FPM/Apache; estrés y rendimiento; pruebas en hardware macOS real fuera de la CI; compatibilidad con extensiones que interceptan la compilación; estrategia de actualización y firma de binarios; gestión/rotación de secretos y recuperación tras compromisos.
 
 Si una parte debe permanecer secreta incluso frente al propietario del servidor, no debe ejecutarse como PHP descifrado bajo su control. Este requisito no puede lograrse añadiendo más capas de AES al mismo loader offline.

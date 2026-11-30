@@ -25,6 +25,6 @@ No uses identidades de producción en los tests. `scripts/demo_material.py` gene
 - No trates la ofuscación, el anti-debug ni los permisos como una garantía frente a root.
 - Ejecuta la matriz de PHP 8.2–8.6 y los sistemas afectados. Declara cualquier objetivo pendiente.
 - Revisa los artefactos, no solo los tests: evita código fuente, cabeceras, PDB, contraseñas y logs privados.
-- Actualiza el manual, el registro de cambios, los resultados y el modelo de amenazas.
+- Actualiza el manual, el registro de cambios, los resultados y el modelo de amenazas, en inglés y en sus versiones en español (`README.es.md`, `docs/es/`).
 
 No incluyas claves reales ni código fuente comercial en issues, pull requests o ejemplos. Para vulnerabilidades, usa el canal privado descrito en `SECURITY.md`.

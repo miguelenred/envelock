@@ -2,7 +2,7 @@
 
 **English** · [Español](docs/es/CHANGELOG.md)
 
-## 1.2.0 — 2026-11-29 (PHP 8.6, projects and keys in a store, faster protected files, internal audit)
+## 1.2.0 — 2026-11-30 (PHP 8.6, projects and keys in a store, faster protected files, internal audit)
 
 **PHP 8.6.** Supported, including bytecode mode: a new `extension/opcache/php86` layer is php85's
 hardened deserializer plus exactly what OPcache changed from 8.5 to 8.6 (a three-way merge of the
@@ -46,10 +46,17 @@ of 1.1.x work unchanged.
   request, for bytes that were never secret: the plaintext lives only in its own buffer).
 - The runtime manifest check reuses one path buffer and seeds the fast-path digests once per worker
   instead of on every request (they now live in their own table).
-- Measured (PHP 8.4, warm `php-cgi` requests, 150 files of about 20 KB, a Core i3-9100 without SHA
-  instructions, min of 5 alternated rounds): bytecode 295.9 → 234.7 µs/file (−21 %, now 13 % faster
-  than the same code unencrypted without OPcache), source 330.2 → 312.1 (−5.5 %; the encryption
-  overhead −29 %), default pack with the runtime manifest 340.1 → 329.2 (−3 %).
+- Measured on the published loaders (Linux, PHP 8.4.27, warm `php-cgi` requests, 300 files of about
+  19 KB, `pack`'s defaults, a Core i3-9100 without SHA instructions, best of 9 alternated rounds):
+  encrypted 329.4 → 282.7 µs/file (−14 %; what encryption adds to a file over plain PHP without
+  OPcache fell from 61 to 14 µs), bytecode mode 309.0 → 234.1 (−24 %, now 13 % faster than the same
+  code unencrypted without OPcache). In a real Laravel 13 application, encrypting its own code costs
+  2–4 % per page in both versions; the difference between the versions is within this machine's noise.
+- Known cost, CPUs without SHA instructions: in bytecode mode the first request each worker serves is
+  about 130 µs per file slower, because a file the worker has not seen yet is hashed twice there
+  (BLAKE2b for the cache, SHA-256 for the runtime manifest). The warm saving pays it back within a few
+  requests; `envelock.cache_digest=sha256` removes it at the cost of that saving
+  (`docs/RENDIMIENTO.md`).
 - `scripts/bench.py` also measures warm requests (`php-cgi -T`), the runtime manifest and peak memory.
 - Outdated comments corrected: the test-only `envelock_bc_run()` (the deserializer DOES validate
   offsets; that entry stays test-only because it runs an image without the signature check), and the
@@ -59,6 +66,10 @@ of 1.1.x work unchanged.
 - `store …` and `project …` commands, and two new tabs in the assistant (Projects, Store). A project
   keeps its UUID, folders, signing and server keys, every pack option and its release history;
   `project pack` packs exactly what `pack` with the same flags does.
+- The assistant asks for the master password when it starts (or the recovery code; *Not now* opens it
+  without the store). Unattended runs read the passwords and the recovery code from
+  `ENVELOCK_MASTER_PASSWORD_FILE`, `ENVELOCK_NEW_MASTER_PASSWORD_FILE`, `ENVELOCK_BACKUP_PASSWORD_FILE`
+  and `ENVELOCK_RECOVERY_CODE_FILE`, like `ENVELOCK_PASSWORD_FILE` for key files.
 - Key files made before (owner, recipient, `.pub.json`, developer descriptor; encrypted or not) import
   into the store, and a package packed before becomes a project with its UUID and recorded options
   (`project import`). Keys export back to the same JSON files, a private key always encrypted.
@@ -129,8 +140,8 @@ and assistant, and the build and container supply chain. Fixed, each with a regr
 
 **Packagist name.** The loader's Composer/PIE package is now `miguelenred/envelock`, named like the
 GitHub repository: `pie install miguelenred/envelock`. Packagist cannot rename a package, so
-`envelock/loader` (1.0.0–1.1.2) is marked abandoned with `miguelenred/envelock` as its replacement and
-gets no further versions. The extension itself (`envelock`), its binaries and the Release asset names
+`envelock/loader` (1.0.0–1.1.2) is the retired old name, replaced by `miguelenred/envelock`. The
+extension itself (`envelock`), its binaries and the Release asset names
 are unchanged.
 
 **Documentation.** New [docs/TECHNICAL.md](docs/TECHNICAL.md): a condensed technical overview of how

@@ -89,6 +89,9 @@ El ciclo de vida típico (todo el detalle en [MANUAL.md §6-7](MANUAL.md#6-crear
 4. `pack`: cifra y firma un árbol de código fuente para uno o más destinatarios en una carpeta de salida nueva.
 5. `export-identity` / `server-install`: construye el fichero de identidad secreto por servidor para el cliente.
 
+Con el almacén, `store add-owner` / `store add-recipient`, `project new` y `project pack` hacen los
+pasos 1–4 con las claves y opciones guardadas ([MANUAL.md](MANUAL.md) §7.1).
+
 Las configuraciones privadas (`*.enc.json`) están **cifradas en reposo por defecto** con una
 contraseña, mediante scrypt (`N=131072, r=8, p=1`) + AES-256-GCM; `--no-encrypt` existe solo para
 material de prueba desechable y muestra una advertencia.
@@ -109,6 +112,7 @@ puede moverse.
   PHP para ese fichero y no queda código fuente descifrado en el proceso. Está ligada a la
   **compilación** exacta de PHP y a la **ruta de despliegue** (`--deploy-root`): ambas se exigen y,
   si no se cumplen, falla en cerrado (fail-closed). Es incompatible con la bóveda de literales.
+  Necesita un loader NTS: los loaders thread-safe (ZTS/TS) solo ejecutan paquetes de código fuente.
 - **Bóveda de literales (`--vault-strings`, objetivo O7).** Los literales de cadena de tiempo de
   ejecución se sacan del código compilado a una tabla por fichero que el loader resuelve bajo
   demanda (`\__envelock_lit(idx)`); desde O7, esa tabla está **cifrada en reposo** dentro del
@@ -118,8 +122,9 @@ Transformaciones opcionales del código fuente (todas necesitan la CLI de PHP 8,
 activarlas de forma explícita y las arriesgadas indican **prueba el paquete**): `--strip-comments`,
 `--compact`, `--encode-strings`, `--obfuscate` (variables locales) y las pasadas de nombres/flujo de
 mayor riesgo. Políticas a nivel de contenedor que puede llevar un paquete: `--include-protection`,
-`--no-prepend`, `--no-ffi`, `--sealed`, un `--manifest` / `--enforce-manifest` firmado y aplicado en
-tiempo de ejecución, y un `--serial` que se compara con el mínimo de rollback del servidor. Consulta
+`--no-prepend`, `--no-ffi`, `--sealed`, un manifiesto firmado para `verify` (`--manifest`), el
+manifiesto firmado de tiempo de ejecución (se escribe por defecto; `--no-manifest` lo desactiva), y un
+`--serial` que se compara con el mínimo de rollback del servidor. Consulta
 [MANUAL.md §7 y §14](MANUAL.md#7-crear-y-cifrar-proyectos).
 
 ## 5. El contenedor (ENVLK02 v2)
@@ -192,13 +197,15 @@ procesos, permisos de ficheros); no lo sustituye. El modelo de amenazas completo
 ## 8. Notas de rendimiento
 
 Las cachés por worker (firmas verificadas, paquetes desenvueltos, claves derivadas) hacen que el
-coste asimétrico (Ed25519 + KEM X25519 + AES-GCM) se pague una vez por worker, no por petición. Para
-paquetes con `--enforce-manifest` en un host con un solo desarrollador, `envelock.manifest_fastpath`
-(activado por defecto) permite que el único manifiesto firmado del paquete sustituya a la
-verificación de firma de cada fichero en su primera carga (primera petición ~5 veces más rápida), y
-falla en cerrado. La seguridad prevalece sobre la velocidad: una SAPI con workers residentes es la
-más rápida, pero mantiene residente el programa descifrado. Las cifras medidas y los compromisos
-están en [RENDIMIENTO.md](RENDIMIENTO.md).
+coste asimétrico (Ed25519 + KEM X25519 + AES-GCM) se pague una vez por worker, no por petición. El
+digest que indexa la caché por worker de ficheros verificados es SHA-256 en las CPU con instrucciones
+SHA y BLAKE2b en las demás; `envelock.cache_digest` (`auto`, `sha256`, `blake2b`) fuerza uno. Para
+paquetes con el manifiesto de tiempo de ejecución (el valor por defecto) en un host con un solo
+desarrollador, `envelock.manifest_fastpath` (activado por defecto) permite que el único manifiesto
+firmado del paquete sustituya a la verificación de firma de cada fichero en su primera carga
+(primera petición ~5 veces más rápida), y falla en cerrado. La seguridad prevalece sobre la
+velocidad: una SAPI con workers residentes es la más rápida, pero mantiene residente el programa
+descifrado. Las cifras medidas y los compromisos están en [RENDIMIENTO.md](RENDIMIENTO.md).
 
 ## 9. Por dónde seguir
 
@@ -209,6 +216,8 @@ están en [RENDIMIENTO.md](RENDIMIENTO.md).
 | Formato binario y criptografía (bytes exactos) | [FORMATO.md](FORMATO.md) |
 | Modelo de seguridad, modelo de amenazas y límites | [SEGURIDAD.md](SEGURIDAD.md) |
 | Requisitos del servidor, php.ini, hosting | [HOSTING.md](HOSTING.md) |
+| Desplegar con Docker (imágenes listas para usar) | [DOCKER.md](DOCKER.md) |
+| El asistente gráfico, pestaña a pestaña | [ASSISTANT.md](ASSISTANT.md) |
 | Compilar loaders, bibliotecas y el asistente | [BUILDING.md](BUILDING.md) · [PLATAFORMAS.md](PLATAFORMAS.md) |
 | Rendimiento y compromisos de despliegue | [RENDIMIENTO.md](RENDIMIENTO.md) |
 | Revisiones, hallazgos y correcciones | [AUDITORIA.md](AUDITORIA.md) |

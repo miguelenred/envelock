@@ -80,7 +80,7 @@ de emisión (p. ej. `php -d memory_limit=2G`).
 
 El loader lee su fichero de identidad (las claves privadas del servidor) una vez, al arrancar, desde
 `envelock.identity`. Propiedad del usuario que arranca PHP, modo `0600` (root para PHP-FPM/Apache).
-Consulta `docs/MANUAL.md` §13 y el comando `server-install`.
+Consulta `docs/MANUAL.md` §6 (`export-identity`, `server-install`) y §10–12.
 
 ## 6. Código que lee su propio código fuente en tiempo de ejecución
 
@@ -163,9 +163,10 @@ byte a la referencia en claro. Dos puntos específicos de Drupal:
   `sites/default` en claro.
 
 Drupal declara los plugins con atributos de PHP 8 y carga las clases automáticamente mediante
-Composer PSR-4, así que no tiene el problema de las anotaciones que tokenizan el código fuente;
-`include_protection` se queda desactivado para que el PHP en claro generado en tiempo de ejecución
-(Twig compilado, el contenedor) se cargue con normalidad. Consulta la pasada 25 de `docs/AUDITORIA.md`.
+Composer PSR-4, así que no tiene el problema de las anotaciones que tokenizan el código fuente.
+`--include-protection` puede quedarse activado: solo rechaza que un fichero en claro incluya uno
+protegido, no que el código protegido incluya el PHP en claro que genera Drupal (Twig compilado, el
+contenedor). Consulta la pasada 25 de `docs/AUDITORIA.md`.
 
 ## Magento 2.4 (medido: el núcleo completo, tres perfiles)
 
@@ -372,7 +373,7 @@ autointrospección que rompen los flags agresivos.
 
 | Opción | Qué te aporta | Coste / riesgo | Úsala cuando | Evítala cuando |
 |---|---|---|---|---|
-| **`--bytecode`** | Distribuye op_arrays compilados, no texto fuente: el código fuente nunca llega a `zend_compile_file`, así que no hay código fuente descifrado en memoria que volcar. La mayor ganancia anti-root por sí sola. | ~9 µs/fichero más lento que el código fuente (no más rápido — su valor es la protección, no la velocidad); la imagen está ligada a la compilación exacta de PHP y a la ruta de despliegue (`--deploy-root`); incompatible con `--vault-strings`; en un servidor que confía en más de un desarrollador se rechaza salvo que `envelock.allow_bytecode=1` (el valor por defecto `"auto"` solo permite bytecode en servidores con un único desarrollador; C-16). | Quieres la máxima confidencialidad y controlas la versión de PHP del servidor. | La compilación/versión de PHP del servidor no es fija, o no puedes compilar en la ruta de despliegue. |
+| **`--bytecode`** | Distribuye op_arrays compilados, no texto fuente: el código fuente nunca llega a `zend_compile_file`, así que no hay código fuente descifrado en memoria que volcar. La mayor ganancia anti-root por sí sola. | Ya no es más lento en caliente: medido con el loader publicado de la 1.2.0, 234.1 µs/fichero frente a 282.7 con un paquete cifrado por defecto (PHP 8.4, ficheros de 19 KB); en una CPU sin instrucciones SHA la primera petición de cada worker es más lenta (`docs/RENDIMIENTO.md`) — elígelo por la protección, no por la velocidad; la imagen está ligada a la compilación exacta de PHP y a la ruta de despliegue (`--deploy-root`); incompatible con `--vault-strings`; en un servidor que confía en más de un desarrollador se rechaza salvo que `envelock.allow_bytecode=1` (el valor por defecto `"auto"` solo permite bytecode en servidores con un único desarrollador; C-16). | Quieres la máxima confidencialidad y controlas la versión de PHP del servidor. | La compilación/versión de PHP del servidor no es fija, o no puedes compilar en la ruta de despliegue. |
 | **`--include-protection`** | Un fichero protegido se niega a ejecutarse si un fichero *en claro* intenta incluirlo — impide que un script cargador plantado traiga tu código a un ámbito legible. | Prácticamente ninguno en los cuatro CMS (compatible según lo medido). Depende del orden: todos los puntos de entrada deben estar protegidos. `pack` solo cifra ficheros con extensión PHP, así que un script de consola sin ella (`artisan`, `bin/console`) se queda en claro y sus comandos se rechazan (medido en Laravel: `php artisan route:list` → "it can only be loaded by its own application"); `recommend` la desactiva en esos proyectos. | Todos los puntos de entrada (web y consola) están protegidos. | La aplicación tiene puntos de entrada de consola sin extensión `.php`. |
 | **`--no-ffi`** | Falla en cerrado si FFI o `dl()` son alcanzables, para que el código del propio proceso no pueda cargar un shim de C para leer memoria descifrada. | Ninguno en los CMS, **pero exige un requisito en php.ini**: `enable_dl = Off` (el valor por defecto interno de PHP es On; las plantillas `php.ini-production`/`-development` lo ponen en Off) y FFI sin armar (`ffi.enable = 0` o sin extensión ffi; el `preload` por defecto de FFI lo arma en la CLI, y Debian/Ubuntu cargan FFI). Si no, todos los ficheros protegidos se niegan a cargarse (medido: 0 de 10 rutas de Laravel). | La aplicación no necesita ni FFI ni `dl()` (la mayoría no) y controlas el php.ini del servidor. | La aplicación usa FFI/`dl()` legítimamente, o el php.ini del servidor no lo configuras tú. |
 | **`--no-prepend`** | Rechaza `auto_prepend_file`/`auto_append_file`, un punto de inyección clásico. | Ninguno medido; requiere que ambas directivas estén vacías en el servidor. | Casi siempre. | El despliegue depende de un bootstrap con auto-prepend (algunos agentes de seguridad/monitorización de hostings usan uno). |

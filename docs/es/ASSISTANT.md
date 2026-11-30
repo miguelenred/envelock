@@ -66,7 +66,7 @@ olvidó); *Ahora no* abre el resto del asistente sin el almacén.
 | Proyectos → *Nuevo proyecto* | `envelock.py project new NAME` |
 | Proyectos → *Importar desde un paquete…* | `envelock.py project import <package folder>` (conserva su UUID y las opciones registradas) |
 | Proyectos → *Guardar* | `envelock.py project set NAME --source … --output … --owner-key … --recipient-key … <options>` |
-| Proyectos → *Opciones recomendadas* | `envelock.py recommend --source <folder>` (se aplican a las casillas; revisa y Guarda) |
+| Proyectos → *Opciones recomendadas* | `envelock.py recommend --source <folder>` (se aplican a las casillas, salvo el modo bytecode; revisa y Guarda) |
 | Proyectos → *Cifrar ahora* | `envelock.py project pack NAME` |
 | Almacén → *Nueva clave de firma* / *Nueva clave de servidor* | `envelock.py store add-owner --label L` / `store add-recipient --label L` |
 | Almacén → *Importar fichero de clave…* | `envelock.py store import-key FILE...` (owner, recipient, `.pub.json`, desarrollador; cifrados o no) |
@@ -94,14 +94,17 @@ guardado, para que cada versión siguiente sea un clic:
    salida*, su *Clave de firma* y una o varias *Claves de servidor*.
 3. **Opciones recomendadas**: las casillas y las exclusiones toman lo que `recommend` considera seguro
    para esa carpeta (las opciones que el editor no tiene como casilla, como la ofuscación de nombres o el
-   aplanado, se muestran bajo las casillas, con *Quitar estas*). Revísalas y pulsa **Guardar**.
+   aplanado, se muestran bajo las casillas, con *Quitar estas*). Revísalas y pulsa **Guardar**. El modo
+   bytecode nunca se activa aquí, aunque `recommend` lo sugiera: necesita una ruta de despliegue y un PHP
+   igual al del servidor que solo puedes preparar tú (línea de comandos).
 4. **Cifrar ahora**: el asistente comprueba PHP cuando una opción lo necesita (y en Windows ofrece
    descargarlo), pide la contraseña de la clave de firma si tiene, cifra y anota la versión en el proyecto
    (*Última versión*, bajo el editor). La carpeta de salida tiene que ser nueva o estar vacía: para la
    versión siguiente elige otra (por ejemplo `…-1.1`) y vuelve a pulsar *Cifrar ahora*.
 5. **Identidad del servidor**: en la pestaña *Almacén*, **Exportar clave (cifrada)…** la clave del
-   servidor y **Exportar clave pública…** tu clave de firma (se guarda como `me.developer.json`); después
-   crea con ellas el fichero de identidad en la pestaña *Identidad del servidor*, como en el apartado 5.
+   servidor y tu clave de firma; después crea con las dos el fichero de identidad en la pestaña
+   *Identidad del servidor*, como en el apartado 5. (**Exportar clave pública…** de la clave de firma da
+   `me.developer.json`, para *Añadir/actualizar desarrollador de confianza* y la pestaña *Verificar*.)
 6. **Protege y haz copias**: **Activar contraseña maestra** (el código de recuperación se muestra una vez,
    después de comprobar las contraseñas de las claves) y **Crear copia de seguridad…** en otro disco u
    otro equipo. **Restaurar copia de seguridad…** recupera una copia.
@@ -163,7 +166,8 @@ python encoder/envelock.py pack --owner owner.enc.json --recipient servidor1.pub
 
 La línea de comandos también tiene `--php-ext .module` (extensiones de PHP adicionales), `--serial <n>`, y
 las transformaciones avanzadas que el asistente omite a propósito (`--obfuscate-names`, `--virtualize`,
-`--bytecode`), que `recommend` nunca activa por su cuenta. Despliega la carpeta de salida; deja `vendor/` fuera del cifrado y
+`--bytecode`); `recommend` nunca sugiere las dos primeras, y pone `--bytecode` en *Activar, pero
+comprobar antes*. Despliega la carpeta de salida; deja `vendor/` fuera del cifrado y
 despliégalo aparte ([MANUAL](MANUAL.md) §14). Con `vendor/` fuera, mantén **Protección de includes**
 desactivada: un manejador de errores o de apagado registrado desde `vendor/` se rechazaría al cargar una de
 tus clases protegidas ([MANUAL](MANUAL.md) §14, `--include-protection`). Si el `vendor/` de Composer sí

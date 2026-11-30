@@ -12,7 +12,7 @@ In v2 the content key is **wrapped per recipient** with asymmetric cryptography:
 fixed PHP stub | 70-byte header | relative path | recipient table (N×124) | ciphertext | GCM tag 16 | Ed25519 signature 64
 ```
 
-The stub Envelock 1.1 writes, terminated with LF, is:
+The stub Envelock 1.1 and later write (1.2.0 included), terminated with LF, is:
 
 ```php
 <?php /* Envelock 1.1 */ http_response_code(500);exit(1);__halt_compiler();
@@ -32,7 +32,7 @@ The header begins immediately after the stub's LF. All subsequent offsets are re
 |---:|---:|---|
 | 0 | 8 | Magic `ENVLK02` followed by NUL |
 | 8 | 1 | Format version (2) |
-| 9 | 1 | Flags (opt-in, per package): bit 0 = include protection, bit 1 = refuse `auto_prepend_file`/`auto_append_file`, bit 2 = refuse while FFI/`dl()` is reachable, bit 3 = sealed tree (refuse plain PHP under it and `eval()`), bit 4 = enforce the signed binary manifest at runtime, bit 5 = string-literal vault (the plaintext carries a literal-table prefix, see below), bit 6 = bytecode (the plaintext is a serialized `zend_op_array`, not source, see below), bit 7 = encrypted string-literal vault (objective O7: the literal table is encrypted at rest inside the plaintext; `--vault-strings` sets bits 5 and 7 together and the loader then uses the encrypted table, see below). Known bits = 0..7 (`0xFF`); any other bit set is refused |
+| 9 | 1 | Flags (per package; opt-in except bit 4, which `pack` sets by default unless `--no-manifest`): bit 0 = include protection, bit 1 = refuse `auto_prepend_file`/`auto_append_file`, bit 2 = refuse while FFI/`dl()` is reachable, bit 3 = sealed tree (refuse plain PHP under it and `eval()`), bit 4 = enforce the signed binary manifest at runtime, bit 5 = string-literal vault (the plaintext carries a literal-table prefix, see below), bit 6 = bytecode (the plaintext is a serialized `zend_op_array`, not source, see below), bit 7 = encrypted string-literal vault (objective O7: the literal table is encrypted at rest inside the plaintext; `--vault-strings` sets bits 5 and 7 together and the loader then uses the encrypted table, see below). Known bits = 0..7 (`0xFF`); any other bit set is refused |
 | 10 | 2 | Length of the relative path, uint16 big-endian (1..1024) |
 | 12 | 16 | Project UUID |
 | 28 | 16 | Release UUID |
@@ -175,3 +175,5 @@ ciphertext = AES-256-GCM(key, nonce, original private JSON UTF-8, AAD)
 ```
 
 The KDF parameters are validated against that fixed identifier: arbitrary costs supplied by the file are not accepted. Configurations are read with a 64 KiB limit and integrity is checked before validating their internal schema. The password is not stored in that JSON.
+
+The per-user store (`store.sqlite`, 1.2.0) and its backups are also encoder-side only and never reach the client; their encryption is summarised in [TECHNICAL.md](TECHNICAL.md) §3 and [MANUAL.md](MANUAL.md) §7.1.

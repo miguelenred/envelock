@@ -18,7 +18,7 @@ yourself: [docs/BUILDING.md](../docs/BUILDING.md).
 > built here from the same commit, on 2026-11-29. The dated descriptions below document the methods;
 > `TEST-STATUS.md` holds the build records and `SHA256SUMS` the per-file hashes.
 
-Every file is listed in [`SHA256SUMS`](SHA256SUMS). Check it before use:
+Every file is listed in `SHA256SUMS` (complete distribution only). Check it before use:
 
 ```bash
 cd prebuilt && sha256sum -c SHA256SUMS                    # Linux

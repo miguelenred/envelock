@@ -12,7 +12,7 @@ En v2, la clave de contenido se **envuelve por destinatario** con criptografía 
 fixed PHP stub | 70-byte header | relative path | recipient table (N×124) | ciphertext | GCM tag 16 | Ed25519 signature 64
 ```
 
-El stub que escribe Envelock 1.1, terminado en LF, es:
+El stub que escribe Envelock desde la 1.1 (también la 1.2.0), terminado en LF, es:
 
 ```php
 <?php /* Envelock 1.1 */ http_response_code(500);exit(1);__halt_compiler();
@@ -32,7 +32,7 @@ La cabecera empieza inmediatamente después del LF del stub. Todos los offsets s
 |---:|---:|---|
 | 0 | 8 | Magic `ENVLK02` seguido de NUL |
 | 8 | 1 | Versión del formato (2) |
-| 9 | 1 | Flags (opt-in, por paquete): bit 0 = protección de inclusión, bit 1 = rechazar `auto_prepend_file`/`auto_append_file`, bit 2 = rechazar mientras FFI/`dl()` sea accesible, bit 3 = árbol sellado (rechazar el PHP en claro bajo él y `eval()`), bit 4 = aplicar en tiempo de ejecución el manifiesto binario firmado, bit 5 = bóveda de literales de cadena (el texto en claro lleva un prefijo con la tabla de literales, véase más abajo), bit 6 = bytecode (el texto en claro es un `zend_op_array` serializado, no código fuente, véase más abajo), bit 7 = bóveda de literales de cadena cifrada (objetivo O7: la tabla de literales está cifrada en reposo dentro del texto en claro; `--vault-strings` activa los bits 5 y 7 a la vez y el loader usa entonces la tabla cifrada, véase más abajo). Bits conocidos = 0..7 (`0xFF`); se rechaza cualquier otro bit activado |
+| 9 | 1 | Flags (por paquete; opcionales salvo el bit 4, que `pack` activa por defecto salvo con `--no-manifest`): bit 0 = protección de inclusión, bit 1 = rechazar `auto_prepend_file`/`auto_append_file`, bit 2 = rechazar mientras FFI/`dl()` sea accesible, bit 3 = árbol sellado (rechazar el PHP en claro bajo él y `eval()`), bit 4 = aplicar en tiempo de ejecución el manifiesto binario firmado, bit 5 = bóveda de literales de cadena (el texto en claro lleva un prefijo con la tabla de literales, véase más abajo), bit 6 = bytecode (el texto en claro es un `zend_op_array` serializado, no código fuente, véase más abajo), bit 7 = bóveda de literales de cadena cifrada (objetivo O7: la tabla de literales está cifrada en reposo dentro del texto en claro; `--vault-strings` activa los bits 5 y 7 a la vez y el loader usa entonces la tabla cifrada, véase más abajo). Bits conocidos = 0..7 (`0xFF`); se rechaza cualquier otro bit activado |
 | 10 | 2 | Longitud de la ruta relativa, uint16 big-endian (1..1024) |
 | 12 | 16 | UUID del proyecto |
 | 28 | 16 | UUID de la release |
@@ -175,3 +175,5 @@ ciphertext = AES-256-GCM(key, nonce, original private JSON UTF-8, AAD)
 ```
 
 Los parámetros de la KDF se validan contra ese identificador fijo: no se aceptan costes arbitrarios proporcionados por el fichero. Las configuraciones se leen con un límite de 64 KiB y se comprueba la integridad antes de validar su esquema interno. La contraseña no se guarda en ese JSON.
+
+El almacén por usuario (`store.sqlite`, 1.2.0) y sus copias de seguridad también son solo del lado del encoder y nunca llegan al cliente; su cifrado se resume en [TECHNICAL.md](TECHNICAL.md) §3 y [MANUAL.md](MANUAL.md) §7.1.

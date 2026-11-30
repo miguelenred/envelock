@@ -142,16 +142,20 @@ fichero `0400`), y apunta PHP a la copia. La carpeta se crea dentro de:
 - Otra ruta para el secreto: `ENVELOCK_IDENTITY_SECRET` (el contenedor se detiene si ese fichero no
   existe). Un fichero que ya tengas colocado correctamente (un fichero normal cuyo dueño es el usuario
   del contenedor, con modo `0600` o más estricto): `ENVELOCK_IDENTITY_PATH`, que se usa tal cual.
-- En estas imágenes OPcache no está activo para la línea de comandos, así que no estorba. Para un
-  servidor web con OPcache, configúralo como en [HOSTING.md](HOSTING.md) §3.3.
+- En estas imágenes OPcache no guarda en caché los scripts de línea de comandos `php`
+  (`opcache.enable_cli=0`). Pero PHP 8.5 y 8.6 siempre cargan OPcache, y el servidor integrado
+  (`php -S`) no es la línea de comandos: en las imágenes `-php8.5` y `-php8.6` arráncalo con
+  `php -d opcache.enable=0 -S …`. Para un servidor web con OPcache, configúralo como en
+  [HOSTING.md](HOSTING.md) §3.3.
 
 ## 6. Tu propia imagen (PHP-FPM, Apache)
 
 La imagen del proyecto es una imagen CLI. Para producción detrás de un servidor web, crea tu propia
 imagen sobre la oficial `php:8.x-fpm` o `php:8.x-apache` y añade allí el loader, con PIE o con el loader
-precompilado de la versión: [HOSTING.md](HOSTING.md) §4.2 tiene los dos Dockerfiles. El fichero de
-identidad entra igual (un secreto; dueño root, modo `0600`, porque el proceso maestro de FPM y Apache
-arrancan como root).
+precompilado de la versión: [HOSTING.md](HOSTING.md) §4.2 tiene los dos Dockerfiles (desde PHP 8.6
+las etiquetas oficiales `fpm` y `apache` son thread-safe, así que el loader precompilado no
+thread-safe no encaja en ellas: consulta ese mismo apartado). El fichero de identidad entra igual (un
+secreto; dueño root, modo `0600`, porque el proceso maestro de FPM y Apache arrancan como root).
 
 ## 7. Comprobar la imagen
 
@@ -162,6 +166,8 @@ de humo antes de publicarse; y la propia imagen lleva una atestación de procede
 
 ```bash
 gh attestation verify oci://ghcr.io/miguelenred/envelock:1.2.0-php8.4 --repo miguelenred/envelock \
-  --signer-workflow miguelenred/envelock/.github/workflows/docker.yml \
-  --source-ref refs/tags/1.2.0 --deny-self-hosted-runners
+  --signer-workflow miguelenred/envelock/.github/workflows/docker.yml --deny-self-hosted-runners
 ```
+
+Las imágenes de la 1.2.0 las compiló una ejecución manual de `docker.yml` desde `main`, con el código
+del tag 1.2.0, así que su atestación indica `refs/heads/main`: no añadas `--source-ref`.

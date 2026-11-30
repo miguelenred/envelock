@@ -25,6 +25,6 @@ Do not use production identities in tests. `scripts/demo_material.py` generates 
 - Do not treat obfuscation, anti-debug or permissions as a guarantee against root.
 - Run the PHP 8.2–8.6 matrix and the affected systems. Declare any pending target.
 - Review artifacts, not just tests: avoid source, headers, PDBs, passwords and private logs.
-- Update the manual, changelog, results and threat model.
+- Update the manual, changelog, results and threat model, in English and in their Spanish versions (`README.es.md`, `docs/es/`).
 
 Do not include real keys or commercial sources in issues, pull requests or examples. For vulnerabilities use the private channel described in `SECURITY.md`.

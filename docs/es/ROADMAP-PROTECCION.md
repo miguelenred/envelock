@@ -30,8 +30,9 @@ símbolos locales/privados, ofuscación de flujo conservadora, la bóveda de lit
 (`--vault-strings`), protección de includes, `--no-prepend`, `--no-ffi`, modo sellado (`--sealed`) y
 un manifiesto firmado que se exige en el despliegue (`verify`) y en tiempo de ejecución
 (`--enforce-manifest`). Se reprodujeron y corrigieron tres auditorías externas (consulta
-`docs/AUDITORIA.md`). Todas las capacidades son opcionales y están desactivadas por defecto; un
-paquete de código fuente de la 1.0 sigue funcionando con la 2.0.
+`docs/AUDITORIA.md`). Todas las capacidades son opcionales y están desactivadas por defecto, salvo el
+manifiesto firmado de tiempo de ejecución, que `pack` escribe por defecto (`--no-manifest` lo
+desactiva); un paquete de código fuente de la 1.0 sigue funcionando con la 2.0.
 
 ## 2.0 — arquitectura anti-root (en desarrollo)
 
@@ -75,13 +76,14 @@ Objetivos y estado actual:
 
 ## Trabajo pendiente para cerrar la 2.0
 
-- La combinación AST→bytecode en 8.2/8.5 y el arranque y comparación reales de Laravel/Symfony
+- La combinación AST→bytecode en 8.2/8.5/8.6 y el arranque y comparación reales de Laravel/Symfony
   (O11): se ejecutan en la CI (aquí no hay tokenizer en esas compilaciones, y ejecutar código de
   aplicaciones descargado no es posible en el entorno aislado de desarrollo).
 - Loaders precompilados para Linux ARM64: compilarlos, probarlos y publicarlos desde la CI como los
   21 loaders que `release.yml` ya compila para Linux x86-64, Windows x64 y macOS arm64.
 - Ejecutar los loaders y el asistente de macOS en un Mac real (desde la 1.2.0 solo los compila y los
-  prueba la CI; las DLL 2.0 de Windows también se validaron de forma nativa en Windows 11).
+  prueba la CI; las DLL de Windows de PHP 8.2–8.5 también se validaron de forma nativa en Windows 11,
+  las de 8.6, solo en la CI).
 - Una auditoría externa acreditada del C/Zend y del empaquetado.
 
 Consulta `docs/AUDITORIA.md` para el registro de revisiones por pasada y `docs/VERIFICACION.md` para

@@ -39,11 +39,11 @@ release encontró que la lista de exportación de macOS rompía el `configure` d
 enlazar el módulo) y que el guardián de la release se ejecutaba después de colocar los loaders dentro del
 checkout (ahora se ejecuta antes); la ayuda de `--store` del almacén tenía un `%` sin escapar, así que
 `store --help` y `project --help` fallaban (un test muestra ahora la ayuda de cada comando); y
-`project new --recommend` (y el botón Recomendar del asistente) activaba `--bytecode`, que necesita una
-raíz de despliegue y un loader de empaquetado que solo tiene el usuario, así que el siguiente
-`project pack` rechazaba el proyecto (una recomendación ahora lo deja desactivado y explica cómo
-activarlo). Un test buscaba un fragmento de 3 bytes en datos cifrados y falló una vez por azar en la CI;
-sus fragmentos tienen ahora 5 bytes o más.
+`project new --recommend` (y el botón Opciones recomendadas de la pestaña Proyectos) activaba
+`--bytecode`, que necesita una raíz de despliegue y un loader de empaquetado que solo tiene el usuario,
+así que el siguiente `project pack` rechazaba el proyecto (una recomendación ahora lo deja desactivado y
+explica cómo activarlo). Un test buscaba un fragmento de 3 bytes en datos cifrados y falló una vez por
+azar en la CI; sus fragmentos tienen ahora 5 bytes o más.
 
 ## Aplicaciones reales: CodeIgniter 4 y Magento 2.4 (2026-11-19, runners de GitHub)
 

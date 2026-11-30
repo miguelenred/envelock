@@ -65,7 +65,7 @@ recovery code* if it was forgotten); *Not now* opens the rest of the assistant w
 | Projects → *New project* | `envelock.py project new NAME` |
 | Projects → *Import from a package…* | `envelock.py project import <package folder>` (keeps its UUID and recorded options) |
 | Projects → *Save* | `envelock.py project set NAME --source … --output … --owner-key … --recipient-key … <options>` |
-| Projects → *Recommended options* | `envelock.py recommend --source <folder>` (applied to the checkboxes; review and Save) |
+| Projects → *Recommended options* | `envelock.py recommend --source <folder>` (applied to the checkboxes, bytecode mode excepted; review and Save) |
 | Projects → *Encrypt now* | `envelock.py project pack NAME` |
 | Store → *New signing key* / *New server key* | `envelock.py store add-owner --label L` / `store add-recipient --label L` |
 | Store → *Import a key file…* | `envelock.py store import-key FILE...` (owner, recipient, `.pub.json`, developer; encrypted or not) |
@@ -92,14 +92,17 @@ every later release is one click:
    *Signing key* and one or more *Server keys*.
 3. **Recommended options**: the checkboxes and exclusions take what `recommend` finds safe for that
    folder (options the editor has no box for, such as name obfuscation or flattening, are listed under
-   the boxes, with *Clear these*). Review them and **Save**.
+   the boxes, with *Clear these*). Review them and **Save**. Bytecode mode is never turned on here, even
+   when `recommend` suggests it: it needs a deploy root and a matching PHP that only you can set up
+   (command line).
 4. **Encrypt now**: the assistant checks PHP when an option needs it (and offers to download it on
    Windows), asks for the signing key's password if it has one, encrypts, and records the release in the
    project (*Last release* under the editor). The output folder must be new or empty: for the next
    release choose another one (for example `…-1.1`) and press *Encrypt now* again.
-5. **Server identity**: in the *Store* tab, **Export key (encrypted)…** the server key and **Export public
-   key…** your signing key (it is saved as `me.developer.json`), then build the identity file in the
-   *Server identity* tab with them, as in section 5.
+5. **Server identity**: in the *Store* tab, **Export key (encrypted)…** the server key and your signing
+   key, then build the identity file with both in the *Server identity* tab, as in section 5.
+   (**Export public key…** of the signing key gives `me.developer.json`, for
+   *Add/update trusted developer* and the *Verify* tab.)
 6. **Protect and back up**: **Set master password** (the recovery code is shown once, after the key
    passwords are checked), and **Create backup…** to another disk or machine. **Restore backup…** puts a
    backup back.
@@ -160,7 +163,8 @@ python encoder/envelock.py pack --owner owner.enc.json --recipient servidor1.pub
 
 The command line also has `--php-ext .module` (extra PHP extensions), `--serial <n>`, and the
 advanced transforms the assistant deliberately omits (`--obfuscate-names`, `--virtualize`,
-`--bytecode`), which `recommend` never enables on its own. Deploy the output folder; leave `vendor/` out of the encryption and
+`--bytecode`); `recommend` never suggests the first two, and lists `--bytecode` under *Enable, but
+check first*. Deploy the output folder; leave `vendor/` out of the encryption and
 deploy it separately ([MANUAL](MANUAL.md) §14). With `vendor/` left out, keep **Include protection**
 off: an error or shutdown handler registered from `vendor/` would be refused when it loads one of your
 protected classes ([MANUAL](MANUAL.md) §14, `--include-protection`). If Composer's `vendor/` does go

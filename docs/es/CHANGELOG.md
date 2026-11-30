@@ -2,7 +2,7 @@
 
 [English](../../CHANGELOG.md) · **Español** (traducción; si hay diferencias, prevalece el original en inglés)
 
-## 1.2.0 — 2026-11-29 (PHP 8.6, proyectos y claves en un almacén, ficheros protegidos más rápidos, auditoría interna)
+## 1.2.0 — 2026-11-30 (PHP 8.6, proyectos y claves en un almacén, ficheros protegidos más rápidos, auditoría interna)
 
 **PHP 8.6.** Soportado, incluido el modo bytecode: una capa nueva `extension/opcache/php86` es el
 deserializador endurecido de php85 más exactamente lo que OPcache cambió de 8.5 a 8.6 (una fusión a tres
@@ -52,11 +52,18 @@ de identidad y licencias de 1.1.x funcionan igual.
 - La comprobación del manifiesto en tiempo de ejecución reutiliza un único buffer de ruta y siembra los
   resúmenes de la vía rápida una vez por worker en lugar de en cada petición (ahora viven en su propia
   tabla).
-- Medido (PHP 8.4, peticiones en caliente con `php-cgi`, 150 ficheros de unos 20 KB, un Core i3-9100 sin
-  instrucciones SHA, mínimo de 5 rondas alternadas): bytecode 295.9 → 234.7 µs/fichero (−21 %, ahora un
-  13 % más rápido que el mismo código sin cifrar y sin OPcache), fuente 330.2 → 312.1 (−5.5 %; el
-  sobrecoste del cifrado, −29 %), `pack` por defecto con el manifiesto en tiempo de ejecución
-  340.1 → 329.2 (−3 %).
+- Medido con los loaders publicados (Linux, PHP 8.4.27, peticiones `php-cgi` en caliente, 300 ficheros de
+  unos 19 KB, opciones por defecto de `pack`, un Core i3-9100 sin instrucciones SHA, mejor de 9 rondas
+  alternadas): cifrado 329.4 → 282.7 µs/fichero (−14 %; lo que el cifrado añade a un fichero sobre PHP sin
+  cifrar y sin OPcache bajó de 61 a 14 µs), modo bytecode 309.0 → 234.1 (−24 %, ahora un 13 % más rápido
+  que el mismo código sin cifrar y sin OPcache). En una aplicación Laravel 13 real, cifrar su código propio
+  cuesta un 2–4 % por página en las dos versiones; la diferencia entre versiones queda dentro del ruido de
+  esta máquina.
+- Coste conocido, en CPU sin instrucciones SHA: en modo bytecode, la primera petición que sirve cada worker
+  es unos 130 µs por fichero más lenta, porque ahí un fichero que el worker aún no ha visto se resume dos
+  veces (BLAKE2b para la caché, SHA-256 para el manifiesto en tiempo de ejecución). Lo ahorrado en caliente
+  lo compensa en pocas peticiones; `envelock.cache_digest=sha256` lo elimina a costa de ese ahorro
+  (`docs/RENDIMIENTO.md`).
 - `scripts/bench.py` mide además las peticiones en caliente (`php-cgi -T`), el manifiesto en tiempo de
   ejecución y el pico de memoria.
 - Corregidos comentarios desfasados: el de `envelock_bc_run()`, solo para tests (el deserializador SÍ
@@ -69,6 +76,10 @@ seguridad.**
   proyecto guarda su UUID, sus carpetas, la clave de firma y las de los servidores, todas las opciones de
   `pack` y su historial de versiones; `project pack` empaqueta exactamente lo mismo que `pack` con las
   mismas opciones.
+- El asistente pide la contraseña maestra al iniciarse (o el código de recuperación; *Ahora no* lo abre
+  sin el almacén). Las ejecuciones desatendidas leen las contraseñas y el código de recuperación de
+  `ENVELOCK_MASTER_PASSWORD_FILE`, `ENVELOCK_NEW_MASTER_PASSWORD_FILE`, `ENVELOCK_BACKUP_PASSWORD_FILE`
+  y `ENVELOCK_RECOVERY_CODE_FILE`, como `ENVELOCK_PASSWORD_FILE` para los ficheros de clave.
 - Los ficheros de clave hechos antes (owner, recipient, `.pub.json`, descriptor de desarrollador; cifrados
   o no) se importan al almacén, y un paquete cifrado antes se convierte en un proyecto con su UUID y las
   opciones que registra (`project import`). Las claves se exportan de vuelta a los mismos ficheros JSON;
@@ -153,8 +164,8 @@ regresión:
 
 **Nombre en Packagist.** El paquete Composer/PIE del loader ahora es `miguelenred/envelock`, con el mismo
 nombre que el repositorio de GitHub: `pie install miguelenred/envelock`. Packagist no puede renombrar un
-paquete, así que `envelock/loader` (1.0.0–1.1.2) queda marcado como abandonado con `miguelenred/envelock`
-como sustituto y no recibirá más versiones. La extensión en sí (`envelock`), sus binarios y los nombres
+paquete, así que `envelock/loader` (1.0.0–1.1.2) es el nombre antiguo, retirado y sustituido por
+`miguelenred/envelock`. La extensión en sí (`envelock`), sus binarios y los nombres
 de los assets de la Release no cambian.
 
 **Documentación.** Nuevo [docs/TECHNICAL.md](TECHNICAL.md): una visión técnica condensada de cómo

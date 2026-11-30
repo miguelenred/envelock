@@ -139,16 +139,19 @@ folder is made inside:
 - Another secret path: `ENVELOCK_IDENTITY_SECRET` (the container stops if that file is not there). A
   file you have already placed correctly (a regular file owned by the container's user, mode `0600` or
   stricter): `ENVELOCK_IDENTITY_PATH`, used as it is.
-- OPcache is not active for the command line in these images, so it does not get in the way. For a
-  web server with OPcache, configure it as in [HOSTING.md](HOSTING.md) §3.3.
+- OPcache does not cache `php` command-line scripts in these images (`opcache.enable_cli=0`). PHP 8.5
+  and 8.6 always load OPcache, though, and the built-in server (`php -S`) is not the command line: on
+  the `-php8.5` and `-php8.6` images start it with `php -d opcache.enable=0 -S …`. For a web server
+  with OPcache, configure it as in [HOSTING.md](HOSTING.md) §3.3.
 
 ## 6. Your own image (PHP-FPM, Apache)
 
 The project's image is a CLI image. For production behind a web server, build your own on the
 official `php:8.x-fpm` or `php:8.x-apache` image and add the loader there, with PIE or with the
-release's prebuilt loader: [HOSTING.md](HOSTING.md) §4.2 has both Dockerfiles. The identity file
-then goes in the same way (a secret; owned by root, mode `0600`, because the FPM master and Apache
-start as root).
+release's prebuilt loader: [HOSTING.md](HOSTING.md) §4.2 has both Dockerfiles (from PHP 8.6 the
+official `fpm` and `apache` tags are thread-safe, so the prebuilt non-thread-safe loader does not fit
+them: see the same section). The identity file then goes in the same way (a secret; owned by root,
+mode `0600`, because the FPM master and Apache start as root).
 
 ## 7. Checking the image
 
@@ -159,6 +162,8 @@ carries a build-provenance attestation:
 
 ```bash
 gh attestation verify oci://ghcr.io/miguelenred/envelock:1.2.0-php8.4 --repo miguelenred/envelock \
-  --signer-workflow miguelenred/envelock/.github/workflows/docker.yml \
-  --source-ref refs/tags/1.2.0 --deny-self-hosted-runners
+  --signer-workflow miguelenred/envelock/.github/workflows/docker.yml --deny-self-hosted-runners
 ```
+
+The 1.2.0 images were built by a by-hand run of `docker.yml` from `main`, using the 1.2.0 tag's
+sources, so their attestation names `refs/heads/main`: do not add `--source-ref`.

@@ -26,17 +26,17 @@ DLL via the environment variables `ENVELOCK_TEST_EXTENSION`, `ENVELOCK_TEST_OWNE
 DLL is built with **neither**.
 
 Prerequisites (verify first; if any is missing, tell me what and where to get it — do not proceed blind):
-- PHP for Windows x64, **dev packs AND binaries**, for 8.2, 8.3 (VS16) and 8.4, 8.5 (VS17), each in NTS and TS.
-- Visual Studio Build Tools with the matching C++ toolset (VS16 for 8.2/8.3, VS17 for 8.4/8.5).
-- OpenSSL 3.x for Windows x64 (dev).
+- PHP for Windows x64, **dev packs AND binaries**, for 8.2, 8.3 (VS16), 8.4, 8.5 (VS17) and 8.6 (VS18, Visual Studio 2026), each in NTS and TS.
+- Visual Studio Build Tools with the matching C++ toolset (VS16 for 8.2/8.3, VS17 for 8.4/8.5, VS18 for 8.6).
+- OpenSSL for Windows x64 (dev): 3.x for 8.2–8.5, 4.x for 8.6 (provided by the builder's `-Libraries openssl`).
 - Python 3.11+ with pip; install the test dependencies (`pytest` etc.) from `requirements.lock`.
 - The `BuildPhpExtension` PowerShell module imported.
 
-Phase A — the eight production DLLs:
+Phase A — the ten production DLLs:
 1. Make throwaway keys: `python encoder\envelock.py init-owner --no-encrypt --out test_owner.json`,
    `... init-recipient --no-encrypt --label test --out test_recip.json`,
    `... export-public --recipient test_recip.json --out test_recip.pub`.
-2. For each (version, TS) in {8.2,8.3,8.4,8.5}×{nts,ts}: run
+2. For each (version, TS) in {8.2,8.3,8.4,8.5,8.6}×{nts,ts}: run
    `scripts\build-windows.ps1 -PhpVersion X -ThreadSafety Y -OutputDirectory out\X-Y -Owner test_owner.json -Recipient test_recip.json`.
    With Owner/Recipient (both PRIVATE files: the suite derives the identity from them; a `.pub` is
    refused) it also runs `tests/test_native.py` against the freshly built DLL; on a test failure the
@@ -77,13 +77,13 @@ Phase D — the graphical assistant:
    also runs a real PHP); confirm both pass.
 
 When done:
-- Give me a table: per DLL (8 production + 1 test) → passed/skipped/failed and forbidden-symbols = 0.
+- Give me a table: per DLL (10 production + 1 test) → passed/skipped/failed and forbidden-symbols = 0.
 - State explicitly whether the SEH crash-safety guard works on Windows (yes/no) with the evidence.
-- If any rebuilt production DLL differs from `prebuilt/loader/windows-x64/`, copy it there and update
-  its line in `prebuilt/SHA256SUMS` (do NOT regenerate the whole manifest on Windows: NTFS cannot hold
-  the Linux terminfo files that differ only by case, so a full regeneration would drop them), and run
-  `python scripts\check_release.py --require-complete .`. It must pass in a live git checkout or a
-  clean staged tree; on NTFS the case-colliding groups are reported as NOTEs, not failures.
+- If a rebuilt production DLL differs from `prebuilt/loader/windows-x64/`, report it; do not replace
+  it — the prebuilt DLLs are the ones `release.yml` builds and attests (the PIE assets). Do not edit
+  `prebuilt/SHA256SUMS` either. Run `python scripts\check_release.py --require-complete .`: it must
+  pass in a live git checkout or a clean staged tree; on NTFS the case-colliding groups (the Linux
+  terminfo files that differ only by case) are reported as NOTEs, not failures.
 - Delete the throwaway keys (`test_owner.json`, `test_recip.*`, `identity.bin`) before finishing — they
   must never be committed or shipped.
 - Be honest: if something cannot be tested (a missing PHP version, etc.), say so; never mark as OK

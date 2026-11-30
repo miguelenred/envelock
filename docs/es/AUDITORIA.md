@@ -1,12 +1,12 @@
-# Revisiones de código y de seguridad — formato v2 (1.0.0)
+# Revisiones de código y de seguridad — formato v2 (desde la 1.0.0)
 
 [English](../AUDITORIA.md) · **Español** (traducción; si hay diferencias, prevalece el original en inglés)
 
-**Fecha:** 24 de octubre de 2026. **Tipo:** revisión interna del equipo que implementó el código, con herramientas y tests ejecutados, **más revisiones independientes** de agentes que no escribieron el código (una por cada cambio grande, una integral y una segunda auditoría completa con verificación de sus correcciones). **No es una auditoría externa acreditada, ni una certificación, ni una garantía de cero fallos.**
+**Fecha:** 24 de octubre de 2026 (primera revisión; las pasadas posteriores llevan su fecha). **Tipo:** revisión interna del equipo que implementó el código, con herramientas y tests ejecutados, **más revisiones independientes** de agentes que no escribieron el código (una por cada cambio grande, una integral y una segunda auditoría completa con verificación de sus correcciones). **No es una auditoría externa acreditada, ni una certificación, ni una garantía de cero fallos.**
 
 Los resultados cubren los ficheros y el entorno descritos. No demuestran una resistencia avanzada a la ingeniería inversa, ni confidencialidad frente a root, ni la seguridad de sistemas no probados. Las evidencias medidas están en `docs/reports/` (regeneradas con `scripts/regen-reports.sh`, no editadas a mano).
 
-> **Nota sobre la numeración de versiones.** La capa de bytecode anti-root y el trabajo de ofuscación completa se desarrollaron internamente con el **nombre en clave "2.0"**, y varias pasadas de más abajo siguen hablando de "la arquitectura / el árbol / los loaders 2.0". Todavía no se ha publicado nada: este trabajo se distribuye como parte de la **primera versión 1.0.0** de Envelock (todas las capacidades anti-root/de ofuscación son opcionales y están desactivadas por defecto). "2.0" en este fichero es ese nombre en clave de desarrollo, no una versión publicada.
+> **Nota sobre la numeración de versiones.** La capa de bytecode anti-root y el trabajo de ofuscación completa se desarrollaron internamente con el **nombre en clave "2.0"**, y varias pasadas de más abajo siguen hablando de "la arquitectura / el árbol / los loaders 2.0". Este trabajo se publicó en Envelock **1.0.0, la primera versión** (todas las capacidades anti-root/de ofuscación son opcionales y están desactivadas por defecto). "2.0" en este fichero es ese nombre en clave de desarrollo, no una versión publicada.
 
 ## Pasada 1: modelo de amenazas y criptografía (v2)
 

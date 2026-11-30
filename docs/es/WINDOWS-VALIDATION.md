@@ -28,17 +28,17 @@ módulo oficial `BuildPhpExtension` de `php/php-windows-builder`). Los tests est
 **sin ninguna** de las dos.
 
 Requisitos previos (compruébalos primero; si falta alguno, dime cuál y dónde conseguirlo; no sigas a ciegas):
-- PHP para Windows x64, **paquetes de desarrollo Y binarios**, para 8.2, 8.3 (VS16) y 8.4, 8.5 (VS17), cada uno en NTS y TS.
-- Visual Studio Build Tools con el conjunto de herramientas de C++ correspondiente (VS16 para 8.2/8.3, VS17 para 8.4/8.5).
-- OpenSSL 3.x para Windows x64 (de desarrollo).
+- PHP para Windows x64, **paquetes de desarrollo Y binarios**, para 8.2, 8.3 (VS16), 8.4, 8.5 (VS17) y 8.6 (VS18, Visual Studio 2026), cada uno en NTS y TS.
+- Visual Studio Build Tools con el conjunto de herramientas de C++ correspondiente (VS16 para 8.2/8.3, VS17 para 8.4/8.5, VS18 para 8.6).
+- OpenSSL para Windows x64 (de desarrollo): 3.x para 8.2–8.5 y 4.x para 8.6 (lo proporciona el `-Libraries openssl` del builder).
 - Python 3.11+ con pip; instala las dependencias de los tests (`pytest`, etc.) desde `requirements.lock`.
 - El módulo de PowerShell `BuildPhpExtension` importado.
 
-Fase A — las ocho DLL de producción:
+Fase A — las diez DLL de producción:
 1. Crea claves desechables: `python encoder\envelock.py init-owner --no-encrypt --out test_owner.json`,
    `... init-recipient --no-encrypt --label test --out test_recip.json`,
    `... export-public --recipient test_recip.json --out test_recip.pub`.
-2. Para cada (versión, TS) de {8.2,8.3,8.4,8.5}×{nts,ts}, ejecuta
+2. Para cada (versión, TS) de {8.2,8.3,8.4,8.5,8.6}×{nts,ts}, ejecuta
    `scripts\build-windows.ps1 -PhpVersion X -ThreadSafety Y -OutputDirectory out\X-Y -Owner test_owner.json -Recipient test_recip.json`.
    Con Owner/Recipient (ambos ficheros PRIVADOS: la batería de tests deriva de ellos la identidad;
    un `.pub` se rechaza), también ejecuta `tests/test_native.py` contra la DLL recién compilada; si
@@ -84,15 +84,15 @@ Fase D — el asistente gráfico:
    `php.exe`, para que el ejecutable también ejecute un PHP real); confirma que ambos pasan.
 
 Cuando termines:
-- Dame una tabla: por DLL (8 de producción + 1 de prueba) → superados/omitidos/fallidos y símbolos prohibidos = 0.
+- Dame una tabla: por DLL (10 de producción + 1 de prueba) → superados/omitidos/fallidos y símbolos prohibidos = 0.
 - Indica explícitamente si la protección SEH contra caídas funciona en Windows (sí/no), con las evidencias.
-- Si alguna DLL de producción recompilada difiere de `prebuilt/loader/windows-x64/`, cópiala allí y
-  actualiza su línea en `prebuilt/SHA256SUMS` (NO regeneres el manifiesto completo en Windows: NTFS
-  no puede contener los ficheros terminfo de Linux que solo difieren en mayúsculas/minúsculas, así
-  que una regeneración completa los eliminaría), y ejecuta
-  `python scripts\check_release.py --require-complete .`. Debe pasar en un checkout de git activo o
-  en un árbol preparado limpio; en NTFS, los grupos que colisionan por mayúsculas/minúsculas se
-  informan como NOTE, no como fallos.
+- Si una DLL de producción recompilada difiere de `prebuilt/loader/windows-x64/`, infórmalo; no la
+  sustituyas: las DLL precompiladas son las que compila y atesta `release.yml` (los assets de PIE).
+  Tampoco edites `prebuilt/SHA256SUMS`. Ejecuta
+  `python scripts\check_release.py --require-complete .`: debe pasar en un checkout de git activo o
+  en un árbol preparado limpio; en NTFS, los grupos que
+  colisionan por mayúsculas/minúsculas (los ficheros terminfo de Linux que solo se distinguen por
+  ellas) se informan como NOTE, no como fallos.
 - Borra las claves desechables (`test_owner.json`, `test_recip.*`, `identity.bin`) antes de
   terminar: nunca deben incluirse en un commit ni distribuirse.
 - Sé honesto: si algo no se puede probar (falta una versión de PHP, etc.), dilo; nunca marques como OK

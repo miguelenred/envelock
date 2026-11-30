@@ -6,8 +6,9 @@
 always present, as is the vendored PHP parser in `third_party/`. The **complete** distribution also
 ships, under `prebuilt/` (all listed in `prebuilt/SHA256SUMS`), the 21 prebuilt loaders (the six
 Linux x86-64 `.so`, ten Windows x64 `.dll` and five macOS arm64 `.so` listed further below), the
-Linux, Windows and macOS (Apple silicon) assistant executables, the portable Python distributions and
-the Python wheel bundle. The **source-only** distribution ships none of those prebuilt artifacts. Neither distribution
+Linux and Windows assistant executables (the macOS app is a GitHub Release asset only), the portable
+Python distributions and the Python wheel bundle. The **source-only** distribution ships none of those
+prebuilt artifacts. Neither distribution
 ships the upstream source trees for Python, OpenSSL and the Python dependencies.
 See [third_party/README.md](../third_party/README.md) and [prebuilt/README.md](../prebuilt/README.md).
 
@@ -15,8 +16,9 @@ Install the build tools and dependencies for the target, including Python 3.10+ 
 `python -m pip install --require-hashes -r requirements.lock`. For the PHP loader use the matching
 PHP development tools, a C compiler and OpenSSL development libraries (section 2); for the GUI,
 Tkinter and PyInstaller are also needed (section 5). `build-gui.sh` falls back to the hash-locked
-requirements when no suitable wheel folder exists, but warns when its optional PyInstaller lock is
-absent and installs PyInstaller without hash verification.
+requirements when no suitable wheel folder exists, and always installs PyInstaller from its per-OS
+hash lock (`scripts/pyinstaller-<OS>-<arch>.lock`); without it the script stops
+(`ENVELOCK_ALLOW_UNHASHED_BUILD_TOOLS=1` allows only a throwaway build).
 
 **Historical recipes below:** sections 3, 4 and 6 refer to source trees and wheel bundles absent
 from this checkout; obtain and verify them independently before attempting those recipes. Earlier
@@ -73,13 +75,17 @@ keys. The full recipes are in [PLATAFORMAS.md](PLATAFORMAS.md); in short:
   The bytecode layer (objective O1) adds one input: `extension/opcache/<phpmm>/` holds Zend
   OPcache's persistence code adapted to Envelock, and `config.m4` picks the directory that matches
   the PHP being built. Layers for 8.2, 8.3, 8.4, 8.5 and 8.6 are generated today. The files are in the repository, so a normal
-  build needs nothing else; to support another PHP version, regenerate them from that version's
+  build needs nothing else; to support a new PHP version, generate its layer from that version's
   sources — the `-dev` packages do **not** ship `ext/opcache/`, so unpack the matching
   `php-<version>.tar.gz` from php.net first:
 
   ```bash
-  python3 extension/opcache/gen_persist.py /path/to/php-8.5.0 8.5
+  python3 extension/opcache/gen_persist.py /path/to/php-8.7.0 8.7
   ```
+
+  Its output is OPcache's unhardened traversal: port the hardening of the newest layer (as `php86`
+  was made from `php85`) and do not ship it until `scripts/check_bc_layers.py` passes; the script
+  refuses to overwrite an existing layer without `--force`.
 - **Windows, on Windows** (how the DLLs in `prebuilt/loader/windows-x64/` are built) — Visual Studio
   with the toolset of your PHP version and the official `php-windows-builder`, then
   `.\scripts\build-windows.ps1 -PhpVersion '8.4' -ThreadSafety nts -OutputDirectory release\windows-php84-nts`
@@ -143,21 +149,25 @@ arm64 (PHP 8.2–8.6 NTS; `macos-15` runners, Xcode's clang, `MACOSX_DEPLOYMENT_
 the php.net tarballs, OpenSSL 3.5.9 static). The macOS loaders have not been run on a real Mac by the
 authors; recipes in PLATAFORMAS.md.
 
-*Run for 1.1.1:* the five Linux x86-64 loaders in `prebuilt/` (PHP 8.2, 8.3, 8.4 NTS/ZTS, 8.5)
-are portable builds made on 2026-11-19 on AlmaLinux 8 with `build-unix.sh`, `ENVELOCK_OPENSSL_STATIC`
+*Run for 1.1.1 (history):* the five Linux x86-64 loaders of 1.1.1 (PHP 8.2, 8.3, 8.4 NTS/ZTS, 8.5)
+were portable builds made on 2026-11-19 on AlmaLinux 8 with `build-unix.sh`, `ENVELOCK_OPENSSL_STATIC`
 and `ENVELOCK_MAX_GLIBC=2.28` (PLATAFORMAS.md, "Portable build"): glibc 2.28+ and no system OpenSSL
-needed; each passes `tests/test_native.py` with 0 failed (`TEST-STATUS.md`). The eight Windows x64 DLLs
-(8.2–8.5, NTS and TS) are built with `build-windows.ps1` by the repository's GitHub CI (job `windows` of
-`checks.yml`, GitHub's `windows-2022` runners) from the 1.1.1 source and pass `tests/test_native.py` there
-with 966 passed, 0 failed on each; the 1.1.0 set was built natively on Windows 11 (964 passed, 0 failed
-on each), the earlier sets cross-built with `build-windows-wine.sh`. The assistant executables are built
-with `build-gui.sh` (its spec lists the hidden imports the bundled code needs; a test keeps the list
-complete). *Not run:* macOS (no Mac; see PLATAFORMAS.md for building, signing and notarizing there).
+needed; each passed `tests/test_native.py` with 0 failed (`TEST-STATUS.md`). The eight Windows x64 DLLs
+of 1.1.1 (8.2–8.5, NTS and TS) were built with `build-windows.ps1` by the repository's GitHub CI (job
+`windows` of `checks.yml`, GitHub's `windows-2022` runners) from the 1.1.1 source and passed
+`tests/test_native.py` there with 966 passed, 0 failed on each; the 1.1.0 set was built natively on
+Windows 11 (964 passed, 0 failed on each), the earlier sets cross-built with `build-windows-wine.sh`.
+The Linux and macOS assistant executables are built with `build-gui.sh`, the Windows one with the
+PowerShell recipe of section 5 (the spec lists the hidden imports the bundled code needs; a test keeps
+the list complete). *Not run for 1.1.1:* macOS (built and tested by CI since 1.2.0, see above;
+PLATAFORMAS.md covers building, signing and notarizing on a Mac).
 
 ## 3. OpenSSL 4.0.3
 
-Needed only to compile cryptography yourself (the loader uses the system's OpenSSL 3). It is
-built as static libraries, which is how the official cryptography wheels bundle it.
+Needed only to compile cryptography yourself (the loader does not need it: it uses OpenSSL 3 or
+newer — linked in statically in the prebuilt Linux and macOS loaders, the official PHP's libcrypto
+on Windows, OpenSSL 4 for PHP 8.6). It is built as static libraries, which is how the official
+cryptography wheels bundle it.
 
 **Linux / macOS** (C compiler, `make`, Perl):
 
@@ -304,12 +314,13 @@ script -qefc "wine $WINPY -m PyInstaller --clean --noconfirm --distpath dist/win
 xvfb-run script -qefc "wine dist/win/envelock-assistant.exe --selftest" /dev/null
 ```
 
-*Run for 1.1.1:* the Windows executable natively on Windows 11 (2026-11-19, CPython 3.12.10, PyInstaller
-6.22.3, cryptography 50.0.2, from the 1.1.1 source), passing `--selftest` and `--e2e` with the official
-PHP 8.4.27 NTS; the Linux executable with PyInstaller and this spec on AlmaLinux 8 (2026-11-19, CPython
-3.12.15, Tk 8.6, GLIBC_2.28 at most over everything it bundles), passing `--selftest` under a virtual
-display (Xvfb) and `--e2e` with PHP 8.4.27 (`TEST-STATUS.md`). The 1.1.0 executables were built the same
-way on 2026-11-16/17. *Not run:* macOS.
+*Built for 1.2.0:* the Linux and Windows executables in `prebuilt/assistant/`, on 2026-11-29 from the
+1.2.0 source (commit `3796216`). Windows natively, with the python.org CPython 3.12.10, PyInstaller
+6.22.3 from `scripts/pyinstaller-Windows-AMD64.lock` and cryptography 50.0.2, passing `--selftest` and
+`--e2e`; Linux on AlmaLinux 8.10 (WSL1) with CPython 3.12.15 in a fresh virtual environment and
+PyInstaller 6.22.3 from `scripts/pyinstaller-Linux-x86_64.lock`, passing `--selftest` under a virtual
+display (Xvfb) and `--e2e`, with GLIBC_2.28 at most over its 67 bundled ELF files and nothing from the
+system but glibc and `libxcb.so.1`.
 
 *Built for 1.2.0:* the macOS application, `Envelock Assistant.app` (Apple silicon, macOS 13+), by the
 `assistant-macos` job of `.github/workflows/release.yml` on a `macos-15` runner, with PyInstaller from its
@@ -318,6 +329,13 @@ hash lock `scripts/pyinstaller-Darwin-arm64.lock`, started there once with `--se
 to the two single-file executables). It is not signed with a developer identity nor notarized: open it the first
 time with right-click → Open, or remove the quarantine flag with
 `xattr -dr com.apple.quarantine "Envelock Assistant.app"`. Not run on a real Mac by the authors.
+
+*Run for 1.1.1 (history):* the Windows executable natively on Windows 11 (2026-11-19, CPython 3.12.10,
+PyInstaller 6.22.3, cryptography 50.0.2, from the 1.1.1 source), passing `--selftest` and `--e2e` with
+the official PHP 8.4.27 NTS; the Linux executable with PyInstaller and this spec on AlmaLinux 8
+(2026-11-19, CPython 3.12.15, Tk 8.6, GLIBC_2.28 at most over everything it bundles), passing
+`--selftest` under a virtual display (Xvfb) and `--e2e` with PHP 8.4.27 (`TEST-STATUS.md`). The 1.1.0
+executables were built the same way on 2026-11-16/17. *Not run for 1.1.1:* macOS.
 
 ## 6. Portable Python
 
@@ -430,7 +448,7 @@ Users' side: `docs/HOSTING.md` §4.1.
 
    It reads `prebuilt/SHA256SUMS` in either the text or the binary (`*`-prefixed) `sha256sum` manifest
    form, and refuses any binary not listed there with its hash or whose PHP build id
-   (`API<date>,NTS|TS[,VS16|VS17]`, what PHP itself checks when loading it) does not match its folder,
+   (`API<date>,NTS|TS[,VS16|VS17|VS18]`, what PHP itself checks when loading it) does not match its folder,
    reads each DLL's compiler from its PE header (VS16 for PHP 8.2/8.3, VS17 for 8.4/8.5, VS18 for 8.6) and writes
    `php_envelock-1.2.0-8.4-nts-vs17-x86_64.zip` (the DLL inside under the same name) for Windows,
    `php_envelock-1.2.0_php8.4-x86_64-linux-glibc-nts.zip` (`envelock.so` inside) for Linux,
@@ -454,9 +472,9 @@ Users' side: `docs/HOSTING.md` §4.1.
    <https://packagist.org/packages/submit> (logged in with the maintainer's account) and enable the
    GitHub integration Packagist offers, so every new tag is picked up by itself. Packagist takes the
    package name from `composer.json` and never renames a package: releases up to 1.1.2 were
-   published as `envelock/loader`, which is marked abandoned with `miguelenred/envelock` as its
-   replacement (Packagist → the old package → *Abandon*), and only tags whose `composer.json` carries
-   the new name appear under it.
+   published as `envelock/loader`; from 1.2.0 the package is `miguelenred/envelock`, and
+   `envelock/loader` is the retired old name: replace it wherever a server, script or Dockerfile
+   still uses it.
 7. **Check** on a clean server or container: `pie install miguelenred/envelock`, then
    `php --ri envelock` and `scripts/envelock-preflight.php`.
 

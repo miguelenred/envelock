@@ -179,14 +179,11 @@ python encoder/envelock.py export-identity \
   --out       private/identity.bin
 ```
 
-Then put it on the server, readable only by the PHP process. On the server itself you can
-install it safely in one step (root-owned, mode 0400):
+Then copy `private/identity.bin` to the server and install it there in one step, as root
+(root-owned, mode 0400; nothing secret is typed on the server), and delete the copy you uploaded:
 
 ```bash
-python encoder/envelock.py server-install \
-  --recipient private/server-001.enc.json \
-  --owner     private/owner.enc.json \
-  --out       /etc/envelock/identity.bin
+python encoder/envelock.py server-install --identity identity.bin --out /etc/envelock/identity.bin
 ```
 
 Finally, point `php.ini` at the loader and the identity file:
@@ -206,11 +203,15 @@ Copy the encrypted folder from Step 6 to the server and run it as you normally w
 quick one-off check without touching `php.ini`:
 
 ```bash
-php -n -d opcache.enable=0 -d opcache.enable_cli=0 \
-  -d extension="$PWD/release/envelock.so" \
-  -d envelock.identity="$PWD/private/identity.bin" \
-  release/server-001/your-app/index.php
+sudo php -n -d opcache.enable=0 -d opcache.enable_cli=0 \
+  -d extension=envelock \
+  -d envelock.identity=/etc/envelock/identity.bin \
+  your-app/index.php
 ```
+
+Run it as root (`sudo`): after Step 8 the identity file is root-owned, mode 0400. `your-app` is the
+folder you copied; `extension=envelock` loads the module PIE installed (otherwise give the full path
+of the `.so`).
 
 If the page renders, you are done. A package addressed to a different key, or a tampered file,
 is **refused** — that is the point.
@@ -235,15 +236,20 @@ python encoder/envelock.py store add-recipient --label server-001
 or import the files you made in Steps 2–3 (encrypted or not; each keeps its own password):
 
 ```bash
-python encoder/envelock.py store import-key private/owner.enc.json private/server-001.enc.json
+python encoder/envelock.py store import-key --label me private/owner.enc.json
+python encoder/envelock.py store import-key private/server-001.enc.json
 python encoder/envelock.py store keys        # the labels you will use below
 ```
+
+An owner file has no label of its own, hence `--label me` (it names one file per command); the server
+key keeps its label, `server-001`.
 
 The store is now the only copy of a key you created in it: make a backup at once (P6).
 
 **P2 — Create the project.** `--recommend` starts from what `recommend` (Step 5) finds safe for your
-code, exclusions included (not bytecode mode, which needs setting up first: a note says how); give `--uuid` to keep the UUID of a project you already shipped, or create it
-from a package you packed before with `project import release/server-001/your-app`:
+code, exclusions included (not bytecode mode, which needs setting up first: a note says how); give
+`--uuid` to keep the UUID of a project you already shipped, or create it from a package you packed
+before with `project import release/server-001/your-app --name "Your app"`:
 
 ```bash
 python encoder/envelock.py project new "Your app" \

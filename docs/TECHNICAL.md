@@ -82,6 +82,9 @@ The typical lifecycle (full detail in [MANUAL.md §6-7](MANUAL.md#6-create-owner
 4. `pack` — encrypt and sign a source tree for one or more recipients into a new output folder.
 5. `export-identity` / `server-install` — build the secret per-server identity file for the client.
 
+With the store, `store add-owner` / `store add-recipient`, `project new` and `project pack` do steps
+1–4 with stored keys and options ([MANUAL.md](MANUAL.md) §7.1).
+
 Private configurations (`*.enc.json`) are **encrypted at rest by default** with a password via
 scrypt (`N=131072, r=8, p=1`) + AES-256-GCM; `--no-encrypt` exists only for throw-away test material
 and prints a warning.
@@ -100,6 +103,7 @@ package can be moved.
   (serialized with OPcache-derived persistence code), so the server never compiles PHP for that file
   and no decrypted source sits in the process. It is bound to the exact PHP **build** and to the
   **deploy path** (`--deploy-root`), both enforced fail-closed. Incompatible with the string vault.
+  It needs an NTS loader: thread-safe (ZTS/TS) loaders run source packages only.
 - **String-literal vault (`--vault-strings`, objective O7).** Runtime string literals are moved out of
   the compiled code into a per-file table the loader resolves on demand (`\__envelock_lit(idx)`); since
   O7 that table is **encrypted at rest** inside the container and each literal is decrypted only when
@@ -108,8 +112,9 @@ package can be moved.
 Optional source transforms (all need the PHP 8 CLI, all are opt-in, and the risky ones say **test the
 package**): `--strip-comments`, `--compact`, `--encode-strings`, `--obfuscate` (locals) and the
 higher-risk name/flow passes. Container-level policies a package can carry: `--include-protection`,
-`--no-prepend`, `--no-ffi`, `--sealed`, a signed runtime `--manifest` / `--enforce-manifest`, and a
-`--serial` checked against the server's rollback minimum. See
+`--no-prepend`, `--no-ffi`, `--sealed`, a signed manifest for `verify` (`--manifest`), the signed
+runtime manifest (written by default; `--no-manifest` opts out), and a `--serial` checked against
+the server's rollback minimum. See
 [MANUAL.md §7 and §14](MANUAL.md#7-create-and-encrypt-projects).
 
 ## 5. The container (ENVLK02 v2)
@@ -176,10 +181,12 @@ the PHP process or dump memory after decryption can reach the code. Encryption c
 ## 8. Performance notes
 
 Per-worker caches (verified signatures, unwrapped packages, derived keys) mean the asymmetric cost
-(Ed25519 + X25519 KEM + AES-GCM) is paid once per worker, not per request. For `--enforce-manifest`
-packages on a single-developer host, `envelock.manifest_fastpath` (on by default) lets the package's
-one signed manifest stand in for every file's first-load signature verify (~5x faster first request),
-and is fail-closed. Security prevails over speed: a resident-worker SAPI is fastest but keeps the
+(Ed25519 + X25519 KEM + AES-GCM) is paid once per worker, not per request. The digest that keys the
+per-worker verified cache is SHA-256 on CPUs with SHA instructions and BLAKE2b otherwise;
+`envelock.cache_digest` (`auto`, `sha256`, `blake2b`) forces one. For packages with the runtime
+manifest (the default) on a single-developer host, `envelock.manifest_fastpath` (on by default) lets
+the package's one signed manifest stand in for every file's first-load signature verify (~5x faster
+first request), and is fail-closed. Security prevails over speed: a resident-worker SAPI is fastest but keeps the
 decrypted program resident. Measured figures and trade-offs are in [RENDIMIENTO.md](RENDIMIENTO.md).
 
 ## 9. Where to go next
@@ -191,6 +198,8 @@ decrypted program resident. Measured figures and trade-offs are in [RENDIMIENTO.
 | Binary format and cryptography (exact bytes) | [FORMATO.md](FORMATO.md) |
 | Security model, threat model and limits | [SEGURIDAD.md](SEGURIDAD.md) |
 | Server requirements, php.ini, hosting | [HOSTING.md](HOSTING.md) |
+| Deploy with Docker (ready-made images) | [DOCKER.md](DOCKER.md) |
+| The graphical assistant, tab by tab | [ASSISTANT.md](ASSISTANT.md) |
 | Build loaders, libraries and the assistant | [BUILDING.md](BUILDING.md) · [PLATAFORMAS.md](PLATAFORMAS.md) |
 | Performance and deployment trade-offs | [RENDIMIENTO.md](RENDIMIENTO.md) |
 | Reviews, findings and fixes | [AUDITORIA.md](AUDITORIA.md) |

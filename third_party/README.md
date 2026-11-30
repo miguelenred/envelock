@@ -2,9 +2,10 @@
 
 **English** · [Español](../docs/es/THIRD-PARTY.md)
 
-Envelock ships the source code of every external library it uses and of CPython, so the project
-can be audited and rebuilt without downloading anything. (The libraries compiled into the portable
-Python — OpenSSL 3.5, SQLite, Tcl/Tk… — are referenced, not copied: see
+The complete distribution ships the source code of every external library Envelock uses and of
+CPython, so the project can be audited and rebuilt without downloading anything; the source-only
+distribution (and the Git repository) carries only `php-parser/`. (The libraries compiled into
+the portable Python — OpenSSL 3.5, SQLite, Tcl/Tk… — are referenced, not copied: see
 [prebuilt/README.md](../prebuilt/README.md#portable-python-python).) How to compile them: [docs/BUILDING.md](../docs/BUILDING.md).
 Their compiled forms are in [`prebuilt/`](../prebuilt/README.md).
 

@@ -16,8 +16,8 @@ loader). Microsegundos por fichero protegido:
 |---|---|---|
 | PHP en claro (sin proteger) | ~4 | compilar + ejecutar |
 | Protegido, **en frío** (primera petición que sirve un worker) | ~130–180 | verificación de la firma Ed25519 **+** acuerdo de claves X25519 **+** descifrado AES-GCM **+** compilar |
-| Protegido, **en caliente** (peticiones posteriores, mismo worker) | ~10 | descifrado AES-GCM **+** SHA-256 **+** compilar |
-| Modo bytecode frente a modo código fuente | ≈ igual (±4) | deserializar en vez de compilar |
+| Protegido, **en caliente** (peticiones posteriores, mismo worker) | ~10 | descifrado AES-GCM **+** resumen de caché (SHA-256 o BLAKE2b) **+** compilar |
+| Modo bytecode frente a modo código fuente (1.2.0) | más rápido en caliente (−17 % con ficheros de 19 KB); primera petición de cada worker más lenta en CPU sin instrucciones SHA | deserializar en vez de compilar |
 
 Costes de las primitivas en este hardware: verificación Ed25519 ≈ 155 µs, X25519 ≈ 32 µs, AES-256-GCM va
 acelerado por hardware y es despreciable en comparación.
@@ -26,16 +26,19 @@ Dos hechos lo deciden todo:
 
 1. **La parte cara es la criptografía asimétrica, y se paga una vez por worker, no una vez por petición.**
    El loader mantiene dos cachés por worker (globales del módulo, destruidas al terminar el worker, nunca
-   vaciadas entre peticiones): el SHA-256 de cada contenedor cuya firma Ed25519 ya se verificó, y la clave
+   vaciadas entre peticiones): el resumen de caché (SHA-256, o BLAKE2b en CPU sin instrucciones SHA;
+   `envelock.cache_digest`, abajo) de cada contenedor cuya firma Ed25519 ya se verificó, y la clave
    de contenido de cada paquete (así el acuerdo de claves X25519 se ejecuta **una vez por paquete**, no por
    fichero). No se guarda en caché nada descifrado — solo el resultado de la verificación y la clave
    simétrica (la clave se guarda en memoria bloqueada y no volcable). Así, la primera petición que sirve un
    worker paga los ~155 µs/fichero completos; cada petición posterior que sirve ese worker paga solo
    descifrar + compilar.
 
-2. **El modo bytecode no es más rápido que el modo código fuente.** Se elige por la propiedad anti-root
-   (objetivo O1: ningún código fuente descifrado en el paquete ni en memoria), no por velocidad. No esperes
-   una ganancia de latencia con él.
+2. **El modo bytecode se elige por la protección, no por la velocidad.** Existe por la propiedad
+   anti-root (objetivo O1: ningún código fuente descifrado en el paquete ni en memoria). Desde la 1.2.0
+   también es más rápido que el modo código fuente en las peticiones en caliente (medido abajo), pero la
+   primera petición que sirve cada worker es más lenta en CPU sin instrucciones SHA, así que la ganancia
+   depende del hardware y de cuánto vive cada worker.
 
 El único coste que es realmente por petición, y que no se puede eliminar con una caché, es la
 **recompilación**: el loader rechaza la caché en memoria compartida de OPcache para los ficheros protegidos
@@ -179,11 +182,11 @@ reduce a la única firma del manifiesto.
 firma Ed25519 sobre toda la lista). Con `envelock.manifest_fastpath=1`, una vez verificado ese manifiesto
 (sus bytes se leen y se les calcula el hash en cada petición, vinculados a esta versión; la verificación
 Ed25519 en sí se ejecuta una vez por worker para los mismos bytes, ver abajo), cada digest listado se siembra
-en la caché de verificados del worker. Un fichero protegido posterior cuyo propio SHA-256 está en ese
-conjunto queda entonces avalado por el (único) desarrollador de confianza que firmó el manifiesto, así que
-`envelock_signature_ok()` devuelve sin la Ed25519 por fichero. Las firmas por fichero **siguen en el
-paquete**; el loader simplemente deja de volver a verificar bytes que cubre un manifiesto más fuerte y ya
-verificado.
+en una tabla propia del worker (una vez por worker para el mismo manifiesto). Un fichero protegido
+posterior cuyo propio SHA-256 está en ese conjunto queda entonces avalado por el (único) desarrollador
+de confianza que firmó el manifiesto, así que `envelock_signature_ok()` devuelve sin la Ed25519 por
+fichero. Las firmas por fichero **siguen en el paquete**; el loader simplemente deja de volver a
+verificar bytes que cubre un manifiesto más fuerte y ya verificado.
 
 **Falla en cerrado, por construcción.** Unos bytes alterados dan otro hash, no están en el conjunto sembrado
 y pasan por la verificación completa por fichero (que entonces falla). Un manifiesto que falta o mal firmado
@@ -205,14 +208,17 @@ comportamiento anterior.
 
 - Solo cuando `--enforce-manifest` está activo; un manifiesto que falta o sin verificar debe negarse a
   ejecutar, como hace hoy — nunca recurrir a "sin verificación".
-- El hash por fichero debe compararse con el manifiesto **antes** de descifrar/ejecutar, en cada petición
-  (es barato y ya se calcula para la búsqueda en la caché de verificados).
+- El hash por fichero debe compararse con el manifiesto **antes** de descifrar/ejecutar. Cada petición
+  vuelve a calcular el resumen de caché del fichero entero: los bytes que este worker ya comprobó contra el
+  manifiesto se encuentran en la caché de verificados, y cualquier otro contenido se resume con SHA-256 y
+  se compara de nuevo (en una CPU sin instrucciones SHA es un segundo resumen, que se paga una vez por
+  fichero y worker).
 - La firma del manifiesto en sí se verifica por worker, y está vinculada a la versión del paquete (los
   offsets del proyecto y de la versión se comprueban en cada petición). Hasta el 2026-11-17 el código la
   verificaba en **cada petición**, una vez por paquete — una verificación Ed25519 (~120–155 µs) en cada
   petición de un paquete por defecto, para bytes que el worker ya había verificado. Ahora se verifica la
-  primera vez que un worker ve esos bytes exactos y después se encuentra por su SHA-256 en la caché de
-  verificados (una clave que no puede coincidir con la de un contenedor); los bytes cambiados se verifican
+  primera vez que un worker ve esos bytes exactos y después se encuentra por su resumen de caché en la
+  caché de verificados (una clave que no puede coincidir con la de un contenedor); los bytes cambiados se verifican
   de nuevo, y fallan. La comprobación de presencia por fichero y la vinculación a la versión siguen
   ejecutándose en cada petición.
 
@@ -235,8 +241,8 @@ petición así allí — valgrind cuenta una verificación por petición antes y
 un 0.8 % menos de instrucciones. WSL1 encarece las llamadas al sistema, así que en un servidor Linux nativo
 la ganancia de la licencia es menor en términos absolutos.
 
-**Hallazgos de la revisión (resueltos):** la verificación por fichero sigue disponible simplemente dejando el
-flag desactivado (por defecto). La identidad `signer` que registra un fichero sembrado pasa a ser el
+**Hallazgos de la revisión (resueltos):** la verificación por fichero sigue disponible fijando
+`envelock.manifest_fastpath=0`. La identidad `signer` que registra un fichero sembrado pasa a ser el
 firmante del manifiesto; la revisión confirmó que esto falla en cerrado, no es un debilitamiento — en un
 paquete de un solo desarrollador correctamente empaquetado el manifiesto y todos los ficheros comparten el
 mismo índice de desarrollador, y donde difieren la discrepancia solo provoca rechazos *adicionales* (la
@@ -277,7 +283,7 @@ multiplica ese coste fijo por una N menor. Medido en frío, 240 métodos: 240 fi
 - Contrapartida: un bundle se descifra entero aunque se use una sola clase, así que agrupa por cohesión de
   módulo, no toda la app en un fichero. Mantén una clase por fichero solo donde un autoloader PSR-4 lo exija.
 
-## El resumen de la caché de verificación (`envelock.cache_digest`, próxima versión)
+## El resumen de la caché de verificación (`envelock.cache_digest`, desde la 1.2.0)
 
 Un worker en caliente ya no verifica ninguna firma, pero tiene que reconocer el fichero: calcula el
 resumen del contenedor ENTERO en cada petición (texto cifrado incluido, porque quien tenga la clave de
@@ -290,18 +296,63 @@ los demás, unas 1.8 veces más rápido por software (medido con OpenSSL en un C
 firmas y los resúmenes del manifiesto no cambian. `envelock.cache_digest` (por defecto `auto`; `sha256` o
 `blake2b` fuerzan uno) se lee al arrancar, y phpinfo() muestra el que se usa.
 
-Medido con la parte en caliente de `scripts/bench.py` (PHP 8.4.27 NTS, `php-cgi -T 40`, 150 ficheros de
-unos 20 KB, esa CPU sin instrucciones SHA, WSL1, mínimo de 5 rondas alternadas; µs por fichero):
+### 1.1.2 frente a 1.2.0, medido con los loaders publicados
 
-| | PHP sin cifrar, sin OPcache | Modo fuente | `pack` por defecto (manifiesto en tiempo de ejecución) | Modo bytecode |
-|---|---|---|---|---|
-| 1.1.2 | 268.4 | 330.2 | 340.1 | 295.9 |
-| Ahora | 268.4 | 312.1 (−5.5 %) | 329.2 (−3 %) | 234.7 (−21 %) |
+Los loaders publicados de Linux x86-64 para PHP 8.4 (8.4.27 NTS), cada paquete hecho con el encoder de su
+propia versión y las opciones por defecto de `pack` (manifiesto en tiempo de ejecución activado), OPcache
+desactivado en todos los casos, en el Core i3-9100 de arriba (sin instrucciones SHA, así que la 1.2.0 usa
+BLAKE2b): una máquina virtual VMware con 2 vCPU, bajo WSL1. Cada caso es un proceso `php-cgi -T` que sirve
+muchas peticiones: la primera es la petición **en frío** (ese worker aún no tiene nada en caché) y el resto
+son **en caliente** (lo que sirve un worker de PHP-FPM todo el día). 9 rondas, con los casos alternados y el
+orden de las versiones invertido en cada ronda. "Mejor" es el valor más bajo de las 9 rondas, el coste sin
+interferencias externas; "típico" es la mediana. Menos es más rápido.
 
-El sobrecoste del modo fuente sobre PHP sin cifrar bajó de 62 a 44 µs por fichero (−29 %), y el modo
-bytecode es ahora un 13 % más rápido que el mismo código sin cifrar y sin OPcache (antes era un 10 % más
-lento). Donde la CPU tiene instrucciones SHA el resumen no cambia (allí SHA-256 ya era rápido). El modo
-bytecode, además, ya no borra en cada petición el texto cifrado, que es público, del buffer de la petición.
+**Un proyecto de 300 ficheros PHP de unos 19 KB**, µs por fichero, peticiones en caliente:
+
+| | Mejor | Típico |
+|---|---|---|
+| PHP sin cifrar, sin OPcache | 268.5 | 403.2 |
+| Cifrado, 1.1.2 | 329.4 (+23 %) | 497.9 |
+| Cifrado, 1.2.0 | **282.7 (+5 %)** | **443.3** |
+| Modo bytecode, 1.1.2 | 309.0 (+15 %) | 417.6 |
+| Modo bytecode, 1.2.0 | **234.1 (−13 %)** | **408.7** |
+
+Lo que el cifrado añade a cada fichero en una petición en caliente bajó de 61 a 14 µs (valores mejores), y
+el modo bytecode es ahora más rápido que el mismo código sin cifrar y sin OPcache: se salta el compilador.
+
+**Una aplicación Laravel 13 real** (ruta `/widgets`: enrutado, una consulta SQLite, una escritura de sesión,
+JSON), ms por petición, peticiones en caliente:
+
+| | Mejor | Típico |
+|---|---|---|
+| Sin cifrar, sin OPcache | 224.9 | 378.4 |
+| Solo el código propio cifrado (26 ficheros), 1.1.2 | 233.5 (+4 %) | 383.1 |
+| Solo el código propio cifrado (26 ficheros), 1.2.0 | 230.2 (+2 %) | 330.0 |
+| Todo cifrado, también `vendor/` (8 235 ficheros), 1.1.2 | 316.4 (+41 %) | 488.1 |
+| Todo cifrado, también `vendor/` (8 235 ficheros), 1.2.0 | 337.2 (+50 %) | 443.6 |
+
+Cifrar el código propio de la aplicación, que es lo recomendado, cuesta un 2–4 %. Cifrar también `vendor/`
+cuesta un 40–50 % en cada página, y por eso no se recomienda. Entre las dos versiones no hay aquí una
+diferencia medible: esta máquina varía un 10–15 % de una ronda a otra, más que la diferencia (en los valores
+típicos el orden incluso se invierte).
+
+**La primera petición de cada worker, en modo bytecode, en CPU sin instrucciones SHA.** Es más lenta en la
+1.2.0: unos 130 µs más por fichero (medianas en frío: 770 → 899 µs en esta medición, 653 → 786 en una
+segunda medición de 9 rondas), que se pagan una vez por fichero y worker. Con el manifiesto en tiempo de
+ejecución activado (el valor por defecto), un fichero que el worker aún no ha visto se resume dos veces en
+una CPU así: con el resumen de caché (BLAKE2b) y con SHA-256, el resumen que lista el manifiesto firmado. La
+1.1.2 usaba SHA-256 para las dos cosas, una sola pasada. Las imágenes de bytecode, unas diez veces más
+grandes que su fuente, hacen visible la segunda pasada; en modo código fuente queda dentro del ruido. Forzar
+`envelock.cache_digest=sha256` la elimina (mediana en frío de 583 µs en esa segunda medición), pero renuncia
+a la ganancia en caliente en esa CPU (mejor valor de 291.5 en lugar de 239.9 µs). Lo ahorrado en caliente
+(75 µs por fichero en los valores mejores) compensa el resumen extra en pocas peticiones de cada worker, así
+que el valor por defecto sigue siendo `auto`; `sha256` es para workers que sirven muy pocas peticiones cada
+uno (un `pm.max_requests` bajo, CGI). Donde la CPU tiene instrucciones SHA, la 1.2.0 ya usa SHA-256 y el
+fichero se resume una sola vez, como en la 1.1.2 (no se ha medido aquí: esta CPU no las tiene).
+
+El modo bytecode, además, ya no borra en cada petición el texto cifrado, que es público, del buffer de la
+petición. Las cifras absolutas salen infladas por la máquina virtual: compara las filas, no los tiempos entre
+máquinas.
 
 ## Microoptimizaciones seguras (sin cambios de seguridad)
 

@@ -1,12 +1,12 @@
-# Code and security reviews — v2 format (1.0.0)
+# Code and security reviews — v2 format (1.0.0 onwards)
 
 **English** · [Español](es/AUDITORIA.md)
 
-**Date:** October 24, 2026. **Type:** internal review by the team that implemented the code, with tools and tests executed, **plus independent reviews** by agents who did not write the code (one per large change, a comprehensive one, and a second full audit with verification of its fixes). **It is not an accredited external audit, a certification, or a guarantee of zero bugs.**
+**Date:** October 24, 2026 (first review; later passes are dated). **Type:** internal review by the team that implemented the code, with tools and tests executed, **plus independent reviews** by agents who did not write the code (one per large change, a comprehensive one, and a second full audit with verification of its fixes). **It is not an accredited external audit, a certification, or a guarantee of zero bugs.**
 
 The results cover the files and the environment described. They do not prove advanced resistance to reverse engineering, confidentiality against root, or the security of untested systems. The measured evidence is in `docs/reports/` (regenerated with `scripts/regen-reports.sh`, not hand-edited).
 
-> **Note on version naming.** The anti-root bytecode layer and the full-obfuscation work were developed internally under the **"2.0" codename**, and several passes below still refer to "the 2.0 architecture / tree / loaders". Nothing has been published yet: this work ships as part of Envelock's **first 1.0.0 release** (every anti-root/obfuscation capability is opt-in and off by default). "2.0" in this file is that development codename, not a released version.
+> **Note on version naming.** The anti-root bytecode layer and the full-obfuscation work were developed internally under the **"2.0" codename**, and several passes below still refer to "the 2.0 architecture / tree / loaders". This work shipped in Envelock **1.0.0, the first release** (every anti-root/obfuscation capability is opt-in and off by default). "2.0" in this file is that development codename, not a released version.
 
 ## Pass 1: threat model and cryptography (v2)
 

@@ -6,7 +6,7 @@
 
 Avoid shipping PHP in readable text and raise the cost of extracting it. Files are protected at rest and their authenticity is checked before decrypting them. There is no intent to create a trusted environment inside a server fully controlled by the adversary. No software protection is absolute — any program that runs on a machine its owner controls can ultimately be inspected or decompiled; the goal here is to raise that cost, not to promise the impossible.
 
-This is a prototype, without independent audit. The functional tests do not demonstrate the absence of vulnerabilities. It must not be sold as equivalent in maturity or resistance to a commercial encoder.
+This is a prototype without an accredited independent audit (the reviews in [AUDITORIA.md](AUDITORIA.md), external ones included, are not a certification). The functional tests do not demonstrate the absence of vulnerabilities. It must not be sold as equivalent in maturity or resistance to a commercial encoder.
 
 ## Adversaries
 
@@ -68,13 +68,13 @@ Compromising a server's identity file affects the projects whose keys it contain
 
 ## Custody and distribution
 
-**Never deliver/publish:** `owner.json`, recipient descriptors (`recipient*.json`), server identity files (`identity*.bin`), original sources, compilation objects, encoder caches, sensitive logs, debug symbols or backups of these files. The loader module is public (generic, without keys).
+**Never deliver/publish:** `owner.json`, recipient descriptors (`recipient*.json`), server identity files (`identity*.bin`), the key store (`store.sqlite`) and its backups, the master password's recovery code, original sources, compilation objects, encoder caches, sensitive logs, debug symbols or backups of these files. The loader module is public (generic, without keys).
 
 **Binaries in this checkout.** Compiled files are restricted by `scripts/check_release.py` to allowed, manifest-listed areas, with third-party files also checked against their manifest. In the complete distribution `prebuilt/` holds the 21 prebuilt loaders (six Linux x86-64 `.so`, ten Windows x64 `.dll`, five macOS Apple-silicon `.so`, all built, tested and attested by `.github/workflows/release.yml`), the Linux and Windows assistants (the macOS one is an attested Release asset), the portable Python distributions and the wheel bundle, each listed in `prebuilt/SHA256SUMS`; the source-only distribution ships none of them. See [prebuilt/README.md](../prebuilt/README.md). The upstream source trees of CPython and of the Python libraries (with the OpenSSL they bundle) are in `third_party/` of the complete distribution only, checked against `third_party/SHA256SUMS`. Install trusted dependencies against `requirements.lock`; this checks downloaded artifacts against the recorded hashes, but does not authenticate the repository or its lock file. The optional launchers use `-E -s` if a separately supplied portable interpreter is present; protect that interpreter and its libraries against modification. A hash list stored alongside a binary proves consistency, not origin: verify the source and distribution before trusting it.
 
 The server's identity file contains the recipient's X25519 private key: protect it with `0600` permissions, the right owner and outside the document root. Anyone who reads it can decrypt the packages addressed to that server.
 
-Use a trusted packaging machine, encrypted disk, a dedicated user, restrictive ACL/permissions, encrypted backups and private CI with no traces of secrets. Private JSONs are encrypted by default (scrypt with fixed parameters and AES-GCM); the unencrypted mode requires an explicit `--no-encrypt`, prints a warning, and is meant only for throw-away test material. Strong passwords, backups and ACLs are still necessary. Do not put keys or passwords in shell parameters: the commands receive paths, not key values; `ENVELOCK_PASSWORD_FILE` points to a restricted file.
+Use a trusted packaging machine, encrypted disk, a dedicated user, restrictive ACL/permissions, encrypted backups and private CI with no traces of secrets. Private JSONs are encrypted by default (scrypt with fixed parameters and AES-GCM); the unencrypted mode requires an explicit `--no-encrypt`, prints a warning, and is meant only for throw-away test material. Strong passwords, backups and ACLs are still necessary. Do not put keys or passwords in shell parameters: the commands receive paths, not key values; `ENVELOCK_PASSWORD_FILE` (and, for the store, `ENVELOCK_MASTER_PASSWORD_FILE`, `ENVELOCK_NEW_MASTER_PASSWORD_FILE`, `ENVELOCK_BACKUP_PASSWORD_FILE` and `ENVELOCK_RECOVERY_CODE_FILE`) point to restricted files.
 
 To produce binaries, compile without `-g` and apply each platform's hardening and code-signing practices after validating them. Stripping symbols modestly increases difficulty, it does not constitute a cryptographic barrier. Keep OpenSSL/PHP and dependencies up to date and review licenses when redistributing libraries.
 
@@ -111,7 +111,7 @@ no decrypted PHP source in the process for a `zend_compile_file` hook, a modifie
 reader to recover. The Ed25519 signature verified before decryption is the trust boundary, but the
 deserializer still **treats a signed image as hostile** (defense-in-depth): every check is
 fail-closed — branch and jump targets must land on a real opline of the same op_array, interface and
-trait names cannot be NULL, and on PHP 8.5 stray `IS_PTR` zvals are rejected — on top of the
+trait names cannot be NULL, and on PHP 8.5 and 8.6 stray `IS_PTR` zvals are rejected — on top of the
 earlier fuzzing-driven ownership-map and overlap-refusal hardening (see FORMATO.md). Verified on PHP 8.4: a package built this way runs a test application with output
 identical to the plain sources, and no PHP text — neither syntax nor the program's own identifiers —
 appears anywhere in the package. Identifiers still exist inside the image (they are the program);
@@ -152,11 +152,12 @@ process, OPcache off, best of 7 runs): 25 µs/file plain, 179 µs/file protected
 174 µs/file in bytecode mode — **at parity**, the difference being within run-to-run noise. The
 per-file cost is dominated by the container (unwrap, decrypt, verify), not by compiling, so the
 engine-level gain from not compiling (94.5 µs to load an image against 534.4 µs to compile one
-5.7 KiB source, measured in process) does not show up at this file size. The bench starts a fresh
-process per run, so it measures the cold path; the warm path cannot be measured inside one process
-at all, because PHP refuses to declare the same function twice and a package therefore cannot be
-loaded twice by one worker. Bytecode is not slower than what it replaces, which is the bar this
-project sets, and the gain it is meant to bring waits on the cache described above.
+5.7 KiB source, measured in process) does not show up at this file size. The bench also measures
+warm requests (`php-cgi -T`, one process serving many requests): on the published 1.2.0 loader, PHP
+8.4 with 300 files of about 19 KB, bytecode took 234.1 µs/file against 282.7 for an encrypted default
+pack (best of 9 rounds; on a CPU without SHA instructions the first request of each worker is slower,
+`docs/RENDIMIENTO.md`). On warm requests bytecode is not slower than what it replaces, which is the
+bar this project sets; a per-worker image cache (above) would add more.
 
 **Secret memory for the private keys (`envelock.secret_memory`, objective O2).** The identity private
 key is the one thing in the process that decrypts everything addressed to this installation, so it
@@ -194,6 +195,6 @@ Stated plainly, because a guarantee that cannot be checked is worth nothing:
   that is now a regression test). The kernel clears secret-memory pages itself when the last
   mapping and descriptor go, and nothing else can read them before that.
 
-Cryptographic and C/Zend audit; fuzzing with ASan/UBSan and a malformed signed corpus; review of lifecycles in fatal errors; multithread/ZTS testing; FPM/Apache SAPI; stress and performance; native Windows/macOS matrix; compatibility with extensions that intercept compilation; update strategy and binary signing; secret management/rotation and recovery after compromises.
+Cryptographic and C/Zend audit; fuzzing with ASan/UBSan and a malformed signed corpus; review of lifecycles in fatal errors; multithread/ZTS testing; FPM/Apache SAPI; stress and performance; testing on real macOS hardware outside CI; compatibility with extensions that intercept compilation; update strategy and binary signing; secret management/rotation and recovery after compromises.
 
 If a part must remain secret even against the server owner, it must not be executed as decrypted PHP under their control. This requirement cannot be achieved by adding more AES layers to the same offline loader.

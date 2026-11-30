@@ -16,8 +16,8 @@ requires). Microseconds per protected file:
 |---|---|---|
 | Plain PHP (unprotected) | ~4 | compile + execute |
 | Protected, **cold** (first request a worker serves) | ~130–180 | Ed25519 signature verify **+** X25519 key agreement **+** AES-GCM decrypt **+** compile |
-| Protected, **warm** (later requests, same worker) | ~10 | AES-GCM decrypt **+** SHA-256 **+** compile |
-| Bytecode mode vs source mode | ≈ equal (±4) | deserialize instead of compile |
+| Protected, **warm** (later requests, same worker) | ~10 | AES-GCM decrypt **+** cache digest (SHA-256 or BLAKE2b) **+** compile |
+| Bytecode mode vs source mode (1.2.0) | faster on warm requests (−17 % on 19 KB files); a slower first request per worker on CPUs without SHA instructions | deserialize instead of compile |
 
 Primitive costs on this hardware: Ed25519 verify ≈ 155 µs, X25519 ≈ 32 µs, AES-256-GCM is hardware
 accelerated and negligible by comparison.
@@ -26,16 +26,18 @@ Two facts decide everything:
 
 1. **The expensive part is asymmetric crypto, and it is paid once per worker, not once per request.**
    The loader keeps two per-worker caches (module globals, destroyed at worker shutdown, never
-   cleared between requests): the SHA-256 of every container whose Ed25519 signature was already
-   verified, and the content key of every package (so the X25519 key agreement runs **once per
+   cleared between requests): the cache digest (SHA-256, or BLAKE2b on CPUs without SHA
+   instructions; `envelock.cache_digest`, below) of every container whose Ed25519 signature was
+   already verified, and the content key of every package (so the X25519 key agreement runs **once per
    package**, not per file). Nothing decrypted is cached — only the verification result and the
    symmetric key (the key is held in locked, non-dumpable memory). So the first request a worker
    serves pays the full ~155 µs/file; every later request that worker serves pays only decrypt +
    compile.
 
-2. **Bytecode mode is not faster than source mode.** It is chosen for the anti-root property
-   (objective O1: no decrypted source in the package or in memory), not for speed. Do not expect a
-   latency gain from it.
+2. **Choose bytecode mode for protection, not for speed.** It exists for the anti-root property
+   (objective O1: no decrypted source in the package or in memory). Since 1.2.0 it is also faster than
+   source mode on warm requests (measured below), but the first request each worker serves is slower
+   on CPUs without SHA instructions, so the gain depends on the hardware and on how long workers live.
 
 The one cost that is genuinely per-request, and cannot be cached away, is **re-compilation**: the
 loader refuses OPcache's shared-memory cache for protected files (it would persist decrypted opcodes
@@ -174,10 +176,11 @@ manifest's single signature.
 file (one Ed25519 signature over the whole list). With `envelock.manifest_fastpath=1`, once that
 manifest has verified (its bytes are read and hashed every request, bound to this release; the
 Ed25519 verification itself runs once per worker for the same bytes, see below), each
-listed digest is seeded into the per-worker verified cache. A later protected file whose own SHA-256
-is in that set is then vouched for by the (single) trusted developer who signed the manifest, so
-`envelock_signature_ok()` returns without the per-file Ed25519. The per-file signatures **stay in the
-package**; the loader just stops re-verifying bytes a stronger, already-verified manifest covers.
+listed digest is seeded into a per-worker table of its own (once per worker for the same manifest).
+A later protected file whose own SHA-256 is in that set is then vouched for by the (single) trusted
+developer who signed the manifest, so `envelock_signature_ok()` returns without the per-file Ed25519.
+The per-file signatures **stay in the package**; the loader just stops re-verifying bytes a stronger,
+already-verified manifest covers.
 
 **Fail-closed, by construction.** Altered bytes hash differently, miss the seeded set, and take the
 full per-file verify (which then fails). A missing or wrongly signed manifest refuses the request and
@@ -197,14 +200,16 @@ the flag off, nothing is seeded and the path is byte-for-byte the previous behav
 
 - Only when `--enforce-manifest` is active; a missing or unverified manifest must refuse to run, as
   it does today — never fall back to "no verification".
-- The per-file hash must be compared against the manifest **before** decrypt/execute, every request
-  (this is cheap and already computed for the verified-cache lookup).
+- The per-file hash must be compared against the manifest **before** decrypt/execute. Every request
+  recomputes the cache digest of the whole file: bytes this worker already matched against the
+  manifest are found in the verified cache, and any other bytes are hashed with SHA-256 and compared
+  again (on a CPU without SHA instructions that is a second digest, paid once per file and worker).
 - The manifest signature itself is verified per worker, and bound to the package release (project and
   release offsets are checked every request). Until 2026-11-17 the code verified it on **every
   request**, once per package — an Ed25519 verification (~120–155 µs) on each request of a default
   pack, for bytes the worker had already verified. It is now verified the first time a worker sees
-  those exact bytes and found afterwards by their SHA-256 in the verified cache (a key that cannot
-  match a container's); changed bytes are verified again, and fail. The per-file presence check and
+  those exact bytes and found afterwards by their cache digest in the verified cache (a key that
+  cannot match a container's); changed bytes are verified again, and fail. The per-file presence check and
   the release binding still run on every request.
 
 ## Licences bound to the machine or the IP
@@ -225,17 +230,17 @@ manifest that no longer runs on every request is about 1 % of such a request the
 one verification per request before and none after the first, and 0.8 % fewer instructions. WSL1 makes
 system calls expensive, so on a native Linux server the licence gain is smaller in absolute terms.
 
-**Review findings (resolved):** per-file verification stays available simply by leaving the flag off
-(default). The `signer` identity a seeded file records becomes the manifest's signer; the review
-confirmed this is fail-closed, not a weakening — in a correctly packed single-developer package the
-manifest and every file share the same developer index, and where they differ the mismatch only
-triggers *extra* refusals (the per-package roots check and include-protection tighten, never relax),
-never a bypass. The SHA-256 ranges on both sides are the whole on-disk file, so the hash + the signed
-manifest leave no gap the per-file signature was closing. Two performance (non-security) notes from
-the review were addressed: seeding leaves headroom below the verified-cache cap so inert asset
-digests cannot evict warm entries, and a signed-but-malformed manifest that seeds a few entries
-before being refused is harmless (every seeded digest is developer-authentic; the request still
-fails closed).
+**Review findings (resolved):** per-file verification stays available by setting
+`envelock.manifest_fastpath=0`. The `signer` identity a seeded file records becomes the manifest's
+signer; the review confirmed this is fail-closed, not a weakening — in a correctly packed
+single-developer package the manifest and every file share the same developer index, and where they
+differ the mismatch only triggers *extra* refusals (the per-package roots check and
+include-protection tighten, never relax), never a bypass. The SHA-256 ranges on both sides are the
+whole on-disk file, so the hash + the signed manifest leave no gap the per-file signature was
+closing. Two performance (non-security) notes from the review were addressed: seeding leaves headroom
+below the verified-cache cap so inert asset digests cannot evict warm entries, and a
+signed-but-malformed manifest that seeds a few entries before being refused is harmless (every
+seeded digest is developer-authentic; the request still fails closed).
 
 ## Smaller per-file and per-call costs (2026-11-17)
 
@@ -265,7 +270,7 @@ No cryptographic change — each bundle is still signed and encrypted.
 - Trade-off: a bundle is decrypted whole even if one class is used, so group by module cohesion, not
   the whole app into one file. Keep one-class-per-file only where a PSR-4 autoloader requires it.
 
-## The verification cache's digest (`envelock.cache_digest`, next version)
+## The verification cache's digest (`envelock.cache_digest`, since 1.2.0)
 
 A warm worker no longer verifies a signature, but it still has to recognise the file: it hashes the
 WHOLE container on every request (ciphertext included, since anyone holding the content key could
@@ -278,18 +283,60 @@ faster in software (measured with OpenSSL on a Core i3-9100: SHA-256 about 470 M
 are unchanged. `envelock.cache_digest` (default `auto`; `sha256` or `blake2b` force one) is read at
 startup, and phpinfo() shows the one in use.
 
-Measured with `scripts/bench.py`'s warm arm (PHP 8.4.27 NTS, `php-cgi -T 40`, 150 files of about
-20 KB, that CPU without SHA instructions, WSL1, min of 5 alternated rounds; µs per file):
+### 1.1.2 against 1.2.0, measured on the published loaders
 
-| | Plain PHP, no OPcache | Source mode | Default pack (runtime manifest) | Bytecode mode |
-|---|---|---|---|---|
-| 1.1.2 | 268.4 | 330.2 | 340.1 | 295.9 |
-| Now | 268.4 | 312.1 (−5.5 %) | 329.2 (−3 %) | 234.7 (−21 %) |
+The published Linux x86-64 loaders for PHP 8.4 (8.4.27 NTS), each package made by its own version's
+encoder with `pack`'s defaults (runtime manifest on), OPcache off in every case, on the Core i3-9100
+above (no SHA instructions, so 1.2.0 uses BLAKE2b): a VMware virtual machine with 2 vCPUs, under WSL1.
+Each case is a `php-cgi -T` process serving many requests: the first request is the **cold** one
+(nothing cached in that worker yet), the rest are **warm** (what a PHP-FPM worker serves all day).
+9 rounds, cases alternated and the version order reversed every round. "Best" is the lowest value of
+the 9 rounds, the cost without outside interference; "typical" is the median. Lower is faster.
 
-Source mode's overhead over plain PHP fell from 62 to 44 µs per file (−29 %), and bytecode mode is
-now 13 % faster than the same code unencrypted without OPcache (it was 10 % slower). Where the CPU
-has SHA instructions nothing changes in the digest (SHA-256 was already fast there). Bytecode mode
-also no longer wipes the request buffer's public ciphertext on every request.
+**A project of 300 PHP files of about 19 KB**, µs per file, warm requests:
+
+| | Best | Typical |
+|---|---|---|
+| Plain PHP, no OPcache | 268.5 | 403.2 |
+| Encrypted, 1.1.2 | 329.4 (+23 %) | 497.9 |
+| Encrypted, 1.2.0 | **282.7 (+5 %)** | **443.3** |
+| Bytecode mode, 1.1.2 | 309.0 (+15 %) | 417.6 |
+| Bytecode mode, 1.2.0 | **234.1 (−13 %)** | **408.7** |
+
+What encryption adds to each file on a warm request fell from 61 to 14 µs (best values), and bytecode
+mode is now faster than the same code unencrypted without OPcache: it skips the compiler.
+
+**A real Laravel 13 application** (route `/widgets`: routing, a SQLite query, a session write, JSON),
+ms per request, warm requests:
+
+| | Best | Typical |
+|---|---|---|
+| Plain, no OPcache | 224.9 | 378.4 |
+| Own code encrypted (26 files), 1.1.2 | 233.5 (+4 %) | 383.1 |
+| Own code encrypted (26 files), 1.2.0 | 230.2 (+2 %) | 330.0 |
+| Everything encrypted, `vendor/` too (8 235 files), 1.1.2 | 316.4 (+41 %) | 488.1 |
+| Everything encrypted, `vendor/` too (8 235 files), 1.2.0 | 337.2 (+50 %) | 443.6 |
+
+Encrypting the application's own code, the recommended setup, costs 2–4 %. Encrypting `vendor/` as
+well costs 40–50 % on every page, which is why it is not recommended. Between the two versions there
+is no measurable difference here: this machine varies by 10–15 % from round to round, more than the
+difference (in the typical values the order is even reversed).
+
+**The first request of each worker, bytecode mode, CPUs without SHA instructions.** It is slower in
+1.2.0: about 130 µs more per file (cold medians: 770 → 899 µs in this run, 653 → 786 in a second run
+of 9 rounds), paid once per file and worker. With the runtime manifest on (the default), a file the
+worker has not seen yet is hashed twice on such a CPU: with the cache digest (BLAKE2b) and with
+SHA-256, the digest the signed manifest lists. 1.1.2 used SHA-256 for both, a single pass. Bytecode
+images, about ten times the size of their source, make the second pass visible; in source mode it is
+within the noise. Forcing `envelock.cache_digest=sha256` removes it (cold median 583 µs in that
+second run) but gives up the warm gain on that CPU (best 291.5 instead of 239.9 µs). The warm saving
+(75 µs per file in the best values) pays the extra digest back within a few requests of each worker,
+so the default stays `auto`; `sha256` is for workers that serve very few requests each (a low
+`pm.max_requests`, CGI). Where the CPU has SHA instructions, 1.2.0 already uses SHA-256 and the file
+is hashed once, as in 1.1.2 (not measured here: this CPU has none).
+
+Bytecode mode also no longer wipes the request buffer's public ciphertext on every request. The
+absolute numbers are inflated by the virtual machine: compare the rows, not the times across machines.
 
 ## Safe micro-optimizations (no security change)
 

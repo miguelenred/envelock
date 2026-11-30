@@ -2,10 +2,11 @@
 
 [English](../../third_party/README.md) · **Español** (traducción; si hay diferencias, prevalece el original en inglés)
 
-Envelock incluye el código fuente de todas las bibliotecas externas que usa y de CPython, para que
-el proyecto pueda auditarse y recompilarse sin descargar nada. (Las bibliotecas compiladas dentro
-del Python portátil —OpenSSL 3.5, SQLite, Tcl/Tk…— se referencian, no se copian: consulta
-[prebuilt/README.md](PREBUILT.md#python-portátil-python).) Cómo compilarlas:
+La distribución completa incluye el código fuente de todas las bibliotecas externas que usa Envelock
+y de CPython, para que el proyecto pueda auditarse y recompilarse sin descargar nada; la
+distribución solo de código fuente (y el repositorio Git) solo lleva `php-parser/`. (Las
+bibliotecas compiladas dentro del Python portátil —OpenSSL 3.5, SQLite, Tcl/Tk…— se referencian,
+no se copian: consulta [prebuilt/README.md](PREBUILT.md#python-portátil-python).) Cómo compilarlas:
 [docs/BUILDING.md](BUILDING.md). Sus formas compiladas están en [`prebuilt/`](PREBUILT.md).
 
 | Carpeta | Qué es | La usa | Licencia |
