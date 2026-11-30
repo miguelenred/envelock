@@ -510,6 +510,12 @@ RUN --mount=type=bind,from=ghcr.io/php/pie:bin,source=/pie,target=/usr/local/bin
   usan musl y necesitan un loader compilado en esa imagen
   (<https://github.com/docker-library/docs/blob/master/php/README.md>). Comprueba cualquier imagen con
   `docker run --rm <image> ldd --version`.
+- Desde PHP 8.6 las imágenes oficiales son thread-safe (ZTS) por defecto —`8.6`, `8.6-cli`, `8.6-fpm`,
+  `8.6-apache` y sus variantes `-bookworm`/`-trixie`— y solo las etiquetas `-nts` (`8.6-nts`,
+  `8.6-nts-bookworm`, `8.6-nts-alpine`) no lo son. El loader precompilado de 8.6 es no thread-safe: usa una
+  etiqueta `-nts` o, en una imagen ZTS, un loader compilado en esa imagen (los loaders thread-safe solo
+  ejecutan paquetes de código fuente, sin modo bytecode). Compruébalo con
+  `docker run --rm <image> php -i | grep "Thread Safety"`.
 - El fichero de identidad debe llegar como **fichero regular**, propiedad de root (el proceso maestro
   de FPM arranca como root en las imágenes oficiales) y con modo `0600`. Los secrets de Docker y
   Compose son ficheros regulares. **Los volúmenes de secrets de Kubernetes presentan cada clave como un

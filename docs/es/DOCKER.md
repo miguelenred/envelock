@@ -44,7 +44,10 @@ para el que se escribió.
 | `ghcr.io/miguelenred/envelock:<version>-php8.6` | 8.6 |
 
 `<version>` es la versión de Envelock, por ejemplo `1.2.0`. Cada imagen lleva el último parche de su
-versión de PHP en el momento de publicarse (por ejemplo 8.4.28). Comprueba cuál tienes:
+versión de PHP en el momento de publicarse (por ejemplo 8.4.28). Se construyen sobre las imágenes oficiales
+`php:8.x-cli-bookworm`, salvo la 8.6, sobre `php:8.6-nts-bookworm`: desde PHP 8.6 las imágenes oficiales
+son thread-safe (ZTS) por defecto y solo las etiquetas `-nts` no lo son, y el loader de estas imágenes es
+el no thread-safe. Comprueba cuál tienes:
 
 ```bash
 docker run --rm ghcr.io/miguelenred/envelock:1.2.0-php8.4 php -v

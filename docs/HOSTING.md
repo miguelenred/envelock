@@ -498,6 +498,11 @@ RUN --mount=type=bind,from=ghcr.io/php/pie:bin,source=/pie,target=/usr/local/bin
   (glibc 2.36): the prebuilt loader fits both; the `-alpine` variants use musl and need a loader built
   in that image (<https://github.com/docker-library/docs/blob/master/php/README.md>). Check any image with
   `docker run --rm <image> ldd --version`.
+- From PHP 8.6 the official images are thread-safe (ZTS) by default — `8.6`, `8.6-cli`, `8.6-fpm`,
+  `8.6-apache` and their `-bookworm`/`-trixie` variants — and only the `-nts` tags (`8.6-nts`,
+  `8.6-nts-bookworm`, `8.6-nts-alpine`) are not. The prebuilt 8.6 loader is non-thread-safe: use an
+  `-nts` tag, or on a ZTS image a loader built in that image (thread-safe loaders run source packages
+  only, no bytecode mode). Check with `docker run --rm <image> php -i | grep "Thread Safety"`.
 - The identity file must arrive as a **regular file**, owned by root (the FPM master starts as root
   in the official images) and mode `0600`. Docker and Compose secrets are regular files. **Kubernetes
   secret volumes present each key as a symbolic link** (into `..data/`), which the loader refuses

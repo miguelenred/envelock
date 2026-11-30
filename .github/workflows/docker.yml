@@ -39,7 +39,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # php:<version>-cli-bookworm multi-arch index digests, read 2026-11-29.
+          # php:<version>-cli-bookworm multi-arch index digests, read 2026-11-29. From 8.6 the official
+          # images are thread-safe (ZTS) by default and only the -nts tags are not; the prebuilt loader
+          # is NTS, so 8.6 uses php:8.6-nts-bookworm (the 1.2.0 release run failed on the ZTS one).
           - php: "8.2"
             image: php:8.2-cli-bookworm@sha256:97edc14a3ba82f8c310f0f7cc48f877e519f628c3e743cc65ef7c833e882312d
           - php: "8.3"
@@ -49,7 +51,7 @@ jobs:
           - php: "8.5"
             image: php:8.5-cli-bookworm@sha256:7594f2ba7a3bfef73dbf26d92b26d7247165a46040dc1950f015a9beb1242ccf
           - php: "8.6"
-            image: php:8.6-cli-bookworm@sha256:2f60422782f43c2c09507de56c8e9085aebcde8c8316b32332520383802115c4
+            image: php:8.6-nts-bookworm@sha256:eb88f17fa4c46194267995947598a9a4a325f18bd18b24ee7c4cdc672b07ace2
     steps:
       - name: Resolve the release version (no shell interpolation)
         id: v
@@ -65,10 +67,14 @@ jobs:
             echo "bad version: $ver" >&2; exit 1
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-          # latest moves only for the newest stable release, never for a by-hand rebuild, a
-          # prerelease or a backport published after a newer version.
+          # latest moves only to the newest stable release: never for a prerelease, an older version
+          # rebuilt by hand or a backport published after a newer version. A by-hand rebuild of the
+          # newest release moves it too, so latest is always one of the images attested below.
           newest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
-          if [ "$EVENT" = release ] && [ "$PRERELEASE" != true ] && [ "$newest" = "$ver" ]; then
+          if [ "$EVENT" != release ]; then
+            PRERELEASE="$(gh release view "$ver" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)"
+          fi
+          if [ "$PRERELEASE" != true ] && [ "$newest" = "$ver" ]; then
             echo "latest=true" >> "$GITHUB_OUTPUT"
           else
             echo "latest=false" >> "$GITHUB_OUTPUT"

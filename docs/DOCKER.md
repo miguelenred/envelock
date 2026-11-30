@@ -44,7 +44,10 @@ the server it was written for.
 | `ghcr.io/miguelenred/envelock:<version>-php8.6` | 8.6 |
 
 `<version>` is the Envelock release, for example `1.2.0`. Each image follows the latest patch of its
-PHP version at the time of the release (for example 8.4.28). Check what you got:
+PHP version at the time of the release (for example 8.4.28). They are built on the official
+`php:8.x-cli-bookworm` images, except 8.6 on `php:8.6-nts-bookworm`: from PHP 8.6 the official images are
+thread-safe (ZTS) by default and only the `-nts` tags are not, and the loader in these images is the
+non-thread-safe one. Check what you got:
 
 ```bash
 docker run --rm ghcr.io/miguelenred/envelock:1.2.0-php8.4 php -v
