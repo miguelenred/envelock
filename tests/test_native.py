@@ -887,10 +887,9 @@ def test_preflight_accepts_a_configured_loader(native, tmp_path):
 
 
 def _php_cgi():
-    """php-cgi of the PHP on PATH (next to it on Windows), or None."""
-    found = shutil.which("php-cgi")
-    if found:
-        return found
+    """php-cgi of the PHP on PATH -- the one next to it, or None. A php-cgi elsewhere on PATH belongs to
+    another PHP (a CI image's Homebrew PHP 8.5 next to the PHP 8.2 under test) and cannot load this
+    loader ("Module compiled with module API=..."), so it is never used."""
     cli = shutil.which("php")
     if cli:
         sibling = Path(cli).with_name("php-cgi.exe" if os.name == "nt" else "php-cgi")
@@ -2825,16 +2824,19 @@ def test_bytecode_auto_off_on_a_multi_developer_host(native, tmp_path):
 
 
 def test_bytecode_allow_directive_accepts_auto(native, tmp_path):
-    """envelock.allow_bytecode=auto is the documented automatic mode, the same as leaving it empty.
-    It used to be read as a boolean, i.e. as 0, refusing bytecode on every host. Off refuses
-    everywhere with its own message (not the multi-developer one)."""
+    """envelock.allow_bytecode=auto is the documented automatic mode and the default. It used to be
+    read as a boolean, i.e. as 0, refusing bytecode on every host. 0, Off and an empty value refuse
+    everywhere with their own message (not the multi-developer one): php.ini turns an unquoted Off into
+    the empty value, which used to mean automatic, so `allow_bytecode = Off` allowed bytecode."""
     if _bytecode_available(native) != "yes":
         pytest.skip("no bytecode layer for this PHP version")
     output, deploy = bytecode_pack(native, tmp_path, "autodir")
     deploy.mkdir(parents=True, exist_ok=True)
     for file in BYTECODE_APP:
         shutil.copyfile(output / file, deploy / file)
-    for value in ("auto", "AUTO", ""):
+    default = php(native, str(deploy / "use.php"))
+    assert default.returncode == 0 and default.stdout == BYTECODE_EXPECTED, default.stderr
+    for value in ("auto", "AUTO"):
         single = php(native, str(deploy / "use.php"), extra_ini=("-d", f"envelock.allow_bytecode={value}"))
         assert single.returncode == 0 and single.stdout == BYTECODE_EXPECTED, (value, single.stderr)
     owner_b = a.make_owner()
@@ -2843,7 +2845,7 @@ def test_bytecode_allow_directive_accepts_auto(native, tmp_path):
     auto_multi = php(native, str(deploy / "use.php"), identity=multi,
                      extra_ini=("-d", "envelock.allow_bytecode=auto"))
     assert auto_multi.returncode != 0 and "trusts more than one developer" in auto_multi.stderr
-    for value in ("0", "off"):
+    for value in ("0", "off", "Off", "no", ""):
         off = php(native, str(deploy / "use.php"), extra_ini=("-d", f"envelock.allow_bytecode={value}"))
         assert off.returncode != 0 and "envelock.allow_bytecode is off" in off.stderr, (value, off.stderr)
 
@@ -4932,6 +4934,9 @@ def test_o8_watermark_persists_under_a_long_lived_worker(tmp_path):
         # skipped silently everywhere, so this regression test never ran.
         if "openssl/sha.h" in build.stderr:
             pytest.skip("OpenSSL headers are not installed")
+        if "--wrap" in build.stderr and sys.platform == "darwin":
+            # Apple's linker has no --wrap; the clock logic is the same everywhere (Linux runs it).
+            pytest.skip("this linker has no --wrap for the simulated clock")
         pytest.fail("clock harness did not build: " + build.stderr[-2000:])
     run = subprocess.run([str(binp), str(tmp_path / "clk.state")], capture_output=True, text=True)
     assert run.returncode == 0, "the on-disk watermark did not follow the advance (ENV-01)"

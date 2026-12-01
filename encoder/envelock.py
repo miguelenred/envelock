@@ -3978,36 +3978,58 @@ echo json_encode(["files" => $out, "lits" => $lits, "lines" => $lines, "halted" 
 """
 
 
+def _php_lint_error_lines(php: str, sources: dict[str, bytes]) -> dict[str, int | None]:
+    """_php_lint_error_line for many sources at once, several `php -l` processes in parallel (each
+    still reads its source on STDIN: no plaintext is written to disk, ENC-16). The first error wins
+    when several sources fail; the lint itself is the same."""
+    if len(sources) <= 1:
+        return {name: _php_lint_error_line(php, data) for name, data in sources.items()}
+    from concurrent.futures import ThreadPoolExecutor
+    names = sorted(sources)
+    workers = max(1, min(16, os.cpu_count() or 2, len(names)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        lines = list(pool.map(lambda name: _php_lint_error_line(php, sources[name]), names))
+    return dict(zip(names, lines))
+
+
 def _vault_pass(files: dict[str, bytes], php: str = "php"
                 ) -> tuple[dict[str, bytes], dict[str, list[bytes]], list[str]]:
     """Replace runtime-position string literals with \\__envelock_lit(idx) calls and return the
     rewritten sources plus each file's ordered literal table (raw bytes). A literal that lands in a
     constant-expression context the state machine does not model (a property default, an enum case)
-    makes `php -l` fatal; that file's failing line is excluded and the pass re-runs, so a broken
-    file can never be produced. Line numbers are preserved (the call carries the literal's newlines),
-    which keeps the re-run's line exclusions valid."""
+    makes `php -l` fatal; that file's failing line is excluded and the file is rewritten again, so a
+    broken file can never be produced. Line numbers are preserved (the call carries the literal's
+    newlines), which keeps the re-run's line exclusions valid.
+
+    Only the files still failing are rewritten and linted again (each file is rewritten on its own),
+    and the lint runs several `php -l` in parallel: a tree of thousands of files used to be rewritten
+    and linted whole on every round, and did not finish on 13.6 k files (2026-12-01)."""
     exclude: dict[str, list[int]] = {name: [] for name in files}
     halted_names: set[str] = set()    # files with __halt_compiler(): passed through unvaulted (ENV-08)
-    done: set[str] = set()            # files that lint clean (their excludes no longer change)
-    inline: set[str] = set()          # files left entirely unvaulted (see GIVE_UP)
+    vaulted: dict[str, bytes] = {}
+    lits: dict[str, list[bytes]] = {}
+    clean: dict[str, bytes] = {}      # SHA-256 of the exact content each file linted clean with
+    pending = set(files)
     GIVE_UP = 64                      # a file needing more exclusions than this has pathologically
-    # many constant-expression literals: leave it entirely inline (safe, bounded) instead of
-    # relinting it O(N) times. This avoids the quadratic re-lint and the old "fails with >1000
-    # literals" determinism bug (external audit ENV-AUD-13); clean files are not relinted either.
-    for _ in range(len(files) * (GIVE_UP + 1) + 2):
-        active = {name: base64.b64encode(files[name]).decode() for name in files if name not in inline}
-        exc = {name: exclude[name] for name in active}
-        res = _run_php(php, VAULT_PHP, {"files": active, "exclude": exc}, "--vault-strings") if active else {"files": {}, "lits": {}, "lines": {}, "halted": []}
+    # many constant-expression literals: refuse it (fail closed, ENV-2026-29) instead of relinting it
+    # O(N) times (external audit ENV-AUD-13).
+    for _ in range(GIVE_UP + 2):
+        if not pending:
+            break
+        active = {name: base64.b64encode(files[name]).decode() for name in sorted(pending)}
+        res = _run_php(php, VAULT_PHP, {"files": active, "exclude": {n: exclude[n] for n in active}},
+                       "--vault-strings")
         halted_names.update(res.get("halted", []))
-        vaulted = {name: (files[name] if name in inline else base64.b64decode(res["files"][name]))
-                   for name in files}
+        for name in active:
+            vaulted[name] = base64.b64decode(res["files"][name])
+            lits[name] = [base64.b64decode(v) for v in res["lits"][name]]
+        errors = _php_lint_error_lines(php, {name: vaulted[name] for name in active})
         progressed = False
-        for name in files:
-            if name in done:
-                continue
-            line = _php_lint_error_line(php, vaulted[name])
+        for name in active:
+            line = errors[name]
             if line is None:
-                done.add(name)
+                clean[name] = hashlib.sha256(vaulted[name]).digest()
+                pending.discard(name)
                 continue
             if len(exclude[name]) >= GIVE_UP:
                 # Pathological file (very many constant-expression literals, e.g. typed properties).
@@ -4024,22 +4046,20 @@ def _vault_pass(files: dict[str, bytes], php: str = "php"
             # line. Converges even for multi-line property/enum declarations.
             after = [ln for ln in res["lines"][name] if ln >= line and ln not in exclude[name]]
             target = min(after) if after else line
-            if target not in exclude[name]:
-                exclude[name].append(target)
-                progressed = True
-            else:
+            if target in exclude[name]:
                 raise ValueError(f"--vault-strings could not produce a file that compiles: {name}")
-        if len(done) == len(files):
-            # Fail-closed re-lint: a broken file must never be produced.
-            for name in files:
-                if _php_lint_error_line(php, vaulted[name]) is not None:
-                    raise ValueError(f"--vault-strings could not produce a file that compiles: {name}")
-            lits = {name: ([] if name in inline else [base64.b64decode(v) for v in res["lits"][name]])
-                    for name in files}
-            return vaulted, lits, sorted(halted_names)
-        if not progressed:
+            exclude[name].append(target)
+            progressed = True
+        if pending and not progressed:
             raise ValueError("--vault-strings could not produce a file that compiles")
-    raise ValueError("--vault-strings could not produce a file that compiles")
+    if pending:
+        raise ValueError("--vault-strings could not produce a file that compiles")
+    # Fail closed: every file ships exactly the content that linted clean (a broken file must never
+    # be produced).
+    for name in files:
+        if clean.get(name) != hashlib.sha256(vaulted[name]).digest():
+            raise ValueError(f"--vault-strings could not produce a file that compiles: {name}")
+    return vaulted, lits, sorted(halted_names)
 
 
 # Compiles each file's source into a serialized zend_op_array (objective O1), so a protected file
