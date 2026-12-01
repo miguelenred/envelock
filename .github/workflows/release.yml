@@ -215,6 +215,10 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src -e MINOR -e PHP -e SHA -e ARCH -e OT
           alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
           sh scripts/ci-build-musl.sh
+      # The container ran as root, so out/ is root's: the upload step (the runner's user) could not
+      # read it ("EACCES: permission denied, scandir .../out", CI 2026-12-01).
+      - name: Hand the result to the runner's user
+        run: sudo chown -R "$(id -u):$(id -g)" out
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: loader-linux-musl-${{ matrix.arch }}-${{ matrix.minor }}

@@ -76,6 +76,11 @@ llamadas: unos 15 ns más por llamada a función, y el bucle de despacho un 20 %
 compilados con un PHP CLI thread-safe de la misma compilación: la capa de bytecode guarda su
 estado por hilo e instala sus manejadores de fallos una sola vez, encadenados con los anteriores.
 
+**Bóveda de cadenas más rápida.** `--vault-strings` reescribe y vuelve a comprobar solo los
+ficheros que siguen fallando, con varios `php -l` a la vez (cada uno sigue leyendo su código por
+la entrada estándar, así que no se escribe nada descifrado en disco): unas 3,5 veces más rápido
+en un árbol de prueba de 300 ficheros, con la misma salida.
+
 **Correcciones.**
 - `envelock.allow_bytecode=auto` se leía como booleano, es decir como 0, y rechazaba el bytecode en
   todos los hosts. Ahora significa el modo automático, que es el valor por defecto: permitido donde

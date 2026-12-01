@@ -71,6 +71,11 @@ code: about 15 ns more per function call, and the dispatch loop about 20 % slowe
 compiled by a thread-safe PHP CLI of the same build: the bytecode layer keeps its state per
 thread and installs its crash handlers once, chaining to the previous ones.
 
+**Faster string vault.** `--vault-strings` rewrites and lints again only the files that
+still fail, several `php -l` at a time (each still reads its source on standard input, so
+nothing decrypted is written to disk): about 3.5 times faster on a 300-file test tree, with
+the same output.
+
 **Fixes.**
 - `envelock.allow_bytecode=auto` was read as a boolean, i.e. as 0, and refused bytecode on every host.
   It now means the automatic mode, which is the default: allowed where the identity file trusts a

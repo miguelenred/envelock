@@ -146,6 +146,7 @@ void envelock_file_cache_serialize(envelock_persistent_script *script,
 void envelock_file_cache_unserialize(envelock_persistent_script *script, void *buf, size_t size);
 void envelock_file_cache_unserialize_cleanup(void);
 void envelock_file_cache_unserialize_abandon(void);
+void envelock_file_cache_thread_end(void);
 
 /* ZEND_ALIGNED_SIZE is OPcache's own macro (upstream zend_shared_alloc.h): the persistence code
  * lays structures out at the platform's natural alignment, and the image must reproduce that

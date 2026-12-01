@@ -1024,6 +1024,65 @@ def test_licence_format_2_refusals():
         a.issue_licence(a.make_owner(), ip=b"\x01" * 32, project=b"\x02" * 16)
 
 
+def test_licence_format_2_this_and_private_addresses():
+    """Independent review 2026-12-01: in format 2 one listed address is enough, and 'this' would list
+    the virtual addresses many machines share (Docker's 172.17.0.1, VirtualBox NAT's 10.0.2.15), so a
+    copy on any machine with Docker would pass. 'this' is refused there; a private address warns."""
+    with pytest.raises(ValueError, match="name each server address"):
+        a.resolve_licence_request(ips=["this"], project=str(uuid.uuid4()))
+    with pytest.raises(ValueError, match="name each server address"):
+        a.resolve_licence_request(ips=["this", "203.0.113.5"])
+    private = a.resolve_licence_request(ips=["10.1.2.3", "8.8.8.8"])
+    assert any("10.1.2.3 is a private address" in w for w in private["warnings"])
+    assert not any("8.8.8.8 is a private" in w for w in private["warnings"])
+    # Format 1's 'this' (the whole IPv4 set, every address must match) is unchanged.
+    assert a.resolve_licence_request(ips=["this"])["format"] == 1 if a.host_ipv4_addresses() else True
+
+
+def test_verify_licence_refuses_what_the_loader_refuses():
+    """verify_licence applies envelock_licence_parse's structural checks, so a hand-made licence the
+    loader would refuse is not reported valid here (independent review 2026-12-01). Each case is
+    signed, so only the layout is wrong."""
+    owner = a.make_owner()
+    signer = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(owner["signing_private"]))
+    keys = [owner["signing_public"]]
+
+    def signed(body):
+        return bytes(body) + signer.sign(bytes(body))
+
+    good = a.issue_licence(owner, domains=[a.domain_hash("a.example")], expires=2 ** 40)
+    assert a.verify_licence(good, keys)["format"] == 2
+    many = a.LICENCE_BIN_MAGIC + bytes([2, a.LICENCE_FIELD_DOMAIN]) + b"\0" * 8 + b"\0" * 32 + \
+        b"\0" * 16 + bytes([17, 0]) + b"".join(a.domain_hash(f"d{i}.example") for i in range(17))
+    bad_bit = bytearray(good[:-64])
+    bad_bit[9] |= 0x40
+    no_flag = bytearray(good[:-64])
+    no_flag[9] &= ~a.LICENCE_FIELD_DOMAIN
+    zero_entry = bytearray(good[:-64])
+    zero_entry[68:100] = b"\0" * 32
+    v1 = bytearray(a.issue_licence(owner, expires=2 ** 40)[:176])
+    v1[150] = 1
+    for label, body in (("17 entries", many), ("unknown bit", bad_bit), ("flag", no_flag),
+                        ("zero entry", zero_entry), ("v1 padding", v1)):
+        with pytest.raises(ValueError, match="malformed"):
+            a.verify_licence(signed(body), keys)
+
+
+def test_inspect_shows_format_2_bindings(tmp_path):
+    """`envelock inspect` of a format 2 licence shows its lists and project, not 'any' (independent
+    review 2026-12-01)."""
+    owner = a.make_owner()
+    project = str(uuid.uuid4())
+    path = tmp_path / "l.bin"
+    path.write_bytes(a.issue_licence(owner, domains=[a.domain_hash("a.example")],
+                                     ips=[a.ip_address_hash("203.0.113.5")],
+                                     project=uuid.UUID(project).bytes))
+    shown = a.inspect_path(path)
+    assert shown["format"] == 2 and shown["project"] == project
+    assert shown["domain"] == [a.domain_hash("a.example").hex()]
+    assert shown["ip"] == [a.ip_address_hash("203.0.113.5").hex()]
+
+
 def test_canonical_ip_address():
     """The text a format 2 licence hashes is the loader's (envelock_ip_text): dotted quad, RFC 5952
     IPv6; addresses a server never matches are refused with a reason."""

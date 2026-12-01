@@ -59,6 +59,9 @@ int envelock_bc_emit_file(zend_file_handle *file_handle, unsigned char **image_o
 /* What the following emits bind their images to: 0 the exact PHP build (the default), 1 its minor
  * version (see the compat byte above). Per thread. */
 void envelock_bc_emit_set_compat(int minor);
+/* Frees the current thread's per-thread blocks of the bytecode layer (shim globals, the walk's
+ * tables); called from GSHUTDOWN, which runs per thread under ZTS. A no-op without ZTS. */
+void envelock_bc_thread_end(void);
 
 #if defined(ENVELOCK_BCRUN)
 /* TEST ONLY (C-05): when true, envelock_bc_emit_file compiles like the emitters before C-05 (DO_UCALL

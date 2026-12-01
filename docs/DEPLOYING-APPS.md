@@ -288,7 +288,9 @@ Notes from the runs:
   Drupal, Joomla and PrestaShop) and Drupal's unserialise of cached objects. WordPress renders its home
   but is unsafe elsewhere. Leave it off for a CMS.
 - **`--vault-strings` is impractical on a very large tree** (it did not finish on Drupal's 13.6 k files
-  in >10 min) and broke the WordPress render. Treat it as a per-file, test-it tool, not a whole-CMS flag.
+  in >10 min; from the release after 1.2.0 only the files that fail are rewritten and linted again,
+  several at a time — about 3.5× faster on a 300-file test tree, not re-measured on Drupal) and broke
+  the WordPress render. Treat it as a per-file, test-it tool, not a whole-CMS flag.
 
 **Universal safe set (all four CMSs, byte-identical):** encryption + bytecode + signed manifest +
 `--encode-strings` + `--obfuscate` + `--obfuscate-flow` + `--obfuscate-methods` + `--include-protection`

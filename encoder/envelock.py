@@ -1804,7 +1804,7 @@ def inspect_path(path: Path) -> dict:
         # A signed license (its signature is not checked here — use 'licence verify' for that). Only
         # its non-secret constraints are shown (audit 2026-11, C-33: inspect now recognises it).
         lic = parse_licence(data)
-        return {
+        shown = {
             "kind": "envelock-licence",
             "format": lic["format"],
             "expires": _utc_text(lic["expires"]) if lic["expires"] else "never",
@@ -1814,6 +1814,14 @@ def inspect_path(path: Path) -> dict:
             "note": "signature not verified here; the loader verifies it at start-up against the "
                     "developers trusted in the server's identity file",
         }
+        if lic["format"] == LICENCE_FORMAT_V2:
+            # Format 2 keeps its bindings in lists (and may name a project): showing the empty format 1
+            # slots as "any" read as an unbound licence (independent review 2026-12-01).
+            shown.update({
+                "project": str(uuid.UUID(bytes=lic["project"])) if lic["project"] != ZERO16 else "any",
+                "domain": [d.hex() for d in lic["domains"]] or "any",
+                "ip": [i.hex() for i in lic["ips"]] or "any"})
+        return shown
     # Not a protected package, identity store or license: the only remaining kind is a JSON config.
     # Any non-JSON input (binary, wrong encoding) becomes a clean error, never a raw
     # UnicodeDecodeError/JSONDecodeError traceback (ENV-18: inspect validates its input).
@@ -5247,6 +5255,34 @@ def parse_licence(blob: bytes) -> dict:
     return info
 
 
+def _licence_layout_problem(blob: bytes, licence: dict) -> str | None:
+    """What envelock_licence_parse() would refuse in a parsed licence, or None: unknown field bits,
+    more entries than the loader holds, all-zero entries, a field bit without its data (or data
+    without its bit), format 1's padding not zero. So the encoder's verdict is the loader's."""
+    fields = licence["fields"]
+    v2 = licence["format"] == LICENCE_FORMAT_V2
+    known = (LICENCE_FIELD_EXPIRY | LICENCE_FIELD_MACHINE | LICENCE_FIELD_DOMAIN | LICENCE_FIELD_IP
+             | (LICENCE_FIELD_PROJECT if v2 else 0))
+    if fields & ~known:
+        return "a constraint this version does not know"
+    if not v2 and blob[114:176] != b"\x00" * 62:
+        return "non-zero reserved bytes"
+    if len(licence["domains"]) > LICENCE_V2_ENTRIES or len(licence["ips"]) > LICENCE_V2_ENTRIES:
+        return f"more than {LICENCE_V2_ENTRIES} domains or addresses"
+    if any(entry == ZERO32 for entry in (*licence["domains"], *licence["ips"])):
+        return "an empty domain or address entry"
+    checks = (
+        (LICENCE_FIELD_EXPIRY, licence["expires"] != 0),
+        (LICENCE_FIELD_MACHINE, licence["machine"] != ZERO32),
+        (LICENCE_FIELD_DOMAIN, bool(licence["domains"])),
+        (LICENCE_FIELD_IP, bool(licence["ips"]) if v2 else licence["ip"] != ZERO32),
+    ) + (((LICENCE_FIELD_PROJECT, licence["project"] != ZERO16),) if v2 else ())
+    for bit, present in checks:
+        if bool(fields & bit) != present:
+            return "a constraint flag that does not match its data"
+    return None
+
+
 def verify_licence(blob: bytes, trusted_public_hex: list[str]) -> dict:
     """Check a license against the owner keys a server trusts. Returns the parsed license; raises
     ValueError naming the reason otherwise. Expiry is checked here too so the CLI reports the same
@@ -5254,6 +5290,9 @@ def verify_licence(blob: bytes, trusted_public_hex: list[str]) -> dict:
     licence = parse_licence(blob)
     if licence["format"] not in (LICENCE_FORMAT, LICENCE_FORMAT_V2):
         raise ValueError(f"unsupported license format {licence['format']}")
+    problem = _licence_layout_problem(blob, licence)
+    if problem:
+        raise ValueError(f"the license is malformed ({problem}); the loader refuses it")
     body, signature = blob[:-64], licence["signature"]
     keys = [k for k in trusted_public_hex if k]
     if any(ed25519_small_order(bytes.fromhex(k)) for k in keys):   # ENC-14: accepts forgeries
@@ -5741,14 +5780,23 @@ def resolve_licence_request(days: int | None = None, expires: str | None = None,
         for value in ips:
             if _HEX64.fullmatch(value):
                 raise ValueError("with several IP addresses, several domains or --project, give each "
-                                 "IP address itself (or 'this'), not a 64-hex hash")
-            listed = host_addresses() if value == "this" else [value]
-            if value == "this" and not listed:
-                raise ValueError("this host reports no IP address a licence can list")
-            for address in listed:
-                digest = ip_address_hash(address)
-                if digest not in ip_hashes:
-                    ip_hashes.append(digest)
+                                 "IP address itself, not a 64-hex hash")
+            if value == "this":
+                # Every address of this host would include the ones many machines share -- Docker's
+                # 172.17.0.1, libvirt's 192.168.122.1, VirtualBox NAT's 10.0.2.15 -- and ONE matching
+                # address is enough in this format, so a copy on any machine with Docker would pass
+                # (independent review 2026-12-01). Name the server's own addresses instead.
+                raise ValueError("with several IP addresses, several domains or --project, name each "
+                                 "server address (`envelock licence host-id` lists them); 'this' would "
+                                 "also list virtual addresses many machines share (Docker, VirtualBox)")
+            digest = ip_address_hash(value)
+            if digest not in ip_hashes:
+                ip_hashes.append(digest)
+            import ipaddress
+            if ipaddress.ip_address(canonical_ip_address(value)).is_private:
+                warnings.append(f"{value} is a private address: another network can use the same one, "
+                                "so on its own it binds little; combine it with --machine or a public "
+                                "address.")
     if len(domain_hashes) > LICENCE_V2_ENTRIES or len(ip_hashes) > LICENCE_V2_ENTRIES:
         raise ValueError(f"a licence lists at most {LICENCE_V2_ENTRIES} domains and "
                          f"{LICENCE_V2_ENTRIES} IP addresses")
@@ -6312,8 +6360,10 @@ def recommend_options(source: Path, extensions: set, masks: dict | None = None) 
                                      "autoloader and object serialisation (sessions/caches) — it broke "
                                      "every application measured (HTTP 500). Only for a self-contained app you "
                                      "can test exhaustively and that never serialises those objects.")
-    off["--vault-strings"] = ("impractical on a whole large tree (did not finish on 13.6 k files) and "
-                              "incompatible with --bytecode; use it per-file on a small hot module.")
+    off["--vault-strings"] = ("slow on a whole large tree (every file is linted by PHP; before the "
+                              "release after 1.2.0 it did not finish on 13.6 k files, it is about 3.5x "
+                              "faster since), it broke a WordPress render, and it is incompatible with "
+                              "--bytecode; use it on a small module and test the package.")
     # Control-flow flattening: safe by construction (every statement keeps its own text and line, a body
     # that could observe the frame is left exactly as written, and the result is re-parsed before it is
     # shipped), and the differential fuzzer proves behaviour is unchanged. It is the strongest
@@ -8087,8 +8137,9 @@ def main() -> int:
                     help="Bind to the server's IP addresses. An address (IPv4 or IPv6, repeatable up "
                          "to 16): one of the server's addresses must be listed. 'this' alone: the "
                          "whole IPv4 set of this host (or of the host whose 64-hex hash `licence "
-                         "host-id` printed there); with other addresses, domains or --project, "
-                         "'this' lists this host's addresses")
+                         "host-id` printed there). With several addresses, domains or --project, "
+                         "name each address (`licence host-id` lists them): 'this' would also list "
+                         "virtual addresses many machines share")
     pl.add_argument("--project",
                     help="Apply the licence to one project only (its UUID, project_id in "
                          "envelock-package.json): files of other projects on the server are not "

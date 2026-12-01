@@ -314,7 +314,9 @@ Notas de las ejecuciones:
   objetos en caché de Drupal. WordPress muestra su página de inicio, pero es inseguro en otras partes.
   Déjalo desactivado en un CMS.
 - **`--vault-strings` es impracticable en un árbol muy grande** (no terminó con los 13.6 k ficheros de
-  Drupal en >10 min) y rompió la salida de WordPress. Trátalo como una herramienta por fichero, que
+  Drupal en >10 min; desde la versión siguiente a la 1.2.0 solo se reescriben y se vuelven a comprobar
+  los ficheros que fallan, varios a la vez — unas 3,5 veces más rápido en un árbol de prueba de 300
+  ficheros, sin volver a medir en Drupal) y rompió la salida de WordPress. Trátalo como una herramienta por fichero, que
   hay que probar, no como un flag para todo un CMS.
 
 **Conjunto seguro universal (los cuatro CMS, idéntico byte a byte):** cifrado + bytecode + manifiesto

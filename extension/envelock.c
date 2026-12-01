@@ -185,6 +185,11 @@ static PHP_GINIT_FUNCTION(envelock)
 
 static PHP_GSHUTDOWN_FUNCTION(envelock)
 {
+    /* Per thread under ZTS: the per-thread heap blocks of the licence and bytecode code. */
+    envelock_licence_thread_end();
+#if ENVELOCK_HAVE_BYTECODE
+    envelock_bc_thread_end();
+#endif
     zend_hash_destroy(&envelock_globals->verified);
     zend_hash_destroy(&envelock_globals->seeds);
     zend_hash_destroy(&envelock_globals->seeds_fast);
@@ -451,7 +456,7 @@ static const char *envelock_load_licence(const char *setting)
     }
     envelock_licence_present = 1;
     while (*p) {
-        const char *end = p, *error, *refused;
+        const char *end = p, *error, *refused = NULL;
         size_t len;
         while (*end && *end != ZEND_PATHS_SEPARATOR) {
             end++;

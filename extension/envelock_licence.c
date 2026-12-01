@@ -791,6 +791,13 @@ void envelock_licence_request_start(void)
     envelock_ip2_state = 0;
 }
 
+void envelock_licence_thread_end(void)
+{
+    free(envelock_ip2_here);           /* NULL when this thread never listed its addresses */
+    envelock_ip2_here = NULL;
+    envelock_ip2_state = 0;
+}
+
 static int envelock_machine_cached(unsigned char out[32])
 {
     if (!envelock_machine_known) {

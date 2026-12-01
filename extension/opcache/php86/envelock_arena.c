@@ -39,6 +39,13 @@
 #ifdef ZTS
 ZEND_EXT_TLS envelock_accel_tls *envelock_accel_thread = NULL;
 
+void envelock_bc_thread_end(void)
+{
+    envelock_file_cache_thread_end();
+    free(envelock_accel_thread);
+    envelock_accel_thread = NULL;
+}
+
 int envelock_bc_thread_globals(void)
 {
     if (envelock_accel_thread == NULL) {
@@ -50,6 +57,10 @@ int envelock_bc_thread_globals(void)
 #else
 envelock_accel_globals envelock_ag;
 envelock_accel_shared_globals envelock_sag;
+
+void envelock_bc_thread_end(void)
+{
+}
 #endif
 ZEND_EXT_TLS int envelock_smm_shim_memory_exhausted = 0;
 

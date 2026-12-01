@@ -261,6 +261,17 @@ static void envelock_fc_begin(void *buf, size_t size, uintptr_t stack_top)
 	envelock_fc_owner = ecalloc(size / ZEND_MM_ALIGNMENT + 1, 1);
 }
 
+/* The current thread's walk tables block, freed when the thread ends (envelock_bc_thread_end). */
+void envelock_file_cache_thread_end(void)
+{
+#ifdef ZTS
+	if (envelock_fc_heap != NULL) {
+		pefree(envelock_fc_heap, 1);
+		envelock_fc_heap = NULL;
+	}
+#endif
+}
+
 /* After a FAULT caught by the guard the bookkeeping may be half-updated: forget it without freeing
  * anything (the request heap reclaims it), rather than walk a structure the fault interrupted. */
 void envelock_file_cache_unserialize_abandon(void)

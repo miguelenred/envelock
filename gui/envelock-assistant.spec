@@ -16,7 +16,7 @@ root = os.path.abspath(os.getcwd())
 # 'shlex'" killed --selftest on Windows); tests/test_gui_actions.py checks this list against the
 # imports of those three files.
 hidden = [
-    "argparse", "base64", "calendar", "contextlib", "ctypes", "ctypes.util", "ctypes.wintypes", "fnmatch",
+    "argparse", "base64", "calendar", "concurrent.futures", "contextlib", "ctypes", "ctypes.util", "ctypes.wintypes", "fnmatch",
     "getpass", "glob", "hashlib", "hmac", "http.server", "importlib.util", "io", "ipaddress", "json", "os", "re", "secrets", "shlex",
     "shutil", "signal", "socket", "sqlite3", "ssl", "stat", "struct", "subprocess", "tempfile", "threading", "time",
     "types", "unicodedata", "urllib.parse", "urllib.request", "uuid", "zipfile",

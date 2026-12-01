@@ -128,4 +128,8 @@ const char *envelock_licence_refusal(const envelock_licence *licence, int reques
  * request (envelock_licence_refusal caches the host-bound checks; see envelock_licence.c). */
 void envelock_licence_request_start(void);
 
+/* Called when a thread's module globals are destroyed (GSHUTDOWN, per thread under ZTS): frees the
+ * per-thread address list of the current thread. */
+void envelock_licence_thread_end(void);
+
 #endif /* ENVELOCK_LICENCE_H */
