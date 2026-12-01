@@ -6409,7 +6409,8 @@ def recommend_options(source: Path, extensions: set, masks: dict | None = None) 
                                      "can test exhaustively and that never serialises those objects.")
     off["--vault-strings"] = ("slow on a whole large tree (every file is linted by PHP; before the "
                               "release after 1.2.0 it did not finish on 13.6 k files, it is about 3.5x "
-                              "faster since), it broke a CMS's rendering when measured, and it is incompatible with "
+                              "faster since), it made a CMS's requests about 20% slower when measured, and it is "
+                              "incompatible with "
                               "--bytecode; use it on a small module and test the package.")
     # Control-flow flattening: safe by construction (every statement keeps its own text and line, a body
     # that could observe the frame is left exactly as written, and the result is re-parsed before it is

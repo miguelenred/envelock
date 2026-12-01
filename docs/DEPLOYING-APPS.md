@@ -240,7 +240,7 @@ pass; this table is only about the OPTIONAL obfuscation/hardening flags.
 | Reject auto_prepend/append `--no-prepend` | ✅ | ✅ | ✅ | ✅ |
 | Rename private PROPERTIES `--obfuscate-properties` | ❌ HTTP 500 | ⚠️ home OK, unsafe elsewhere | ❌ HTTP 500 | ❌ HTTP 500 |
 | Sealed tree `--sealed` | ✅ with `sealed_cleartext` | ❌ eval at run time | ✅ with `sealed_cleartext` | ❌ eval at run time |
-| Vault strings `--vault-strings` | ⏱️ impractical at 13.6 k files | ❌ render breaks | — not measured | — not measured |
+| Vault strings `--vault-strings` | ⏱️ impractical at 13.6 k files | ✅ identical (re-measured, see below), ~20 % slower | — not measured | — not measured |
 
 All four CMSs were **measured** (whole app packed, served through the production loader, home page
 diffed byte-for-byte against the cleartext baseline after normalising per-request tokens — CSRF tokens,
@@ -289,8 +289,12 @@ Notes from the runs:
   but is unsafe elsewhere. Leave it off for a CMS.
 - **`--vault-strings` is impractical on a very large tree** (it did not finish on Drupal's 13.6 k files
   in >10 min; from the release after 1.2.0 only the files that fail are rewritten and linted again,
-  several at a time — about 3.5× faster on a 300-file test tree, not re-measured on Drupal) and broke
-  the WordPress render. Treat it as a per-file, test-it tool, not a whole-CMS flag.
+  several at a time — about 3.5× faster on a 300-file test tree, not re-measured on Drupal). On
+  WordPress it first looked like it broke the render; re-measured on 2026-12-01 (WordPress 7.1.5, the
+  theme patterns kept in clear as below, the release after 1.2.0) ten pages render byte-identical to
+  cleartext, and each request takes about 20 % longer than the same package without the vault. The
+  earlier breakage was the block-theme patterns, which break without the vault too. It is still a
+  slow, opt-in layer: test the package and measure before using it on a whole application.
 
 **Universal safe set (all four CMSs, byte-identical):** encryption + bytecode + signed manifest +
 `--encode-strings` + `--obfuscate` + `--obfuscate-flow` + `--obfuscate-methods` + `--include-protection`
@@ -355,7 +359,7 @@ it flags the self-introspection patterns that the aggressive flags break.
 | **`--obfuscate-flow`** | Inserts dead branches behind opaque always-false predicates — modest control-flow noise. | Low; byte-identical on all four CMSs. It is *modest* (dead code, not real flattening) — honest about that. | When you want a bit more analysis cost at near-zero risk. | If you expect it to defeat a serious analyst — it won't on its own. |
 | **`--obfuscate-methods`** (private) | Renames **private** methods to short names; conservative (skips dynamic dispatch, `__call`, reflection-looking usage). | Low; byte-identical on all four CMSs — but a dynamic call it can't see would break, so test. | Most apps. | A class resolves its own method names dynamically in ways the analysis can't see. |
 | **`--obfuscate-properties`** (private) | Renames **private** properties — stops property names revealing intent. | **HIGH RISK. ❌ on every CMS tried (HTTP 500).** Breaks the Composer autoloader (private `ClassLoader` props accessed by name via `Closure::bind`) and anything that serializes objects (sessions, caches, queues) — the serialized form carries the old names. | Only a self-contained app you can test exhaustively and that never serializes the affected objects. | Any CMS or framework using Composer autoload or object serialization — i.e. almost everything. |
-| **`--vault-strings`** | Moves string literals out of the op_array into an encrypted table decrypted at use — strings aren't even in the compiled form. | Impractical on very large trees (didn't finish on Drupal's 13.6 k files in >10 min), broke the WordPress render, and is incompatible with `--bytecode`. +~15 ns per literal access. | A small, hot module where a few secrets must not sit in memory as plain op_array constants. | Whole large apps / CMSs, or together with `--bytecode`. |
+| **`--vault-strings`** | Moves string literals out of the op_array into an encrypted table decrypted at use — strings aren't even in the compiled form. | Slow on very large trees (didn't finish on Drupal's 13.6 k files in >10 min before the release after 1.2.0), about 20 % more per request on WordPress (renders identically), and incompatible with `--bytecode`. +~15 ns per literal access. | A small, hot module where a few secrets must not sit in memory as plain op_array constants. | Whole large apps / CMSs, or together with `--bytecode`. |
 
 ### WordPress block (FSE) themes: keep the theme patterns unencrypted
 

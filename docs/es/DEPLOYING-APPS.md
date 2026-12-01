@@ -258,7 +258,7 @@ OPCIONALES de ofuscación/endurecimiento.
 | Rechazar auto_prepend/append `--no-prepend` | ✅ | ✅ | ✅ | ✅ |
 | Renombrar PROPIEDADES privadas `--obfuscate-properties` | ❌ HTTP 500 | ⚠️ inicio OK, inseguro en otras partes | ❌ HTTP 500 | ❌ HTTP 500 |
 | Árbol sellado `--sealed` | ✅ con `sealed_cleartext` | ❌ eval en tiempo de ejecución | ✅ con `sealed_cleartext` | ❌ eval en tiempo de ejecución |
-| Bóveda de literales `--vault-strings` | ⏱️ impracticable con 13.6 k ficheros | ❌ se rompe la salida | — no medido | — no medido |
+| Bóveda de literales `--vault-strings` | ⏱️ impracticable con 13.6 k ficheros | ✅ idéntica (medido de nuevo, ver abajo), ~20 % más lenta | — no medido | — no medido |
 
 Los cuatro CMS se **midieron** (aplicación completa empaquetada, servida a través del loader de
 producción, página de inicio comparada byte a byte con la referencia en claro tras normalizar los
@@ -316,8 +316,12 @@ Notas de las ejecuciones:
 - **`--vault-strings` es impracticable en un árbol muy grande** (no terminó con los 13.6 k ficheros de
   Drupal en >10 min; desde la versión siguiente a la 1.2.0 solo se reescriben y se vuelven a comprobar
   los ficheros que fallan, varios a la vez — unas 3,5 veces más rápido en un árbol de prueba de 300
-  ficheros, sin volver a medir en Drupal) y rompió la salida de WordPress. Trátalo como una herramienta por fichero, que
-  hay que probar, no como un flag para todo un CMS.
+  ficheros, sin volver a medir en Drupal). En WordPress pareció al principio que rompía la salida;
+  medido de nuevo el 2026-12-01 (WordPress 7.1.5, con los patrones del tema en claro como se explica
+  abajo, la versión siguiente a la 1.2.0) diez páginas salen idénticas byte a byte a las del código en
+  claro, y cada petición tarda alrededor de un 20 % más que el mismo paquete sin la bóveda. La rotura
+  anterior eran los patrones del tema de bloques, que fallan también sin la bóveda. Sigue siendo una
+  capa lenta y opcional: prueba el paquete y mide antes de usarla en una aplicación entera.
 
 **Conjunto seguro universal (los cuatro CMS, idéntico byte a byte):** cifrado + bytecode + manifiesto
 firmado + `--encode-strings` + `--obfuscate` + `--obfuscate-flow` + `--obfuscate-methods` +
@@ -388,7 +392,7 @@ autointrospección que rompen los flags agresivos.
 | **`--obfuscate-flow`** | Inserta ramas muertas tras predicados opacos siempre falsos — un ruido modesto en el flujo de control. | Bajo; idéntico byte a byte en los cuatro CMS. Es *modesta* (código muerto, no un verdadero aplanamiento), y lo decimos con franqueza. | Cuando quieres algo más de coste de análisis con un riesgo casi nulo. | Si esperas que derrote a un analista serio — por sí sola no lo hará. |
 | **`--obfuscate-methods`** (privados) | Renombra los métodos **privados** con nombres cortos; conservadora (se salta el despacho dinámico, `__call` y los usos que parecen de reflexión). | Bajo; idéntico byte a byte en los cuatro CMS — pero una llamada dinámica que no pueda ver se rompería, así que prueba. | La mayoría de aplicaciones. | Una clase resuelve los nombres de sus propios métodos dinámicamente de formas que el análisis no puede ver. |
 | **`--obfuscate-properties`** (privadas) | Renombra las propiedades **privadas** — evita que los nombres de las propiedades revelen la intención. | **ALTO RIESGO. ❌ en todos los CMS probados (HTTP 500).** Rompe el autoloader de Composer (a las propiedades privadas de `ClassLoader` se accede por nombre mediante `Closure::bind`) y todo lo que serializa objetos (sesiones, cachés, colas) — la forma serializada lleva los nombres antiguos. | Solo una aplicación autocontenida que puedas probar exhaustivamente y que nunca serialice los objetos afectados. | Cualquier CMS o framework que use el autoload de Composer o la serialización de objetos — es decir, casi todo. |
-| **`--vault-strings`** | Saca los literales de cadena del op_array a una tabla cifrada que se descifra al usarlos — las cadenas ni siquiera están en la forma compilada. | Impracticable en árboles muy grandes (no terminó con los 13.6 k ficheros de Drupal en >10 min), rompió la salida de WordPress y es incompatible con `--bytecode`. +~15 ns por cada acceso a un literal. | Un módulo pequeño y muy usado donde unos pocos secretos no deben quedar en memoria como constantes simples del op_array. | Aplicaciones grandes completas / CMS, o junto con `--bytecode`. |
+| **`--vault-strings`** | Saca los literales de cadena del op_array a una tabla cifrada que se descifra al usarlos — las cadenas ni siquiera están en la forma compilada. | Lenta en árboles muy grandes (no terminó con los 13.6 k ficheros de Drupal en >10 min antes de la versión siguiente a la 1.2.0), alrededor de un 20 % más por petición en WordPress (con la salida idéntica) e incompatible con `--bytecode`. +~15 ns por cada acceso a un literal. | Un módulo pequeño y muy usado donde unos pocos secretos no deben quedar en memoria como constantes simples del op_array. | Aplicaciones grandes completas / CMS, o junto con `--bytecode`. |
 
 ### Temas de bloques (FSE) de WordPress: deja sin cifrar los patrones del tema
 
