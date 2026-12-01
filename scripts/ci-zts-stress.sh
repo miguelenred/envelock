@@ -50,12 +50,10 @@ for pkg in bc src; do
 done
 cc -O1 -g $(php-config --includes) "$REPO/tests/zts/stress.c" -L"$Z/lib" -lphp -Wl,-rpath,"$Z/lib" \
   -lpthread -o "$W/stress"
-export STRESS_INI="extension=$W/server.so
-envelock.identity=$W/identity.bin
-opcache.enable=0
-opcache.enable_cli=0
-display_errors=1
-html_errors=0"
+# The harness reads its settings from this php.ini (PHPRC): php_embed_init() replaces ini_entries.
+printf '%s\n' "extension=$W/server.so" "envelock.identity=$W/identity.bin" "opcache.enable=0" \
+  "opcache.enable_cli=0" "display_errors=1" "html_errors=0" > "$W/php.ini"
+export PHPRC="$W/php.ini"
 status=0
 for round in $(seq 1 "$ROUNDS"); do
   for pkg in bc src; do

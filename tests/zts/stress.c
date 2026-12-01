@@ -3,7 +3,7 @@
  * "OK <n>\n" (the script checks its own results); anything else -- a wrong value, a refusal, a fatal
  * error -- counts as a failure. A crash takes the whole process down, which the driver sees.
  *
- * Usage: stress <script> <threads> <requests>   (the ini comes from $STRESS_INI) */
+ * Usage: stress <script> <threads> <requests>   (the ini comes from the php.ini $PHPRC names) */
 #include <sapi/embed/php_embed.h>
 #include <main/php_main.h>
 #include <main/SAPI.h>
@@ -62,16 +62,26 @@ int main(int argc, char **argv)
     script = argv[1];
     threads = atoi(argv[2]);
     requests = atoi(argv[3]);
-    php_embed_module.ini_entries = getenv("STRESS_INI");
+    /* The ini comes from the php.ini $PHPRC names: php_embed_init() replaces ini_entries with its own
+     * fixed settings, so an extension named there was never loaded (the first CI run counted no output
+     * at all, ok=0 bad=0). */
     php_embed_module.ub_write = stress_ub_write;
     if (php_embed_init(0, NULL) == FAILURE) {
         fprintf(stderr, "php_embed_init failed\n");
         return 2;
     }
+    if (!zend_hash_str_exists(&module_registry, "envelock", sizeof("envelock") - 1)) {
+        fprintf(stderr, "the envelock extension is not loaded (PHPRC=%s)\n",
+                getenv("PHPRC") ? getenv("PHPRC") : "");
+        return 2;
+    }
     /* The main thread's request (opened by php_embed_init) stays open; the workers run their own. */
     ids = calloc((size_t) threads, sizeof(*ids));
     for (i = 0; i < threads; i++) {
-        pthread_create(&ids[i], NULL, worker, NULL);
+        if (pthread_create(&ids[i], NULL, worker, NULL) != 0) {
+            fprintf(stderr, "pthread_create failed for thread %d\n", i);
+            return 2;
+        }
     }
     for (i = 0; i < threads; i++) {
         pthread_join(ids[i], NULL);
