@@ -41,6 +41,16 @@ compiled copies of them (prebuilt/python-wheels/, the official builds):
     combinations; see third_party/README.md). Used by the encoder and the
     assistant.
 
+  * Python "blake3" 1.0.10 (https://github.com/oconnor663/blake3-py) -- CC0
+    1.0 or Apache License 2.0, and the Rust crates it is built from. Used by
+    the encoder and the assistant to write the runtime manifest's fast index.
+
+  * BLAKE3 1.8.8, the official C implementation
+    (https://github.com/BLAKE3-team/BLAKE3) -- CC0 1.0, or alternatively Apache
+    License 2.0 (with or without LLVM exceptions). Unmodified source in
+    extension/third_party/blake3/, compiled into the loader, where it keys the
+    verification caches on CPUs without SHA instructions.
+
   * cffi 2.1.1 (https://cffi.readthedocs.io/) -- MIT-0, including libffi
     (MIT) for Windows.
 

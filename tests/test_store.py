@@ -659,6 +659,24 @@ def test_a_recommendation_never_turns_on_what_only_the_user_can_set_up(source):
     assert "bytecode" not in options and options["obfuscate"] and options["no_prepend"]
 
 
+def test_a_recommendation_turns_bytecode_on_once_the_project_set_it_up(source):
+    """The other half: a project that already names the php of the server's build, the pack-time
+    loader with the emitter and the deploy path takes --bytecode from the recommendation. One of the
+    three missing (or empty) still leaves it off."""
+    rec = {"on": ["--bytecode", "--obfuscate"], "off": {}}
+    ready = {"bytecode_php": "/usr/bin/php8.4", "bytecode_loader": "/opt/emit/envelock.so",
+             "deploy_root": "/var/www/app"}
+    assert a.bytecode_ready(ready)
+    assert a.recommendation_left_off(rec, ready) == []
+    assert a.recommendation_switches(rec, ready)["bytecode"] is True
+    assert a.recommended_project_options(source, rec, ready)["bytecode"] is True
+    for missing in ready:
+        partial = dict(ready, **{missing: ""})
+        assert not a.bytecode_ready(partial)
+        assert a.recommendation_left_off(rec, partial) == ["--bytecode"]
+        assert "bytecode" not in a.recommendation_switches(rec, partial)
+
+
 def test_a_recommended_project_packs_as_it_is(cli, tmp_path, source):
     """`project new --recommend` then `project pack`, as QUICKSTART has them (P2, P4)."""
     import shutil

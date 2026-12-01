@@ -62,7 +62,7 @@ paquetes.
 |---|---|---|---|
 | **Windows 10/11, Server 2016+, x64** | DLL precompilada. Solo necesita lo que ya trae el PHP oficial: su `libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` con PHP 8.6) y el runtime de Visual C++. **Nada que instalar.** | Python portable incluido (distribución completa). **Nada que instalar.** | `.exe` precompilado y autocontenido (Python, Tk y el runtime de Visual C++ dentro). **Nada que instalar.** |
 | **Linux x86-64, glibc 2.28+** (Ubuntu 20.04+, Debian 11+, RHEL/Alma/Rocky/CloudLinux 8+, Amazon Linux 2023) | `.so` portable precompilado: solo necesita glibc (parte del sistema); OpenSSL va dentro. **Nada que instalar.** | Python portable incluido (glibc 2.28+). **Nada que instalar.** | Ejecutable precompilado: necesita glibc 2.28+, `libxcb.so.1` (en cualquier escritorio X11/XWayland) y un escritorio gráfico; todo lo demás va dentro. |
-| **Linux ARM64, glibc 2.28+** | Sin loader precompilado: compílalo en el servidor (más abajo). No probado. | Python portable incluido. | Ejecútalo desde el código fuente con el Python portable (Tkinter incluido). |
+| **Linux ARM64, glibc 2.28+** | Sin loader precompilado: compílalo en el servidor (más abajo). Compilado y probado en la CI (`linux-arm64`, PHP 8.3 y 8.4, toda la batería nativa); no probado en un servidor ARM real. | Python portable incluido. | Ejecútalo desde el código fuente con el Python portable (Tkinter incluido). |
 | **Alpine y otros Linux con musl** | Sin loader precompilado: compílalo en el servidor (más abajo). No probado. | Instala Python 3.10+ y los requisitos fijados. | Ejecútalo desde el código fuente (necesita el Tkinter de Python). |
 | **macOS en Apple silicon** | `.so` precompilado para un PHP NTS 8.2–8.6, macOS 13+: OpenSSL va dentro. **Nada que instalar.** No notarizado: a una copia descargada con un navegador hay que quitarle la marca de cuarentena (§2.3). Compilado y probado solo por la CI, no en un Mac real. | Python portable incluido (macOS 11+). | `Envelock Assistant.app` precompilada (macOS 13+), no notarizada: ábrela la primera vez con clic derecho → Abrir (§2.5). O ejecútalo desde el código fuente con el Python portable (Tkinter incluido). |
 | **macOS en Intel** | Sin loader precompilado: compílalo en ese Mac (más abajo). No probado. | No soportado de serie: cryptography 50.0.2 no publica ninguna compilación para Mac Intel (compilarlo requiere Rust). | Como el encoder. |
@@ -207,7 +207,7 @@ No hacen falta en el servidor — solo donde se crean los paquetes:
 
 - **Encoder (línea de comandos):** Python 3.10+ con los paquetes fijados por hash
   (`python -m pip install --require-hashes -r requirements.lock`: `cryptography` 50.0.2 y sus
-  `cffi`/`pycparser`), o el Python portable incluido en la distribución completa
+  `cffi`/`pycparser`, y `blake3` 1.0.10), o el Python portable incluido en la distribución completa
   (`prebuilt/python/`: Windows x64, Linux x86-64/ARM64 con glibc 2.28+, macOS Apple silicon). Python:
   <https://www.python.org/downloads/>.
 - **Un PHP de línea de comandos** para algunas opciones de empaquetado (las pasadas de ofuscación, y
@@ -327,7 +327,7 @@ Los loaders actuales reconocen el hook de Phar como propio de PHP, igual que el 
 | `--include-protection` | Nada en el servidor; los ficheros protegidos solo pueden incluirlos otros ficheros protegidos del mismo proyecto, o ser el script de entrada. |
 | Licencias | `envelock.licence` en `php.ini`, apuntando al fichero de licencia. |
 | Protección contra el retroceso del reloj | `envelock.clock_state`: un fichero en el que pueda escribir el **worker** de PHP. |
-| Hora de confianza | `envelock.trusted_time`: HTTPS saliente hacia ese host. Solo en Linux (en Windows no está implementado y el loader recurre al reloj local); si no se puede llegar al host, el sitio sigue funcionando. |
+| Hora de confianza | `envelock.trusted_time`: HTTPS saliente hacia ese host. Linux y macOS (en macOS está compilado y usa los certificados raíz del sistema, pero ningún test vigila allí su conexión: la batería la observa con strace, que macOS no tiene); en Windows no está implementado y el loader recurre al reloj local; si no se puede llegar al host, el sitio sigue funcionando. |
 
 ## 4. Tipos de hosting
 

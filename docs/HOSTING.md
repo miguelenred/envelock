@@ -61,7 +61,7 @@ packages.
 |---|---|---|---|
 | **Windows 10/11, Server 2016+, x64** | Prebuilt DLL. Needs only what the official PHP already has: its `libcrypto-3-x64.dll` (`libcrypto-4-x64.dll` for PHP 8.6) and the Visual C++ runtime. **Nothing to install.** | Portable Python included (complete distribution). **Nothing to install.** | Prebuilt `.exe`, self-contained (Python, Tk and the Visual C++ runtime inside). **Nothing to install.** |
 | **Linux x86-64, glibc 2.28+** (Ubuntu 20.04+, Debian 11+, RHEL/Alma/Rocky/CloudLinux 8+, Amazon Linux 2023) | Prebuilt portable `.so`: needs only glibc (part of the system); OpenSSL is inside. **Nothing to install.** | Portable Python included (glibc 2.28+). **Nothing to install.** | Prebuilt executable: needs glibc 2.28+, `libxcb.so.1` (on any X11/XWayland desktop) and a graphical desktop; everything else is inside. |
-| **Linux ARM64, glibc 2.28+** | No prebuilt loader: build it on the server (below). Not tested. | Portable Python included. | Run it from source with the portable Python (Tkinter included). |
+| **Linux ARM64, glibc 2.28+** | No prebuilt loader: build it on the server (below). Built and tested in CI (`linux-arm64`, PHP 8.3 and 8.4, the whole native suite); not tried on a real ARM server. | Portable Python included. | Run it from source with the portable Python (Tkinter included). |
 | **Alpine and other musl Linux** | No prebuilt loader: build it on the server (below). Not tested. | Install Python 3.10+ and the locked requirements. | Run it from source (needs Python's Tkinter). |
 | **macOS on Apple silicon** | Prebuilt `.so` for an NTS PHP 8.2–8.6, macOS 13+: OpenSSL is inside. **Nothing to install.** Not notarized: a copy downloaded with a browser needs its quarantine flag removed (§2.3). Built and tested by CI only, not on a real Mac. | Portable Python included (macOS 11+). | Prebuilt `Envelock Assistant.app` (macOS 13+), not notarized: open it the first time with right-click → Open (§2.5). Or run it from source with the portable Python (Tkinter included). |
 | **macOS on Intel** | No prebuilt loader: build it on that Mac (below). Not tested. | Not supported out of the box: cryptography 50.0.2 publishes no Intel-Mac build (building it needs Rust). | As the encoder. |
@@ -204,7 +204,7 @@ Not needed on the server — only where packages are created:
 
 - **Encoder (command line):** Python 3.10+ with the hash-locked packages
   (`python -m pip install --require-hashes -r requirements.lock`: `cryptography` 50.0.2 and its
-  `cffi`/`pycparser`), or the portable Python shipped in the complete distribution
+  `cffi`/`pycparser`, and `blake3` 1.0.10), or the portable Python shipped in the complete distribution
   (`prebuilt/python/`: Windows x64, Linux x86-64/ARM64 with glibc 2.28+, macOS Apple silicon). Python:
   <https://www.python.org/downloads/>.
 - **A PHP command line** for some pack options (the obfuscation passes, and `--bytecode`, which also
@@ -323,7 +323,7 @@ like OPcache's.
 | `--include-protection` | Nothing on the server; protected files can only be included by other protected files of the same project or be the entry script. |
 | Licences | `envelock.licence` in `php.ini` pointing to the licence file. |
 | Anti clock rollback | `envelock.clock_state`: a file the PHP **worker** can write. |
-| Trusted time | `envelock.trusted_time`: outbound HTTPS to that host. Linux only (on Windows it is not implemented and the loader falls back to the local clock); if the host cannot be reached the site still runs. |
+| Trusted time | `envelock.trusted_time`: outbound HTTPS to that host. Linux and macOS (on macOS it is compiled in and uses the system's CA bundle, but no test watches its connection there: the suite observes it with strace, which macOS lacks); on Windows it is not implemented and the loader falls back to the local clock; if the host cannot be reached the site still runs. |
 
 ## 4. Hosting types
 

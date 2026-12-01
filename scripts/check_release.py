@@ -613,6 +613,8 @@ EVIDENCE = "docs/reports/targets.json"
 EVIDENCE_PATTERNS = (
     "extension/*.c", "extension/*.h", "extension/config.m4", "extension/config.w32",
     "extension/opcache/*.h", "extension/opcache/php8*/*.c", "extension/opcache/php8*/*.h",
+    # Vendored but compiled into the loader the evidence tests (BLAKE3, see envelock_blake3.h).
+    "extension/third_party/blake3/*.c", "extension/third_party/blake3/*.h",
     "encoder/*.py", "encoder/*.php", "gui/*.py", "gui/*.spec", "tests/*.py", "tests/*.c",
     # Every script: the suite runs more of them than a hand-kept list named (packaging, the static PHP
     # and Wine builds, the fuzzers, preflight, the framework smoke test; audit 2026-11-29).

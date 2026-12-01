@@ -42,11 +42,12 @@
  * vendored code used script->size, script->mem and script->corrupted, all fields of the script
  * record that lives INSIDE the attacker-laid-out buffer: a relocation landing on that record could
  * move the bound (or flip the SHM/process-memory mode) half-way through the walk. */
-static const char *envelock_fc_base;       /* start of the serialized region */
-static size_t envelock_fc_size;            /* its length (header mem_size) */
-static bool envelock_fc_corrupted;         /* the unserialize walk is ALWAYS the process-memory one */
-static uintptr_t envelock_fc_stack_top;    /* stack position when the walk started (BC-13) */
-static zend_class_entry *envelock_fc_class;/* class whose properties_info is being walked */
+/* Thread-local under ZTS (ZEND_TLS; plain `static` otherwise): each thread walks its own image. */
+ZEND_TLS const char *envelock_fc_base;       /* start of the serialized region */
+ZEND_TLS size_t envelock_fc_size;            /* its length (header mem_size) */
+ZEND_TLS bool envelock_fc_corrupted;         /* the unserialize walk is ALWAYS the process-memory one */
+ZEND_TLS uintptr_t envelock_fc_stack_top;    /* stack position when the walk started (BC-13) */
+ZEND_TLS zend_class_entry *envelock_fc_class;/* class whose properties_info is being walked */
 
 /* Bookkeeping for the cross-structure checks, allocated on the request heap for one walk. */
 typedef struct _envelock_fc_list {
@@ -55,12 +56,12 @@ typedef struct _envelock_fc_list {
 	uint32_t size;
 } envelock_fc_list;
 
-static bool envelock_fc_live;
-static HashTable envelock_fc_tables;       /* HashTable structs this walk relocated (BC-9) */
-static HashTable envelock_fc_opcodes;      /* opcodes array -> the op_array that owns it */
-static HashTable envelock_fc_op_arrays;    /* op_array structs this walk has handled */
-static envelock_fc_list envelock_fc_fcalls;/* INIT_FCALL targets, checked once the walk is done */
-static envelock_fc_list envelock_fc_shared;/* method op_arrays that share another one's opcodes */
+ZEND_TLS bool envelock_fc_live;
+ZEND_TLS HashTable envelock_fc_tables;       /* HashTable structs this walk relocated (BC-9) */
+ZEND_TLS HashTable envelock_fc_opcodes;      /* opcodes array -> the op_array that owns it */
+ZEND_TLS HashTable envelock_fc_op_arrays;    /* op_array structs this walk has handled */
+ZEND_TLS envelock_fc_list envelock_fc_fcalls;/* INIT_FCALL targets, checked once the walk is done */
+ZEND_TLS envelock_fc_list envelock_fc_shared;/* method op_arrays that share another one's opcodes */
 
 /* Overflow-safe: [p, p + bytes) lies inside the serialized region (== on the end is allowed for an
  * empty extent, which is what upstream's IS_SERIALIZED allows too). */
@@ -130,7 +131,7 @@ enum {
  * the image's size instead of half of it. */
 #define ENVELOCK_FC_START 0x80
 
-static unsigned char *envelock_fc_owner;
+ZEND_TLS unsigned char *envelock_fc_owner;
 
 static void envelock_fc_claim(const void *p, size_t bytes, uint32_t kind)
 {
@@ -699,7 +700,7 @@ static zend_always_inline void envelock_fc_check_fcc(const zend_ast_fcc *fcc)
  * indexes the cases with the number (audit 2026-11-29). Such a node is accepted only as the root of
  * a case constant's value (envelock_fc_enum_root, set by the constant walk), and each case is then
  * checked against the class it belongs to. */
-static bool envelock_fc_enum_root;
+ZEND_TLS bool envelock_fc_enum_root;
 
 static zend_always_inline const zval *envelock_fc_ast_zval_of(const zend_ast *ast, uint8_t type)
 {

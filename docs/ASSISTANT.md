@@ -65,7 +65,7 @@ recovery code* if it was forgotten); *Not now* opens the rest of the assistant w
 | Projects → *New project* | `envelock.py project new NAME` |
 | Projects → *Import from a package…* | `envelock.py project import <package folder>` (keeps its UUID and recorded options) |
 | Projects → *Save* | `envelock.py project set NAME --source … --output … --owner-key … --recipient-key … <options>` |
-| Projects → *Recommended options* | `envelock.py recommend --source <folder>` (applied to the checkboxes, bytecode mode excepted; review and Save) |
+| Projects → *Recommended options* | `envelock.py recommend --source <folder>` (applied to the checkboxes; bytecode mode only if the project already names its php, emitter loader and deploy path; review and Save) |
 | Projects → *Encrypt now* | `envelock.py project pack NAME` |
 | Store → *New signing key* / *New server key* | `envelock.py store add-owner --label L` / `store add-recipient --label L` |
 | Store → *Import a key file…* | `envelock.py store import-key FILE...` (owner, recipient, `.pub.json`, developer; encrypted or not) |
@@ -92,9 +92,10 @@ every later release is one click:
    *Signing key* and one or more *Server keys*.
 3. **Recommended options**: the checkboxes and exclusions take what `recommend` finds safe for that
    folder (options the editor has no box for, such as name obfuscation or flattening, are listed under
-   the boxes, with *Clear these*). Review them and **Save**. Bytecode mode is never turned on here, even
-   when `recommend` suggests it: it needs a deploy root and a matching PHP that only you can set up
-   (command line).
+   the boxes, with *Clear these*). Review them and **Save**. Bytecode mode is turned on here only when
+   `recommend` suggests it AND the project already names the three things only you can set up: a
+   php of the server's exact build, a pack-time loader with the emitter and the deploy root (command
+   line, `project set`); the message after applying says which case it was.
 4. **Encrypt now**: the assistant checks PHP when an option needs it (and offers to download it on
    Windows), asks for the signing key's password if it has one, encrypts, and records the release in the
    project (*Last release* under the editor). The output folder must be new or empty: for the next
@@ -143,7 +144,7 @@ Repeat *Create server key* and *Export public key* for every server (`servidor2`
 | Include protection | optional; protected files run only as the entry point or from protected code of the same project | `--include-protection` |
 | Refuse auto_prepend/append | optional | `--no-prepend` |
 | Refuse FFI/dl() | optional; refuses to run while FFI or `dl()` is reachable (they can read the decrypted code from memory); only for apps that need neither | `--no-ffi` |
-| Sealed tree | optional; refuses any plain PHP under the package folder and `eval()` while the package is active; only when every `.php` in the tree is protected and the app does not use `eval()` | `--sealed` |
+| Sealed tree | optional; while the package is active, refuses `eval()` and any plain PHP (wherever it lives; under the package folder even earlier); only when every `.php` in the tree is protected and the app does not use `eval()` | `--sealed` |
 | Signed manifest at runtime | **on by default** (checkbox checked); writes a signed binary manifest the loader checks on load, refusing to run if any listed file is missing (deletion detection) and enabling the ~5× manifest fast path (on servers that trust a single developer). Uncheck it to opt out | default; `--no-manifest` to opt out (explicit form: `--enforce-manifest`) |
 | Signed manifest for 'Verify' | optional; writes the signed JSON manifest (`envelock-manifest`) that the **Verify tab** (§9) and the command line's `verify` read to check a deployed package file by file. Off by default; it is separate from the runtime manifest above | `--manifest` |
 | Exclude | comma-separated patterns, e.g. `vendor/*, tests/*` | one `--exclude 'vendor/*'` per pattern |
@@ -244,14 +245,15 @@ Issue and inspect signed **deployment licences**, and read this host's fingerpri
 
 | Box | What to fill in | Command equivalent |
 |---|---|---|
-| **Issue a licence** | *Signing key (owner)* `owner.enc.json`; *Save licence to* `licence.bin`; optionally an expiry (*Expire in N days* **or** *…or expire YYYY-MM-DD*) and/or a binding (*Machine*, *Domain*, *IP* — each takes `this` for THIS host, or the hex/name value the server reported). Tick *Overwrite* to replace an existing file | `python encoder/envelock.py licence issue --owner owner.enc.json --out licence.bin` then `--days 365` **or** `--expires 2027-01-01`, and/or `--machine this`, `--domain app.example.com`, `--ip this` (`--force` to overwrite) |
+| **Issue a licence** | *Signing key (owner)* `owner.enc.json`; *Save licence to* `licence.bin`; optionally an expiry (*Expire in N days* **or** *…or expire YYYY-MM-DD*) and/or a binding (*Machine*, *Domain*, *IP* — each takes `this` for THIS host, or the hex/name value the server reported; *Domain* and *IP* take several values separated by commas, and *IP* also takes addresses) and an optional *Project UUID* (the licence then binds that project only). Tick *Overwrite* to replace an existing file | `python encoder/envelock.py licence issue --owner owner.enc.json --out licence.bin` then `--days 365` **or** `--expires 2027-01-01`, and/or `--machine this`, `--domain app.example.com`, `--ip this`, `--ip 203.0.113.5`, `--project <UUID>` (`--force` to overwrite) |
 | **This host's fingerprints** | *Show machine id* / *Show domain / IP id* — run **on the server** to get the values to bind a licence to it | `python encoder/envelock.py licence machine-id` · `python encoder/envelock.py licence host-id` |
 | **Inspect a licence** | *Licence file* `licence.bin` — shows its constraints (expiry, machine/domain/IP) without checking the signature | `python encoder/envelock.py licence inspect licence.bin` |
 
 An expiry and a binding are optional: leave them empty for a licence that never expires and runs on
-any host. A **binding is refused by Windows loaders** (they have no machine/domain/IP fingerprint),
-and `this` as a domain binds THIS machine's own name — usually *not* a web server's `SERVER_NAME`;
-the assistant warns about both when you issue one. An all-zero fingerprint (which would silently mean
+any host. Windows loaders up to 1.2.0 **refuse a binding** (they had no machine/domain/IP
+fingerprint), and several domains, listed addresses or a project make a format 2 licence that loaders
+up to 1.2.0 refuse ([MANUAL.md](MANUAL.md) §14.1); `this` as a domain binds THIS machine's own name —
+usually *not* a web server's `SERVER_NAME`. The assistant warns about each when you issue one. An all-zero fingerprint (which would silently mean
 "any") is refused. The loader checks the signature and the expiry at run time.
 
 ## 8. Inspect tab

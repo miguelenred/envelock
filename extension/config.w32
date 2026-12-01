@@ -21,17 +21,21 @@ if (PHP_ENVELOCK != "no") {
         var mm = "php" + PHP_VERSION + PHP_MINOR_VERSION;        // e.g. "php84"
         var extdir = configure_module_dirname;                  // directory holding this config.w32
         var bcdir = extdir + "\\opcache\\" + mm;
-        // ENV-2026-03: the bytecode layer keeps its state in process globals and is not thread-safe,
-        // so a thread-safe (ZTS) loader is built source-only, exactly as config.m4 and
-        // scripts/build-windows-wine.sh do (envelock_accel_shim.h #errors on ZTS as a backstop).
-        var envelock_zts = (PHP_ZTS == "yes");
-        var have_bc = (!envelock_zts && FSO.FileExists(bcdir + "\\envelock_bc.c")) ? 1 : 0;
+        // ENV-2026-03, lifted, as in config.m4: the layer's state is thread-local under ZTS (on Windows
+        // its fault guard is SEH, per thread anyway), so a TS DLL runs bytecode too; the pack-time
+        // emitter then runs only in the single-threaded command-line SAPI.
+        var have_bc = FSO.FileExists(bcdir + "\\envelock_bc.c") ? 1 : 0;
 
         // Core loader + every 2.0 module (secret/integrity/licence/clock/trusted_time = O2/O3/O8,
         // vm = O4). This list must stay in sync with PHP_NEW_EXTENSION in config.m4.
+        // The envelock_blake3*.c units compile the vendored BLAKE3 (third_party\blake3, see
+        // envelock_blake3.h); MSVC needs no per-file flag for their SSE/AVX2 intrinsics.
         var sources = "envelock.c envelock_crypto.c envelock_file.c " +
                       "envelock_secret.c envelock_integrity.c envelock_licence.c " +
-                      "envelock_clock.c envelock_trusted_time.c envelock_vm.c";
+                      "envelock_clock.c envelock_trusted_time.c envelock_vm.c " +
+                      "envelock_blake3.c envelock_blake3_dispatch.c envelock_blake3_portable.c " +
+                      "envelock_blake3_sse2.c envelock_blake3_sse41.c envelock_blake3_avx2.c " +
+                      "envelock_blake3_neon.c";
         if (have_bc) {
             sources += " envelock_bcpoc.c";
         }
@@ -41,9 +45,6 @@ if (PHP_ENVELOCK != "no") {
             ADD_SOURCES(bcdir, "envelock_arena.c envelock_bc.c envelock_persist.c " +
                         "envelock_file_cache.c envelock_script.c", "envelock");
             ADD_FLAG("CFLAGS_ENVELOCK", "/I \"" + bcdir + "\"");
-        } else if (envelock_zts) {
-            WARNING("Envelock: thread-safe (ZTS) engine, building a source-only loader. The bytecode " +
-                    "layer is not ZTS-safe (ENV-2026-03) and is omitted, FLAG_BYTECODE files are refused at run time.");
         } else {
             WARNING("Envelock: no bytecode layer for PHP " + PHP_VERSION + "." + PHP_MINOR_VERSION +
                     "; building a source-only loader (FLAG_BYTECODE refused at run time).");
@@ -63,6 +64,9 @@ if (PHP_ENVELOCK != "no") {
         // Match the hardening of the Wine build (scripts/build-windows-wine.sh): Control Flow Guard,
         // ASLR/high-entropy, DEP and CET shadow stack. (M-01: build-windows.ps1 relied on the
         // module's defaults and could ship an unhardened DLL.)
+        // Licence host identity (envelock_licence.c): MachineGuid (advapi32) and the network
+        // interfaces and addresses (iphlpapi).
+        ADD_FLAG("LIBS_ENVELOCK", "iphlpapi.lib advapi32.lib");
         ADD_FLAG("CFLAGS_ENVELOCK", "/guard:cf");
         ADD_FLAG("LDFLAGS_ENVELOCK", "/guard:cf /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /CETCOMPAT");
 

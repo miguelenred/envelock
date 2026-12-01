@@ -861,12 +861,14 @@ def test_actions_licence_overwrite_binding_and_rejections(tmp_path):
 
 
 def test_actions_machine_and_host_id():
-    """host-id works everywhere (domain hash always; ipv4 only where the OS exposes it); machine-id
-    needs a Linux machine-id/MAC source, so off Linux it is a clear error, not a crash."""
+    """host-id works everywhere (domain hash always; addresses where the OS lists them); machine-id
+    reads Linux's machine-id/MACs, Windows' MachineGuid/MACs and macOS' hardware UUID (from the release
+    after 1.2.0), and anywhere else is a clear error, not a crash."""
     info = actions.host_id()
     assert info["domain"] and len(info["domain_hash"]) == 64
     assert isinstance(info["ipv4"], list)
-    if sys.platform.startswith("linux"):
+    assert all(len(h) == 64 for h in info["addresses"].values())
+    if sys.platform.startswith("linux") or sys.platform in ("win32", "darwin"):
         mid = actions.machine_id()
         assert len(mid) == 64 and all(c in "0123456789abcdef" for c in mid)
     else:

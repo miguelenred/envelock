@@ -34,15 +34,17 @@
 # include <windows.h>
 #endif
 
-envelock_accel_globals envelock_ag;
-envelock_accel_shared_globals envelock_sag;
-int envelock_smm_shim_memory_exhausted = 0;
+/* Per thread under ZTS (ZEND_EXT_TLS / ZEND_TLS), process globals otherwise: two threads must
+ * never share the shim state, the bump cursor or the arena. */
+ZEND_EXT_TLS envelock_accel_globals envelock_ag;
+ZEND_EXT_TLS envelock_accel_shared_globals envelock_sag;
+ZEND_EXT_TLS int envelock_smm_shim_memory_exhausted = 0;
 
 #define ENVELOCK_ARENA_MIN (1u << 16)
 
-static char *arena_base = NULL;
-static size_t arena_capacity = 0;   /* bytes usable by the bump pointer */
-static size_t arena_mapped = 0;     /* total mapping length (usable + guard page); 0 = malloc fallback */
+ZEND_TLS char *arena_base = NULL;
+ZEND_TLS size_t arena_capacity = 0;   /* bytes usable by the bump pointer */
+ZEND_TLS size_t arena_mapped = 0;     /* total mapping length (usable + guard page); 0 = malloc fallback */
 
 void envelock_arena_init(size_t size_hint)
 {

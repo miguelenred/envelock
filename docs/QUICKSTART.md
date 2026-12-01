@@ -78,8 +78,9 @@ python encoder/envelock.py init-owner --out private/owner.enc.json --with-recove
 ```
 
 You will be asked for a password; it encrypts the key file on disk. (For an unattended run,
-put the password in a file and point `ENVELOCK_PASSWORD_FILE` at it.) `--with-recovery` adds a
-spare key so you can rotate the signing key later without rebuilding anything.
+put the password in a file and point `ENVELOCK_PASSWORD_FILE` at it.) `--with-recovery` (the
+default, written out here) adds a spare key so you can rotate the signing key later without
+rebuilding anything; the command tells you how to move it to a file you keep offline.
 
 ---
 

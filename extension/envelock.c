@@ -110,6 +110,9 @@ ZEND_BEGIN_MODULE_GLOBALS(envelock)
     HashTable seeds;             /* per WORKER: SHA-256 of a file listed in a verified runtime manifest
                                   * -> signer+1 (manifest fast path). Kept apart from `verified`,
                                   * whose key is the cache digest, which need not be SHA-256. */
+    HashTable seeds_fast;        /* per WORKER: the same, keyed by the CACHE digest (BLAKE3), from the
+                                  * manifest's fast index: a miss then needs no second digest. Apart
+                                  * from `seeds` so digests of two algorithms never share a table. */
     HashTable seeded;            /* per WORKER: manifests (by their 'M' key) already seeded into
                                   * `seeds`, so a manifest is not re-seeded on every request */
     HashTable keys;
@@ -166,6 +169,7 @@ static PHP_GINIT_FUNCTION(envelock)
 #endif
     zend_hash_init(&envelock_globals->verified, 64, NULL, NULL, 1);
     zend_hash_init(&envelock_globals->seeds, 64, NULL, NULL, 1);
+    zend_hash_init(&envelock_globals->seeds_fast, 64, NULL, NULL, 1);
     zend_hash_init(&envelock_globals->seeded, 4, NULL, NULL, 1);
     zend_hash_init(&envelock_globals->keys, 8, NULL, envelock_key_dtor, 1);
     zend_hash_init(&envelock_globals->packages, 64, NULL, envelock_package_dtor, 1);
@@ -183,6 +187,7 @@ static PHP_GSHUTDOWN_FUNCTION(envelock)
 {
     zend_hash_destroy(&envelock_globals->verified);
     zend_hash_destroy(&envelock_globals->seeds);
+    zend_hash_destroy(&envelock_globals->seeds_fast);
     zend_hash_destroy(&envelock_globals->seeded);
     zend_hash_destroy(&envelock_globals->keys);   /* cleanses every cached key */
     zend_hash_destroy(&envelock_globals->packages);
@@ -244,9 +249,20 @@ static int envelock_signature_ok(const unsigned char *blob, size_t length, int *
     if (!envelock_cache_digest(blob, length, digest)) return 0;
     cached = zend_hash_str_find_ptr(&ENVELOCK_G(verified), (const char *)digest, 32);
     if (cached) { *signer = (int)(uintptr_t)cached - 1; return 1; }
-    /* Manifest fast path (envelock_check_manifest): a container whose SHA-256 a verified manifest
+    /* Manifest fast path (envelock_check_manifest): a container whose digest a verified manifest
      * of this developer lists skips its own Ed25519. Looked up only on a miss and only when some
-     * manifest seeded anything, so a warm file pays no second digest. */
+     * manifest seeded anything, so a warm file pays no second digest. First the manifest's fast
+     * index, keyed by the digest just computed (no second pass over the file); then its SHA-256
+     * entries, for a package packed without the index or a cache digest the index is not in. */
+    if (zend_hash_num_elements(&ENVELOCK_G(seeds_fast)) > 0) {
+        cached = zend_hash_str_find_ptr(&ENVELOCK_G(seeds_fast), (const char *)digest, 32);
+        if (cached) {
+            s = (int)(uintptr_t)cached - 1;
+            envelock_remember_verified(digest, s);
+            *signer = s;
+            return 1;
+        }
+    }
     if (zend_hash_num_elements(&ENVELOCK_G(seeds)) > 0) {
         unsigned char sha[32];
         const unsigned char *key = digest;
@@ -347,12 +363,20 @@ static int envelock_open(const unsigned char *blob, size_t length,
 /* Why a configured identity file was rejected (static string), or NULL. */
 static const char *envelock_identity_error = NULL;
 
-/* Objective O8: the deployment license named by envelock.licence, when one is configured.
- * `envelock_licence_present` is what makes a license mandatory: once the directive names a file,
+/* Objective O8: the deployment licenses named by envelock.licence, when any is configured (one
+ * file, or several separated like include_path: ':' on POSIX, ';' on Windows). A license bound to a
+ * project (format 2) applies to that project's files only; any other applies to every protected
+ * file. `envelock_licence_present` is what makes them mandatory: once the directive names a file,
  * an unusable license fails closed instead of being ignored, so deleting it cannot widen access.
- * A license can only ever narrow what runs, never widen it. */
-static envelock_licence envelock_licence_data;
-static const char *envelock_licence_error = NULL;   /* why it was refused at load, or NULL */
+ * A license can only ever narrow what runs, never widen it. Loaded at MINIT, then only read. */
+#define ENVELOCK_LICENCES_MAX 16
+static envelock_licence envelock_licences[ENVELOCK_LICENCES_MAX];
+/* A project-bound license refused at start-up (expired, bound to another host...): only its own
+ * project's files are refused, with this reason. A license for every project refused at start-up is
+ * envelock_licence_error instead, as it always was. */
+static const char *envelock_licence_refused_at_load[ENVELOCK_LICENCES_MAX];
+static int envelock_licence_count = 0;
+static const char *envelock_licence_error = NULL;   /* why the licenses were refused at load, or NULL */
 static int envelock_licence_present = 0;
 
 /* O8 anti-rollback. The watermark only means anything alongside an expiry, so it is only consulted
@@ -361,20 +385,20 @@ static int envelock_licence_present = 0;
 static uint64_t envelock_clock_watermark = 0;
 static const char *envelock_clock_path = NULL;
 static uint64_t envelock_trusted_floor = 0;   /* 0 = no observation this worker */
+/* envelock.trusted_time_required: the trusted time could not be read at start-up although it is
+ * required and a license is in force. Set at MINIT (before any fork or thread), then only read. */
+static int envelock_trusted_time_missing = 0;
 
-/* Reads and checks the license file. Returns NULL when it is usable, otherwise a static reason.
- * Runs at MINIT, after the identity file, because the trusted developer keys come from there. */
-static const char *envelock_load_licence(const char *path)
+/* Reads and checks one license file into *out. Returns NULL when it is well formed and signed by a
+ * trusted developer (*refused then says whether it may be used right now), otherwise a static
+ * reason. */
+static const char *envelock_load_one_licence(const char *path, envelock_licence *out, const char **refused)
 {
-    unsigned char blob[ENVELOCK_LICENCE_SIZE];
+    unsigned char blob[ENVELOCK_LICENCE_MAX_SIZE + 1];
     FILE *file;
     size_t got;
-    const char *refused;
 
-    if (!path || !*path) {
-        return NULL;                       /* no license configured: nothing to enforce */
-    }
-    envelock_licence_present = 1;
+    *refused = NULL;
     /* envelock_plain_open, not envelock_identity_open: a license holds no secrets, its integrity
      * comes from the signature, and it may legitimately live on a share next to the app. */
     file = envelock_plain_open(path);
@@ -383,28 +407,102 @@ static const char *envelock_load_licence(const char *path)
     }
     got = fread(blob, 1, sizeof(blob), file);
     fclose(file);
-    if (got != sizeof(blob)) {
+    if (got > ENVELOCK_LICENCE_MAX_SIZE) {
         return "the license file has the wrong size";
     }
-    if (!envelock_licence_parse(blob, sizeof(blob), &envelock_licence_data)) {
-        memset(&envelock_licence_data, 0, sizeof(envelock_licence_data));
+    if (!envelock_licence_parse(blob, got, out)) {
+        memset(out, 0, sizeof(*out));
+        if (got >= 9 && memcmp(blob, ENVELOCK_LICENCE_MAGIC, 8) == 0 &&
+            ((blob[8] == ENVELOCK_LICENCE_FORMAT && got != ENVELOCK_LICENCE_SIZE) ||
+             (blob[8] == ENVELOCK_LICENCE_FORMAT_V2 &&
+              (got < ENVELOCK_LICENCE_V2_HEAD + ENVELOCK_LICENCE_SIGNATURE ||
+               got != ENVELOCK_LICENCE_V2_HEAD + 32U * ((size_t) blob[66] + blob[67]) +
+                      ENVELOCK_LICENCE_SIGNATURE)))) {
+            return "the license file has the wrong size";
+        }
         return "the license is malformed or of an unsupported format";
     }
     if (envelock_identity.signer_count <= 0) {
-        memset(&envelock_licence_data, 0, sizeof(envelock_licence_data));
+        memset(out, 0, sizeof(*out));
         return "no trusted owner key is loaded to check the license against";
     }
-    if (!envelock_licence_signed_by(blob, envelock_identity.signing_public,
+    if (!envelock_licence_signed_by(blob, got, envelock_identity.signing_public,
             envelock_identity.signer_count)) {
-        memset(&envelock_licence_data, 0, sizeof(envelock_licence_data));
+        memset(out, 0, sizeof(*out));
         return "the license signature does not verify with any trusted owner key";
     }
     /* Checked here for a clear startup message AND per protected file, because expiry is a
-     * property of the clock and a long-lived worker would otherwise keep running past it. */
-    /* No request yet at MINIT, so the domain binding is not checked here; see the header. */
-    if ((refused = envelock_licence_refusal(&envelock_licence_data, 0)) != NULL) {
-        memset(&envelock_licence_data, 0, sizeof(envelock_licence_data));
-        return refused;
+     * property of the clock and a long-lived worker would otherwise keep running past it.
+     * No request yet at MINIT, so the domain binding is not checked here; see the header. */
+    *refused = envelock_licence_refusal(out, 0);
+    return NULL;
+}
+
+/* Reads and checks every license file envelock.licence names. Returns NULL when they are usable,
+ * otherwise a static reason (and then no license is kept: every protected file is refused). Runs at
+ * MINIT, after the identity file, because the trusted developer keys come from there. */
+static const char *envelock_load_licence(const char *setting)
+{
+    char path[MAXPATHLEN];
+    const char *p = setting;
+
+    if (!setting || !*setting) {
+        return NULL;                       /* no license configured: nothing to enforce */
+    }
+    envelock_licence_present = 1;
+    while (*p) {
+        const char *end = p, *error, *refused;
+        size_t len;
+        while (*end && *end != ZEND_PATHS_SEPARATOR) {
+            end++;
+        }
+        len = (size_t) (end - p);
+        if (len > 0) {
+            if (len >= sizeof(path)) {
+                error = "a license path is too long";
+            } else if (envelock_licence_count == ENVELOCK_LICENCES_MAX) {
+                error = "envelock.licence names more than 16 license files";
+            } else {
+                memcpy(path, p, len);
+                path[len] = '\0';
+                error = envelock_load_one_licence(path, &envelock_licences[envelock_licence_count], &refused);
+                if (!error && refused && !(envelock_licences[envelock_licence_count].fields &
+                                           ENVELOCK_LICENCE_FIELD_PROJECT)) {
+                    error = refused;       /* a license for every project: as it always was */
+                }
+            }
+            if (error) {
+                memset(envelock_licences, 0, sizeof(envelock_licences));
+                envelock_licence_count = 0;
+                return error;
+            }
+            envelock_licence_refused_at_load[envelock_licence_count++] = refused;
+        }
+        p = *end ? end + 1 : end;
+    }
+    if (envelock_licence_count == 0) {
+        return "envelock.licence names no license file";
+    }
+    return NULL;
+}
+
+/* The licenses bound to this project (format 2): why one refuses the file now, or NULL. Called with
+ * the verified header, before anything of the file is decrypted. */
+static const char *envelock_project_licence_refusal(const unsigned char project[16])
+{
+    int i;
+    for (i = 0; i < envelock_licence_count; i++) {
+        const char *refusal;
+        if (!(envelock_licences[i].fields & ENVELOCK_LICENCE_FIELD_PROJECT) ||
+            memcmp(envelock_licences[i].project, project, 16) != 0) {
+            continue;
+        }
+        if (envelock_licence_refused_at_load[i]) {
+            return envelock_licence_refused_at_load[i];
+        }
+        if ((refusal = envelock_licence_refusal(&envelock_licences[i], 1)) != NULL) {
+            return refusal;
+        }
     }
     return NULL;
 }
@@ -427,6 +525,10 @@ static zend_op_array *(*envelock_own_compile_string)(zend_string *, const char *
 
 PHP_INI_BEGIN()
     PHP_INI_ENTRY("envelock.identity", "", PHP_INI_SYSTEM, NULL)
+    /* Accept an identity path made of symlinks, as a Kubernetes secret is ("name -> ..data/name"):
+     * the file it leads to is opened, and must then also be OWNED BY ROOT (0400/0600 as always), which
+     * no one who can plant a symlink can fake. Off (the default): a symlink is refused (ENV-2026-31). */
+    PHP_INI_ENTRY("envelock.identity_follow_symlinks", "0", PHP_INI_SYSTEM, NULL)
     /* Opt-in coexistence with OPcache's SHM cache. Default 0 = fail closed when OPcache is
      * enabled. Setting 1 asserts the operator has excluded the protected tree from OPcache via
      * opcache.blacklist_filename. As a backstop the loader also refuses any protected file that
@@ -437,12 +539,12 @@ PHP_INI_BEGIN()
     /* Whether this loader will run BYTECODE packages (pack --bytecode). A bytecode image is executed
      * by the engine right after deserialization, so it is as powerful as native code from its signer:
      * the deserializer is a signed-input trust boundary (docs/AUDITORIA.md), fine for a single trusted
-     * developer but a larger surface on a host that runs packages from several developers. Default on
-     * so existing bytecode deployments keep working; a multi-developer server can set it to 0 to accept
-     * SOURCE packages only, which keep every per-opcode safety the engine normally applies (audit
-     * 2026-11, C-16). Source packages are unaffected by this directive. */
-    /* "" = auto: bytecode allowed on a single-developer host, refused on a multi-developer host unless
-     * the operator opts in (C-16). An explicit "0"/"1" overrides the auto choice. */
+     * developer but a larger surface on a host that runs packages from several developers. Source
+     * packages, which keep every per-opcode safety the engine normally applies, are unaffected.
+     * "" or "auto" (the default) = automatic: bytecode allowed on a single-developer host, refused on a
+     * multi-developer host unless the operator opts in (audit 2026-11, C-16). Any other value is read
+     * as a boolean ("1"/"on" allow everywhere, "0"/"off" refuse everywhere). "auto" used to be read as
+     * a boolean too, i.e. as 0, refusing bytecode on every host. */
     PHP_INI_ENTRY("envelock.allow_bytecode", "", PHP_INI_SYSTEM, NULL)
     /* Paths allowed to run as PLAIN PHP under a --sealed tree: a PATH_SEPARATOR-separated list of
      * absolute path prefixes. A sealed package refuses all cleartext PHP by default; an application,
@@ -468,12 +570,19 @@ PHP_INI_BEGIN()
     PHP_INI_ENTRY("envelock.manifest_fastpath", "1", PHP_INI_SYSTEM, NULL)
     /* Digest that keys the per-worker "already verified" caches, recomputed over every protected
      * file on every request: "auto" (default) = SHA-256 where the CPU has SHA instructions, else
-     * BLAKE2b (about 1.8x faster in software); "sha256" or "blake2b" force one. Speed only: either
-     * is a collision-resistant digest of the whole file, and signatures are not affected. */
+     * BLAKE3 (about 3x faster than BLAKE2b and 5x faster than SHA-256 there); "sha256", "blake3" or
+     * "blake2b" force one. Speed only: each is a collision-resistant digest of the whole file, and
+     * signatures are not affected. With BLAKE3 the runtime manifest's fast index
+     * (envelock-manifest-blake3.bin) spares a worker's first request a second, SHA-256 pass. */
     PHP_INI_ENTRY("envelock.cache_digest", "auto", PHP_INI_SYSTEM, NULL)
     /* Extensions that can dump or trace the decrypted code (see envelock_debugger) make
      * protected files fail closed unless this is set to 1 (e.g. on a development machine). */
     PHP_INI_ENTRY("envelock.allow_debuggers", "0", PHP_INI_SYSTEM, NULL)
+    /* The narrow form of allow_debuggers: the extensions named here (comma- or space-separated, e.g.
+     * "ddtrace, blackfire") are tolerated, every other one still refuses. Empty (the default) = none.
+     * Each one listed can see the decrypted program, like allow_debuggers: list only an APM you run
+     * on purpose. phpdbg and an AST hook cannot be listed. */
+    PHP_INI_ENTRY("envelock.allow_debugger_modules", "", PHP_INI_SYSTEM, NULL)
     /* O3, opt-in. Refuses a protected file when the process is being instrumented in a way that
      * only shows up at run time rather than as a loaded extension: a tracer attached with ptrace,
      * a replacement of zend_execute_ex, or an execution observer. Costs one /proc/self/status read
@@ -510,6 +619,11 @@ PHP_INI_BEGIN()
      * host that cannot be reached degrades to that — it never refuses a site. */
     PHP_INI_ENTRY("envelock.trusted_time", "", PHP_INI_SYSTEM, NULL)
     PHP_INI_ENTRY("envelock.trusted_time_timeout", "5", PHP_INI_SYSTEM, NULL)
+    /* Fail closed instead: with a license in force, protected files are refused when the trusted
+     * time could not be read when PHP started (or no envelock.trusted_time is set), until PHP is
+     * restarted with the source reachable. Off by default (a network failure never refuses a site);
+     * for a deployment where running on an unverified clock is worse than not running. */
+    PHP_INI_ENTRY("envelock.trusted_time_required", "0", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 /* Reads the trust store: magic "ENVLKID3" | recipient_count(u16 BE) | developer_count(u16 BE) |
@@ -547,6 +661,8 @@ static void envelock_identity_forget(void)
         ? (const unsigned char (*)[32]) envelock_identity.x25519_private_fallback : keys;
 }
 
+static int envelock_ini_bool(const char *name, size_t length);   /* defined with ENVELOCK_INI_BOOL below */
+
 static const char *envelock_load_identity(const char *path)
 {
     static const unsigned char magic[8] = {'E', 'N', 'V', 'L', 'K', 'I', 'D', '3'};
@@ -568,9 +684,13 @@ static const char *envelock_load_identity(const char *path)
     envelock_identity.signer_count = 0;
     envelock_identity.minimum_count = 0;
     if (!path || !*path) return NULL; /* not configured: not an error by itself */
-    file = envelock_identity_open(path);
-    if (!file) return "cannot be opened";
-    insecure = envelock_identity_file_check(file);
+    {
+        int follow = envelock_ini_bool("envelock.identity_follow_symlinks",
+                                       sizeof("envelock.identity_follow_symlinks") - 1);
+        file = follow ? envelock_identity_open_resolved(path) : envelock_identity_open(path);
+        if (!file) return follow ? "cannot be opened" : "cannot be opened (a symlink? see envelock.identity_follow_symlinks)";
+        insecure = follow ? envelock_identity_file_check_resolved(file) : envelock_identity_file_check(file);
+    }
     if (insecure) {
         fclose(file);
         return insecure;
@@ -876,7 +996,9 @@ static const char *envelock_integrity_check(void)
      * production setup: HOST-1's "refused for good" did not hold there.) */
     if (envelock_own_compile_file != NULL && zend_compile_file != envelock_own_compile_file &&
         (envelock_foreign_hook_at_startup || !envelock_hook_is_php_own_now())) {
-        return "another extension installed a compile hook above Envelock's";
+        return "another extension installed a compile hook above Envelock's (typically the ionCube or "
+               "SourceGuardian loader, which decode their own files this way); it would receive the "
+               "decrypted code, so protected files are refused in this PHP. Run them in a PHP without it";
     }
     /* A zend_ast_process hook walks the syntax tree of every file that is compiled. envelock_debugger()
      * already refuses it, but it is cheap enough to state here too, so that turning allow_debuggers
@@ -918,8 +1040,26 @@ static const char *envelock_integrity_check(void)
     return NULL;
 }
 
+/* 1 iff `name` is one of the comma/space-separated words of envelock.allow_debugger_modules
+ * (case-insensitive, whole words only: "xhprof" does not allow "tideways_xhprof"). */
+static int envelock_debugger_allowed(const char *name)
+{
+    const char *list = INI_STR("envelock.allow_debugger_modules");
+    size_t want = strlen(name);
+    while (list && *list) {
+        size_t n = 0;
+        while (*list == ',' || *list == ' ' || *list == '\t') list++;
+        while (list[n] && list[n] != ',' && list[n] != ' ' && list[n] != '\t') n++;
+        if (n == want && zend_binary_strcasecmp(list, n, name, want) == 0) return 1;
+        list += n;
+    }
+    return 0;
+}
+
 /* Extensions, hooks or SAPIs that can dump, trace or rewrite the decrypted code (M-03: profilers
- * and an installed AST hook see the program too, not just the classic debuggers). */
+ * and an installed AST hook see the program too, not just the classic debuggers). An extension the
+ * operator lists in envelock.allow_debugger_modules (an APM they chose to run, e.g. ddtrace) is
+ * tolerated by name; phpdbg and an AST hook never are (only envelock.allow_debuggers=1 lifts them). */
 static const char *envelock_debugger(void)
 {
     static const char *const names[] = {"xdebug", "vld", "uopz", "runkit7", "xhprof",
@@ -936,7 +1076,8 @@ static const char *envelock_debugger(void)
     if (ENVELOCK_G(debugger_modules) == modules) return ENVELOCK_G(debugger_found);
     ENVELOCK_G(debugger_found) = NULL;
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        if (zend_hash_str_exists(&module_registry, names[i], strlen(names[i]))) {
+        if (zend_hash_str_exists(&module_registry, names[i], strlen(names[i])) &&
+            !envelock_debugger_allowed(names[i])) {
             ENVELOCK_G(debugger_found) = names[i];
             break;
         }
@@ -1060,6 +1201,79 @@ static int envelock_is_entry_script(zend_file_handle *file_handle)
  * the loaded file's path and `root` the length of its package-folder prefix (it ends at a '/'). */
 #define ENVELOCK_MANIFEST_NAME "envelock-manifest.bin"
 #define ENVELOCK_MANIFEST_MAX (16U * 1024 * 1024)
+
+/* The runtime manifest's fast index (pack writes it next to the manifest): the BLAKE3
+ * digest of every packaged file, so a worker whose cache digest is BLAKE3 can seed its fast path
+ * with the digest it computes anyway, instead of a second, SHA-256 pass over each file on its first
+ * request (on a CPU without SHA instructions that pass cost about twice the BLAKE3 one).
+ *
+ *   magic "ENVLKMB3"(8) version(1)=1 algorithm(1)=3 (ENVELOCK_CACHE_BLAKE3) reserved(2)=0
+ *   count(4, big-endian) then count x 32-byte digests
+ *
+ * It carries no signature of its own: it is a FILE LISTED IN THE SIGNED MANIFEST, so the manifest's
+ * SHA-256 entry for it authenticates every byte, checked here before anything in it is used. An older
+ * loader just sees one more listed file. Anything wrong with it (missing from the manifest, other
+ * bytes, a bad layout) only means it is not used: the SHA-256 entries seed the fast path as before.
+ * Read once per worker per manifest (when the manifest is seeded), never on a warm request. */
+#define ENVELOCK_FAST_INDEX_NAME "envelock-manifest-blake3.bin"
+#define ENVELOCK_FAST_INDEX_HEADER 16U
+
+static int envelock_seeds_room(void)
+{
+    return zend_hash_num_elements(&ENVELOCK_G(seeds)) + zend_hash_num_elements(&ENVELOCK_G(seeds_fast))
+           < ENVELOCK_SEEDS_MAX;
+}
+
+/* Seeds `seeds_fast` from the fast index of the package rooted at name[0..root) if its bytes hash to
+ * `listed` (the SHA-256 the verified manifest records for it) and its layout is exact. `entries` is
+ * the manifest's entry count (the index lists every other file, so it cannot have more). Returns 1
+ * if it seeded, 0 if the index cannot be used. */
+static int envelock_seed_fast_index(const char *name, size_t root, const unsigned char listed[32],
+                                    unsigned int entries, int s)
+{
+    char *path;
+    FILE *file;
+    unsigned char *buf = NULL, sha[32];
+    long long size;
+    size_t len, i, count;
+    int ok = 0;
+
+    path = (char *)malloc(root + sizeof(ENVELOCK_FAST_INDEX_NAME));
+    if (!path) return 0;
+    memcpy(path, name, root);
+    memcpy(path + root, ENVELOCK_FAST_INDEX_NAME, sizeof(ENVELOCK_FAST_INDEX_NAME));   /* incl NUL */
+    file = envelock_plain_open(path);
+    free(path);
+    if (!file) return 0;
+    size = envelock_file_size(file);
+    /* Bounded by the manifest that lists it: at most one 32-byte digest per other entry. */
+    if (!envelock_file_is_regular(file) || size < (long long)ENVELOCK_FAST_INDEX_HEADER ||
+        (unsigned long long)size > ENVELOCK_FAST_INDEX_HEADER + 32ULL * entries) {
+        fclose(file);
+        return 0;
+    }
+    buf = (unsigned char *)malloc((size_t)size + 1);
+    if (!buf) { fclose(file); return 0; }
+    len = fread(buf, 1, (size_t)size + 1, file);   /* one byte more: a file that grew is refused */
+    fclose(file);
+    /* Authenticate first, parse after: these are the bytes the developer's signed manifest lists. */
+    if (len != (size_t)size || !envelock_sha256(buf, len, sha) || memcmp(sha, listed, 32) != 0) goto done;
+    if (memcmp(buf, "ENVLKMB3", 8) != 0 || buf[8] != 1 || buf[9] != ENVELOCK_CACHE_BLAKE3 ||
+        buf[10] != 0 || buf[11] != 0) goto done;
+    count = ((size_t)buf[12] << 24) | ((size_t)buf[13] << 16) | ((size_t)buf[14] << 8) | (size_t)buf[15];
+    if (count > entries || len != ENVELOCK_FAST_INDEX_HEADER + 32U * count) goto done;
+    /* add, not update: the first developer a digest was seeded under keeps it (as for `seeds`). */
+    for (i = 0; i < count && envelock_seeds_room(); i++) {
+        zend_hash_str_add_ptr(&ENVELOCK_G(seeds_fast),
+                              (const char *)(buf + ENVELOCK_FAST_INDEX_HEADER + 32U * i), 32,
+                              (void *)(uintptr_t)(s + 1));
+    }
+    ok = 1;
+done:
+    free(buf);
+    return ok;
+}
+
 static const char *envelock_check_manifest(const char *name, size_t root, const envelock_header *h,
                                            int dev)
 {
@@ -1079,6 +1293,7 @@ static const char *envelock_check_manifest(const char *name, size_t root, const 
     zend_stat_t st;
     unsigned char mkey[33];
     int have_key = 0;
+    size_t fast_entry = 0;   /* offset in buf of the SHA-256 the manifest lists for its fast index */
 
     mpath = (char *)malloc(root + sizeof(ENVELOCK_MANIFEST_NAME));
     if (!mpath) return "manifest enforcement: out of memory";
@@ -1217,6 +1432,10 @@ static const char *envelock_check_manifest(const char *name, size_t root, const 
                 goto done;
             }
         }
+        if (plen == sizeof(ENVELOCK_FAST_INDEX_NAME) - 1 &&
+            memcmp(buf + off, ENVELOCK_FAST_INDEX_NAME, plen) == 0) {
+            fast_entry = off + plen;
+        }
         off += plen + 32;
     }
     if (off != len - ENVELOCK_SIG_SIZE) {
@@ -1230,14 +1449,20 @@ static const char *envelock_check_manifest(const char *name, size_t root, const 
          * listed file). Each entry is path (u16 length + bytes) then the 32-byte SHA-256 of the
          * packaged file; a container whose bytes hash to it skips its per-file Ed25519 in
          * envelock_signature_ok(). Altered bytes hash differently and take the full verify.
-         * add, not update: the first developer a digest was seeded under keeps it. */
+         * add, not update: the first developer a digest was seeded under keeps it.
+         * With a BLAKE3 cache digest the package's fast index (envelock_seed_fast_index) seeds the
+         * same files by that digest instead, so their first load needs no SHA-256 pass; without one
+         * (an older pack, other bytes) the SHA-256 entries seed them as before. */
         size_t o = 54;
-        for (i = 0; i < count && zend_hash_num_elements(&ENVELOCK_G(seeds)) < ENVELOCK_SEEDS_MAX; i++) {
-            unsigned int plen = ((unsigned int)buf[o] << 8) | (unsigned int)buf[o + 1];
-            o += 2;
-            zend_hash_str_add_ptr(&ENVELOCK_G(seeds), (const char *)(buf + o + plen), 32,
-                                  (void *)(uintptr_t)(s + 1));
-            o += plen + 32;
+        if (!(fast_entry && envelock_cache_digest_id() == ENVELOCK_CACHE_BLAKE3 &&
+              envelock_seed_fast_index(name, root, buf + fast_entry, count, s))) {
+            for (i = 0; i < count && envelock_seeds_room(); i++) {
+                unsigned int plen = ((unsigned int)buf[o] << 8) | (unsigned int)buf[o + 1];
+                o += 2;
+                zend_hash_str_add_ptr(&ENVELOCK_G(seeds), (const char *)(buf + o + plen), 32,
+                                      (void *)(uintptr_t)(s + 1));
+                o += plen + 32;
+            }
         }
         if (have_key) {
             if (zend_hash_num_elements(&ENVELOCK_G(seeded)) >= ENVELOCK_KEYS_MAX) {
@@ -1891,7 +2116,7 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
     }
     if (!ENVELOCK_INI_BOOL("envelock.allow_debuggers") && (refused = envelock_debugger()) != NULL) {
         zend_error_noreturn(E_COMPILE_ERROR,
-            "Envelock: %s is loaded and can dump or trace the decrypted code; remove it or set envelock.allow_debuggers=1",
+            "Envelock: %s is loaded and can dump or trace the decrypted code; remove it, list it in envelock.allow_debugger_modules or set envelock.allow_debuggers=1",
             refused);
     }
     /* O3: a deliberately separate gate from the one above. Setting allow_debuggers says "I accept
@@ -1926,14 +2151,30 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
             zend_error_noreturn(E_COMPILE_ERROR, "Envelock: license rejected: %s",
                 envelock_licence_error);
         }
-        /* Re-checked per file: expiry moves with the clock, and a worker may outlive the license. */
-        if ((refusal = envelock_licence_refusal(&envelock_licence_data, 1)) != NULL) {
-            zend_error_noreturn(E_COMPILE_ERROR, "Envelock: license rejected: %s", refusal);
+        /* Re-checked per file: expiry moves with the clock, and a worker may outlive the license.
+         * Here the licenses for every project; those bound to one project once the file's header
+         * says which (envelock_project_licence_refusal). */
+        {
+            int li;
+            for (li = 0; li < envelock_licence_count; li++) {
+                if (envelock_licences[li].fields & ENVELOCK_LICENCE_FIELD_PROJECT) {
+                    continue;
+                }
+                if ((refusal = envelock_licence_refusal(&envelock_licences[li], 1)) != NULL) {
+                    zend_error_noreturn(E_COMPILE_ERROR, "Envelock: license rejected: %s", refusal);
+                }
+            }
         }
         /* O8 network floor: checked whether or not a state file exists, since it is the time the
          * machine cannot invent — it catches a clock rollback that also deleted the state file.
          * (Fixed Nov 2026: this used to be nested under envelock.clock_state, so removing the state
          * file disabled it.) */
+        if (envelock_trusted_time_missing) {
+            zend_error_noreturn(E_COMPILE_ERROR,
+                "Envelock: license rejected: the trusted time could not be read when PHP started, and "
+                "envelock.trusted_time_required is on; restart PHP once the source in "
+                "envelock.trusted_time can be reached");
+        }
         if (envelock_trusted_floor) {
             uint64_t floor_value = envelock_trusted_floor > tolerance
                 ? envelock_trusted_floor - tolerance : 0;
@@ -1986,6 +2227,10 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
         ENVELOCK_G(sealed_active) = 0;
         ENVELOCK_G(request_ready) = 1;
     }
+    if (envelock_licence_present &&
+        (refused = envelock_project_licence_refusal(h.project)) != NULL) {
+        zend_error_noreturn(E_COMPILE_ERROR, "Envelock: license rejected: %s", refused);
+    }
     if ((refused = envelock_policy(&h, file_handle, &owner, signer)) != NULL) {
         zend_error_noreturn(E_COMPILE_ERROR, "Envelock: refused: %s", refused);
     }
@@ -2016,14 +2261,20 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
          * enables it, so one developer's bytecode cannot crash a shared server. An explicit 0/1 wins. */
         {
             const char *ab = INI_STR("envelock.allow_bytecode");
-            int allow_bc = (ab && ab[0]) ? ENVELOCK_INI_BOOL("envelock.allow_bytecode")
-                                         : (envelock_identity.developer_count <= 1);
-            if (!allow_bc) {
+            size_t ab_length = ab ? strlen(ab) : 0;
+            int automatic = ab_length == 0 || zend_binary_strcasecmp(ab, ab_length, "auto", 4) == 0;
+            if (automatic && envelock_identity.developer_count > 1) {
                 zend_error_noreturn(E_COMPILE_ERROR,
                     "Envelock: bytecode packages are refused here. This host trusts more than one "
                     "developer and envelock.allow_bytecode is not enabled; a bytecode image runs in the "
                     "engine right after deserialization, so set envelock.allow_bytecode=1 only if you "
                     "trust every package signer on this host, or ship a SOURCE package instead");
+            }
+            if (!automatic && !ENVELOCK_INI_BOOL("envelock.allow_bytecode")) {
+                zend_error_noreturn(E_COMPILE_ERROR,
+                    "Envelock: bytecode packages are refused here: envelock.allow_bytecode is off in "
+                    "this server's configuration. Ship a SOURCE package, or set envelock.allow_bytecode "
+                    "to auto (bytecode on a host that trusts a single developer) or to 1");
             }
         }
 #if !ENVELOCK_HAVE_BYTECODE
@@ -2272,8 +2523,10 @@ PHP_MINIT_FUNCTION(envelock)
     {
         const char *mode = INI_STR("envelock.cache_digest");
         size_t n = mode ? strlen(mode) : 0;
-        envelock_cache_digest_select(mode && zend_binary_strcasecmp(mode, n, "sha256", 6) == 0 ? 1
-                                     : mode && zend_binary_strcasecmp(mode, n, "blake2b", 7) == 0 ? 2 : 0);
+        envelock_cache_digest_select(
+            mode && zend_binary_strcasecmp(mode, n, "sha256", 6) == 0 ? ENVELOCK_CACHE_SHA256
+            : mode && zend_binary_strcasecmp(mode, n, "blake2b", 7) == 0 ? ENVELOCK_CACHE_BLAKE2B
+            : mode && zend_binary_strcasecmp(mode, n, "blake3", 6) == 0 ? ENVELOCK_CACHE_BLAKE3 : 0);
     }
 #if ENVELOCK_HAVE_BYTECODE
     envelock_bc_startup();    /* O1: persistence state for the bytecode layer (no SHM, no files) */
@@ -2329,6 +2582,8 @@ PHP_MINIT_FUNCTION(envelock)
      * expiry; an unlicensed deployment has nothing to bound. */
     if (envelock_licence_present) {
         const char *tt_host = INI_STR("envelock.trusted_time");
+        /* Required, and no source configured: nothing can ever be read, so refuse as for a failure. */
+        envelock_trusted_time_missing = ENVELOCK_INI_BOOL("envelock.trusted_time_required");
         if (tt_host && *tt_host) {
             const char *tt_to_str = INI_STR("envelock.trusted_time_timeout");  /* NULL-guarded (ENV-2026-31) */
             int tt_timeout = tt_to_str ? (int) ZEND_ATOL(tt_to_str) : 0;
@@ -2354,6 +2609,7 @@ PHP_MINIT_FUNCTION(envelock)
                  * state file, so a broken source refuses until it is fixed or the next restart, and
                  * cannot brick the deployment permanently. */
                 envelock_trusted_floor = observed;
+                envelock_trusted_time_missing = 0;
                 if (now > 0 && observed > (uint64_t) now + max_skew) {
                     zend_error(E_WARNING, "Envelock: the trusted-time source %s reports a time far "
                         "ahead of the system clock (clock set back, or a wrong envelock.trusted_time); "
@@ -2609,6 +2865,7 @@ static PHP_FUNCTION(__envelock_lit)
 #if ENVELOCK_HAVE_BYTECODE && defined(ENVELOCK_BCEMIT)
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_envelock_bc_emit, 0, 1, MAY_BE_STRING | MAY_BE_FALSE)
     ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, minor, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 PHP_FUNCTION(envelock_bc_emit);
 #endif

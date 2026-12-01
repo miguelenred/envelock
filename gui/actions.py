@@ -651,6 +651,8 @@ def host_id() -> dict:
     except ValueError as error:
         info["ipv4"] = []
         info["ip_error"] = str(error)
+    # Each address (IPv4 and IPv6) with the hash a licence that lists addresses carries.
+    info["addresses"] = {address: a.ip_address_hash(address).hex() for address in a.host_addresses()}
     return info
 
 
@@ -658,8 +660,9 @@ def licence_inspect(path: Path) -> dict:
     """A licence's constraints WITHOUT checking its signature (the loader does that), matching the
     CLI's `licence inspect`: format, expiry, and each binding as a hex value or 'any'."""
     import time
-    info = a.parse_licence(a.bounded_read(Path(path), a.LICENCE_SIZE + 1))
-    return {
+    import uuid
+    info = a.parse_licence(a.bounded_read(Path(path), a.LICENCE_MAX_SIZE + 1))
+    shown = {
         "format": info["format"],
         "expires": (time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(info["expires"]))
                     if info["expires"] else "never"),
@@ -667,33 +670,53 @@ def licence_inspect(path: Path) -> dict:
         "domain": info["domain"].hex() if info["domain"] != a.ZERO32 else "any",
         "ip": info["ip"].hex() if info["ip"] != a.ZERO32 else "any",
     }
+    if info["format"] == a.LICENCE_FORMAT_V2:
+        shown.update({
+            "project": str(uuid.UUID(bytes=info["project"])) if info["project"] != a.ZERO16 else "any",
+            "domain": [d.hex() for d in info["domains"]] or "any",
+            "ip": [i.hex() for i in info["ips"]] or "any"})
+    return shown
+
+
+def _licence_list(value) -> list[str]:
+    """A field that may hold several values (domains, IP addresses), separated by commas or spaces."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [part for part in str(value).replace(",", " ").split() if part]
 
 
 def licence_issue(owner: Path, owner_password: bytes | None, out: Path, *, days: int | None = None,
-                  expires: str | None = None, machine: str | None = None, domain: str | None = None,
-                  ip: str | None = None, force: bool = False) -> dict:
+                  expires: str | None = None, machine: str | None = None, domain=None,
+                  ip=None, project: str | None = None, force: bool = False) -> dict:
     """Sign a deployment licence with the owner key and write it to `out`, mirroring the CLI's
-    `licence issue`: the same field resolution (resolve_licence_fields, including the audited all-zero
-    binding refusals) and the same refusal to overwrite an existing licence unless `force`. A licence
-    is NOT secret — its integrity is the signature — so it is written world-readable and atomically.
-    Returns a summary including any `warnings` the caller should show (e.g. a binding a Windows loader
-    cannot check)."""
+    `licence issue`: the same field resolution (resolve_licence_request, including the audited
+    all-zero binding refusals) and the same refusal to overwrite an existing licence unless `force`.
+    `domain` and `ip` may each hold several values (a list, or text separated by commas or spaces);
+    several of them, an IP address or a `project` UUID make a format 2 licence. A licence is NOT
+    secret — its integrity is the signature — so it is written world-readable and atomically. Returns
+    a summary including any `warnings` the caller should show."""
     out = Path(out)
     if out.exists() and not force:
         raise ValueError(f"{out.name} already exists (tick 'Overwrite' to replace it)")
     owner_config = _read_config(Path(owner), "envelock-owner", owner_password)
-    expires_ts, machine_b, domain_b, ip_b, warnings = a.resolve_licence_fields(
-        days=days, expires=expires, machine=machine, domain=domain, ip=ip)
-    blob = a.issue_licence(owner_config, expires=expires_ts, machine=machine_b,
-                           domain=domain_b, ip=ip_b)
+    domains, ips = _licence_list(domain), _licence_list(ip)
+    request = a.resolve_licence_request(days=days, expires=expires, machine=machine,
+                                        domains=domains or None, ips=ips or None,
+                                        project=(project or None))
+    blob = a.issue_licence_request(owner_config, request)
     a.write_public(out, blob)
     import time
+    expires_ts, machine_b = request["expires"], request["machine"]
     return {
         "path": str(out),
+        "format": request["format"],
         "expires": (time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(expires_ts))
                     if expires_ts else "never"),
         "machine": machine_b.hex() if machine_b != a.ZERO32 else "any",
-        "domain": domain_b.hex() if domain_b != a.ZERO32 else "any",
-        "ip": ip_b.hex() if ip_b != a.ZERO32 else "any",
-        "warnings": warnings,
+        "domain": ", ".join(domains) if domains else "any",
+        "ip": ", ".join(ips) if ips else "any",
+        "project": project or "any",
+        "warnings": request["warnings"],
     }

@@ -5,8 +5,9 @@ Project page: https://miguelenred.es/envelock (Apache-2.0; "Powered by Envelock"
 
 It only draws widgets and collects input; every operation goes through gui/actions.py, which
 wraps the encoder. No cryptography happens here. Runs on Windows, Linux and macOS with any
-Python 3.9+ that has Tkinter (bundled with the official installers) and the `cryptography`
-package; the packaged executables bundle both so nothing needs installing.
+Python 3.10+ (the encoder's minimum) that has Tkinter (bundled with the official installers) and
+the `cryptography` and `blake3` packages; the packaged executables bundle them all, so nothing
+needs installing.
 """
 
 from __future__ import annotations
@@ -119,8 +120,8 @@ STRINGS = {
     "opt_prepend": ("Refuse auto_prepend/append", "Rechazar auto_prepend/append"),
     "opt_ffi": ("Refuse FFI/dl() (blocks memory reads; only if app needs neither)",
                 "Rechazar FFI/dl() (bloquea lectura de memoria; solo si la app no los usa)"),
-    "opt_sealed": ("Sealed tree (refuse plain PHP under it and eval(); all .php must be protected)",
-                   "Árbol sellado (rechaza PHP plano bajo él y eval(); todo .php debe ir protegido)"),
+    "opt_sealed": ("Sealed tree (while active, refuse plain PHP anywhere and eval(); all .php must be protected)",
+                   "Árbol sellado (mientras está activo, rechaza PHP plano en cualquier sitio y eval(); todo .php debe ir protegido)"),
     "opt_enforce_manifest": ("Signed manifest at runtime — default (integrity + ~5x faster; uncheck to opt out)",
                              "Manifiesto firmado en runtime — por defecto (integridad + ~5x; desmárcalo para desactivar)"),
     "opt_allow_downgrade": ("Allow lowering an existing minimum",
@@ -373,26 +374,34 @@ STRINGS = {
     "lic_issue": ("Issue a licence", "Emitir una licencia"),
     "lic_issue_help": (
         "Sign a licence with your owner key. Leave the expiry and binding fields empty for a licence "
-        "that never expires and runs on any host. A binding ('this' uses THIS machine, or paste a "
-        "fingerprint the server reported) is not checked by Windows loaders.",
+        "that never expires and runs on any host. A binding: 'this' uses THIS machine, or paste what "
+        "the server reported. Domain and IP take several values separated by commas (the server must "
+        "match one); a project UUID makes the licence apply to that project only. Those three need "
+        "loaders of this release or later on the server.",
         "Firma una licencia con tu clave owner. Deja vacíos la caducidad y los vínculos para una "
-        "licencia que no caduca y vale en cualquier host. Un vínculo ('this' usa ESTA máquina, o pega "
-        "una huella que te dé el servidor) no lo comprueban los cargadores de Windows."),
+        "licencia que no caduca y vale en cualquier host. Un vínculo: 'this' usa ESTA máquina, o pega "
+        "lo que te dé el servidor. Dominio e IP admiten varios valores separados por comas (el "
+        "servidor debe coincidir con uno); un UUID de proyecto hace que la licencia valga solo para "
+        "ese proyecto. Esas tres cosas necesitan en el servidor cargadores de esta versión o "
+        "posteriores."),
     "licence_out": ("Save licence to", "Guardar licencia en"),
     "lic_days": ("Expire in N days", "Caduca en N días"),
     "lic_expires": ("…or expire YYYY-MM-DD", "…o caduca AAAA-MM-DD"),
     "lic_machine": ("Machine ('this' / 64 hex)", "Máquina ('this' / 64 hex)"),
-    "lic_domain": ("Domain ('this' / a name)", "Dominio ('this' / un nombre)"),
-    "lic_ip": ("IP ('this' / 64 hex)", "IP ('this' / 64 hex)"),
+    "lic_domain": ("Domain(s) ('this' / names, comma-separated)",
+                   "Dominio(s) ('this' / nombres, separados por comas)"),
+    "lic_ip": ("IP ('this' / 64 hex / addresses, comma-separated)",
+               "IP ('this' / 64 hex / direcciones, separadas por comas)"),
+    "lic_project": ("Project UUID (optional)", "UUID del proyecto (opcional)"),
     "opt_overwrite": ("Overwrite the licence file if it exists",
                       "Sobrescribir el fichero de licencia si existe"),
     "lic_issue_btn": ("Issue", "Emitir"),
     "lic_days_not_number": ("'Expire in N days' must be a whole number of days, or empty.",
                             "'Caduca en N días' debe ser un número entero de días, o vacío."),
-    "lic_issued": ("Licence written to:\n{path}\n\nexpires : {expires}\nmachine : {machine}\n"
-                   "domain  : {domain}\nip      : {ip}",
-                   "Licencia escrita en:\n{path}\n\ncaduca  : {expires}\nmáquina : {machine}\n"
-                   "dominio : {domain}\nip      : {ip}"),
+    "lic_issued": ("Licence written to:\n{path}\n\nformat  : {format}\nexpires : {expires}\n"
+                   "machine : {machine}\ndomain  : {domain}\nip      : {ip}\nproject : {project}",
+                   "Licencia escrita en:\n{path}\n\nformato : {format}\ncaduca  : {expires}\n"
+                   "máquina : {machine}\ndominio : {domain}\nip      : {ip}\nproyecto: {project}"),
     "lic_ids": ("This host's fingerprints", "Huellas de este equipo"),
     "lic_ids_help": (
         "Run this ON THE SERVER to get the values to bind a licence to it. On a web server the loader "
@@ -507,6 +516,11 @@ STRINGS = {
         "and Save.",
         "Se aplicaron las opciones recomendadas (el modo bytecode lo configuras tú). Revísalas y "
         "Guarda."),
+    "recommend_applied_bytecode": (
+        "The recommended options were applied, bytecode mode included: this project already names the "
+        "php, the emitter loader and the deploy path it needs. Review them and Save.",
+        "Se aplicaron las opciones recomendadas, incluido el modo bytecode: este proyecto ya indica el "
+        "php, el loader con emisor y la ruta de despliegue que necesita. Revísalas y Guarda."),
     "project_changed": (
         "Another project was chosen while this was running; nothing was changed. Try again.",
         "Se eligió otro proyecto mientras esto se ejecutaba; no se ha cambiado nada. Vuelve a "
@@ -1536,7 +1550,11 @@ class Assistant(tk.Tk):
                 if not still(pid):
                     return
                 rec = result["recommendation"]
-                switches = actions.a.recommendation_switches(rec)
+                # What the project already has (saved, plus options changed here and not yet saved)
+                # decides whether --bytecode can be turned on: it needs the php, the emitter loader
+                # and the deploy path, which only the user can provide.
+                have = dict(current_project().get("options", {}), **state["extra"])
+                switches = actions.a.recommendation_switches(rec, have)
                 shown = {option for option, _ in PROJECT_CHECKS}
                 for option, value in switches.items():
                     if option in checks:
@@ -1549,7 +1567,10 @@ class Assistant(tk.Tk):
                 project = current_project()
                 show_hidden({k: v for k, v in dict(project.get("options", {}), **state["extra"]).items()
                              if v is not None})
-                messagebox.showinfo(self.t("project_recommend"), self.t("recommend_applied"))
+                bytecode_left = "--bytecode" in actions.a.recommendation_left_off(rec, have)
+                messagebox.showinfo(self.t("project_recommend"),
+                                    self.t("recommend_applied" if bytecode_left or "--bytecode" not in
+                                           rec.get("on", []) else "recommend_applied_bytecode"))
             self._run_async(lambda: actions.recommend(Path(folder)), apply)
 
         def encrypt():
@@ -2407,6 +2428,7 @@ class Assistant(tk.Tk):
         machine = self._row(box, "lic_machine")
         domain = self._row(box, "lic_domain")
         ip = self._row(box, "lic_ip")
+        project = self._row(box, "lic_project")
         overwrite = tk.BooleanVar()
         ttk.Checkbutton(box, text=self.t("opt_overwrite"), variable=overwrite).pack(anchor="w")
 
@@ -2434,16 +2456,19 @@ class Assistant(tk.Tk):
             machine_val = machine.get().strip() or None
             domain_val = domain.get().strip() or None
             ip_val = ip.get().strip() or None
+            project_val = project.get().strip() or None
             force_val = overwrite.get()
 
             def work():
                 return actions.licence_issue(owner_path, pw, out_path, days=days_val,
                                              expires=expires_val, machine=machine_val,
-                                             domain=domain_val, ip=ip_val, force=force_val)
+                                             domain=domain_val, ip=ip_val, project=project_val,
+                                             force=force_val)
 
             def done(info):
-                text = self.t("lic_issued", path=info["path"], expires=info["expires"],
-                              machine=info["machine"], domain=info["domain"], ip=info["ip"])
+                text = self.t("lic_issued", path=info["path"], format=info["format"],
+                              expires=info["expires"], machine=info["machine"],
+                              domain=info["domain"], ip=info["ip"], project=info["project"])
                 if info["warnings"]:
                     messagebox.showwarning(self.t("done"), text + "\n\n" + "\n\n".join(info["warnings"]))
                 else:

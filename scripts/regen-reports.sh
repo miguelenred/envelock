@@ -2,7 +2,7 @@
 # Regenerate docs/reports/ by RUNNING the tools (never hand-edit the evidence).
 # What this machine can produce: bandit, ruff, pip-audit, clang analyzer, a gcc
 # ASan/UBSan exerciser of the crypto core, and a JUnit run on the installed PHP.
-# The multi-version matrix (8.2/8.4/8.5), the libFuzzer campaign and Windows/macOS
+# The multi-version matrix (PHP 8.2-8.6), the libFuzzer campaign and Windows/macOS
 # builds are produced by CI (see .github/workflows and docs/PLATAFORMAS.md).
 set -euo pipefail
 umask 022
@@ -85,7 +85,8 @@ int main(int c,char**v){ unsigned char*seed=0; size_t sn=0;
   printf("exerciser completed\n"); return 0; }
 EOF
 gcc -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -I"$work" -I"$root/extension" \
-  "$work/exercise.c" "$root/extension/envelock_crypto.c" $(pkg-config --static --cflags --libs libcrypto) -o "$work/exercise"
+  "$work/exercise.c" "$root/extension/envelock_crypto.c" "$root/extension/envelock_blake3.c" "$root/extension/envelock_blake3_dispatch.c" "$root/extension/envelock_blake3_portable.c" "$root/extension/envelock_blake3_sse2.c" "$root/extension/envelock_blake3_sse41.c" "$root/extension/envelock_blake3_avx2.c" "$root/extension/envelock_blake3_neon.c" \
+  $(pkg-config --static --cflags --libs libcrypto) -o "$work/exercise"
 {
   echo "Envelock crypto core — gcc AddressSanitizer + UndefinedBehaviorSanitizer exerciser"
   echo "date: $now"
@@ -159,7 +160,7 @@ Produced on this machine:
 - \`junit-php-${php_ver}.xml\` — native test suite on the installed PHP.
 - \`targets.json\` — SHA256 of the exact sources audited + environment.
 
-Produced by CI (not on this machine): the PHP 8.2/8.4/8.5 matrix, the long
+Produced by CI (not on this machine): the PHP 8.2–8.6 matrix, the long
 libFuzzer campaign, and Windows/macOS builds. See \`.github/workflows/checks.yml\`
 and \`docs/PLATAFORMAS.md\`.
 EOF

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Envelock v2: offline packager. Requires Python >=3.10, cryptography >=42.
+"""Envelock v2: offline packager. Requires Python >=3.10, cryptography >=50.0.2,<51 and, to write the
+runtime manifest's fast index, blake3 >=1.0.10,<2 (requirements.lock pins the exact builds).
 
 Envelock -- PHP source protection. Project page: https://miguelenred.es/envelock
 Apache-2.0; "Powered by Envelock" acknowledgements are appreciated but not required.
@@ -1935,6 +1936,43 @@ def build_manifest_bin(root: Path, project_id: bytes, release_id: bytes, serial:
     return body + signer.sign(body)
 
 
+# The runtime manifest's fast index: the BLAKE3 digest of every packaged file, for a loader whose
+# verification-cache digest is BLAKE3 (envelock.cache_digest=auto on a CPU without SHA instructions).
+# On a worker's first request such a loader digests each file with BLAKE3 anyway; with this index it
+# seeds its fast path by that digest instead of hashing each file a second time with SHA-256 for the
+# manifest's own entries. Layout (envelock_seed_fast_index, extension/envelock.c):
+#   magic(8) version(1)=1 algorithm(1)=3 reserved(2)=0 count(4, big-endian) count x digest(32)
+# Unsigned on purpose: it is written BEFORE envelock-manifest.bin, which lists it like any other
+# file, so the developer's signature over the manifest covers its SHA-256 and the loader checks it
+# before using a byte of it. An older loader just sees one more listed file.
+MANIFEST_FAST_NAME = "envelock-manifest-blake3.bin"
+MANIFEST_FAST_MAGIC = b"ENVLKMB3"
+MANIFEST_FAST_VERSION = 1
+MANIFEST_FAST_BLAKE3 = 3            # = ENVELOCK_CACHE_BLAKE3 in extension/envelock_crypto.h
+
+
+def blake3_hasher():
+    """The BLAKE3 constructor of the `blake3` package (official bindings), imported on first use so
+    that commands which never pack do not need it."""
+    try:
+        from blake3 import blake3
+    except ImportError as error:
+        raise ValueError("pack needs the 'blake3' package for the runtime manifest's fast index: "
+                         "install the requirements again (pip install -r requirements.lock "
+                         "--require-hashes), or pack with --no-manifest") from error
+    return blake3
+
+
+def build_manifest_fast(digests: dict[str, bytes]) -> bytes:
+    """The fast index's bytes for the given files -> their BLAKE3 digests (in name order, which the
+    loader does not rely on: it only looks digests up)."""
+    entries = [digests[name] for name in sorted(digests)]
+    if any(len(digest) != 32 for digest in entries):
+        raise ValueError("A BLAKE3 digest of the fast index is not 32 bytes")
+    return (MANIFEST_FAST_MAGIC + bytes([MANIFEST_FAST_VERSION, MANIFEST_FAST_BLAKE3, 0, 0])
+            + struct.pack(">I", len(entries)) + b"".join(entries))
+
+
 def verify_package(package_dir: Path, signing_public_hex: str, project: str | None = None,
                    min_serial: int | None = None) -> dict:
     """Check a deployed package against its signed manifest. Raises ValueError if the manifest is
@@ -2351,15 +2389,24 @@ def _asset_has_credentials(text: str) -> bool:
     return False
 
 
-def validate_asset(path: Path, data: bytes, allow_secret_assets: bool = False) -> None:
+# Envelock's own key files: never an asset, whatever the operator allows (--allow-asset cannot either).
+ENVELOCK_KEY_NAMES = ("identity*.bin", "owner*.json", "recipient*.json")
+
+
+def validate_asset(path: Path, data: bytes, allow_secret_assets: bool = False,
+                   allowed: bool = False) -> None:
+    """Refuse an asset that would leak something in clear. allowed: the operator named this asset
+    with --allow-asset after reviewing it, which lifts the checks by NAME (keys, databases, backups:
+    SENSITIVE_ENDINGS, the generic SECRET_NAMES) and the credential heuristic, never the ones that
+    protect the code or Envelock's keys: PHP by name or content, an Envelock key file or key material."""
     name = path.name.casefold()
-    if (
-        any(part in DEFAULT_EXTENSIONS for part in Path(name).suffixes)
-        or name.endswith(PHP_ASSET_EXTENSIONS)
-        or name.endswith(SENSITIVE_ENDINGS)
-        or any(fnmatch.fnmatchcase(name, pattern) for pattern in SECRET_NAMES)
-    ):
+    if (any(part in DEFAULT_EXTENSIONS for part in Path(name).suffixes) or name.endswith(PHP_ASSET_EXTENSIONS)
+            or any(fnmatch.fnmatchcase(name, pattern) for pattern in ENVELOCK_KEY_NAMES)):
         raise ValueError(f"Potentially private asset: {path.as_posix()}")
+    if not allowed and (name.endswith(SENSITIVE_ENDINGS)
+                        or any(fnmatch.fnmatchcase(name, pattern) for pattern in SECRET_NAMES)):
+        raise ValueError(f"Potentially private asset: {path.as_posix()} (assets are NOT encrypted; if "
+                         "it must ship, name it with --allow-asset after reviewing it)")
     # Secrets are recognised by content too: a renamed identity file or key descriptor must
     # never be copied in clear. Decode like json does (UTF-8/16/32, with or without BOM), so a
     # UTF-16 copy made by Windows PowerShell is caught as well.
@@ -2401,11 +2448,11 @@ def validate_asset(path: Path, data: bytes, allow_secret_assets: bool = False) -
     # secret in a custom name (config.data, settings.conf.local) ship silently (audit NU-05). The
     # text is already decoded above for the marker/PHP checks, so this adds no new I/O; a false
     # positive is cleared with --allow-secret-assets after review.
-    if not allow_secret_assets and _asset_has_credentials(text):
+    if not (allow_secret_assets or allowed) and _asset_has_credentials(text):
         raise ValueError(
             f"Asset looks like it contains credentials: {path.as_posix()}. Assets are NOT encrypted; "
-            "keep secrets out of the package (use environment variables or a secret manager), or pass "
-            "allow_secret_assets=True / --allow-secret-assets after reviewing the file")
+            "keep secrets out of the package (use environment variables or a secret manager), or name "
+            "it with --allow-asset after reviewing the file (--allow-secret-assets allows every one)")
 
 
 # Runs in the operator's PHP CLI (PHP >= 8.0 with the tokenizer): PHP's own tokenizer is the
@@ -2884,15 +2931,31 @@ foreach ($in["files"] as $name => $b64) {
     }
     if ($in["obfuscate_flow"]) {
         // Opaque-predicate dead-code insertion (modest control-flow obfuscation; NOT flattening).
-        // At the start of each NAMED function/method body, insert an always-false branch: strlen of
-        // a path is never < 0, __LINE__ & 0 is never 1, count of a 2-element array is never != 2. The
-        // branch never runs, so behaviour is unchanged; it is emitted on the opening brace's line, so
-        // line numbers are preserved; and an automated stripper must model strlen/count to prove it
-        // dead. Functions using goto are skipped (ultra-safe). The final TOKEN_PARSE check below
-        // rejects the file if any insertion ever broke the syntax.
-        $preds = ['if(\\strlen(__FILE__)<0){throw new \\Exception();}',
-                  'if((__LINE__&0)===1){throw new \\Exception();}',
-                  'if(\\count([__FILE__,__LINE__])!==2){throw new \\Exception();}'];
+        // At the start of each NAMED function/method body, insert a branch whose outcome never
+        // changes: a bit identity over x = func_num_args() -- a run-time value, so the compiler cannot
+        // fold the branch away and it stays in the compiled code too -- with random constants: x|C
+        // always has every bit of C (so (x|C)&C is C, and x|C is never below C); x<<k has its k low
+        // bits clear; x|1 is odd. Template, constants, polarity and dead statement are drawn per
+        // function (seeded from the file, so the output is reproducible), so no single pattern matches
+        // them all; each costs about five VM operations per call (measured: number-theory identities
+        // over x cost three times as much on call-heavy code). The branch never runs, so behaviour is
+        // unchanged; it is emitted on the opening brace's line, so line numbers are preserved. Functions
+        // using goto are skipped (ultra-safe). The final TOKEN_PARSE check below rejects the file if
+        // any insertion ever broke the syntax.
+        mt_srand(crc32($name . "\0" . $code));
+        $dead = ['throw new \\LogicException();', 'throw new \\RuntimeException();', 'throw new \\Error();',
+                 'throw new \\UnexpectedValueException();', 'throw new \\DomainException();'];
+        $predicate = function () use ($dead) {
+            $x = '\\func_num_args()';
+            $c = mt_rand(1, 0x7fffffff); $k = mt_rand(1, 24); $low = (1 << $k) - 1;
+            $never = ["(({$x}|{$c})&{$c})!=={$c}", "({$x}|{$c})<{$c}", "(({$x}<<{$k})&{$low})!==0",
+                      "(({$x}|1)&1)===0", "(({$x}|{$c})^{$c})>({$x}|{$c})"];
+            $always = ["(({$x}|{$c})&{$c})==={$c}", "({$x}|{$c})>={$c}", "(({$x}<<{$k})&{$low})===0",
+                       "(({$x}|1)&1)===1", "(({$x}|{$c})^{$c})<=({$x}|{$c})"];
+            $body = $dead[mt_rand(0, count($dead) - 1)];
+            if (mt_rand(0, 1)) return 'if(' . $never[mt_rand(0, count($never) - 1)] . '){' . $body . '}';
+            return 'if(' . $always[mt_rand(0, count($always) - 1)] . '){}else{' . $body . '}';
+        };
         $inserts = [];
         for ($i = 0; $i < $n; $i++) {
             if ($t[$i][0] !== T_FUNCTION) continue;
@@ -2916,7 +2979,7 @@ foreach ($in["files"] as $name => $b64) {
                 elseif ($c === "}" && --$depth === 0) break;
                 elseif ($id === T_GOTO) $hasGoto = true;
             }
-            if (!$hasGoto) $inserts[$brace] = $preds[count($inserts) % count($preds)];
+            if (!$hasGoto) $inserts[$brace] = $predicate();
         }
         krsort($inserts);                                                  // splice high→low: indices stay valid
         foreach ($inserts as $pos => $code) array_splice($t, $pos + 1, 0, [[null, $code]]);
@@ -3992,13 +4055,17 @@ def _vault_pass(files: dict[str, bytes], php: str = "php"
 # package only runs from there. It needs the target server's PHP version and build, with a pack-time
 # Envelock loader (envelock_bc_emit) loaded: the image is bound to that build's bytecode identity
 # (version, Zend extension build id, data layout, VM kind; not zend_system_id, so it does not depend
-# on the SAPI) and any other build refuses it.
+# on the SAPI) and any other build refuses it. With --bytecode-compat minor the version in that
+# identity is cut to MAJOR.MINOR, so any patch release of the same minor with the same build id and
+# layout loads it (an older pack-time loader cannot do that, and says so).
 BYTECODE_PHP = r"""
 if (!function_exists("envelock_bc_emit")) { fwrite(STDERR, "envelock_bc_emit missing: --bytecode needs a pack-time build of the Envelock loader with the emitter (--enable-envelock-bcemit, docs/BUILDING.md), given with --bytecode-loader; the production loaders, the prebuilt ones included, have none"); exit(2); }
 $in = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
+$minor = !empty($in["minor"]);
+if ($minor && (new ReflectionFunction("envelock_bc_emit"))->getNumberOfParameters() < 2) { fwrite(STDERR, "--bytecode-compat minor needs a pack-time loader of this Envelock release or later: the one given binds bytecode to the exact PHP build only"); exit(2); }
 $out = [];
 foreach ($in["files"] as $name => $path) {
-    $image = @envelock_bc_emit($path);
+    $image = $minor ? @envelock_bc_emit($path, true) : @envelock_bc_emit($path);
     if (!is_string($image)) { fwrite(STDERR, $name . ": the PHP build refused to compile this file to bytecode"); exit(3); }
     $out[$name] = base64_encode($image);
 }
@@ -4088,13 +4155,14 @@ def _require_private_folder(folder: Path) -> None:
 
 
 def _bytecode_pass(files: dict[str, bytes], deploy_root: Path, php: str = "php",
-                   loader: str | None = None) -> dict[str, bytes]:
+                   loader: str | None = None, minor: bool = False) -> dict[str, bytes]:
     """Compile every source into its bytecode image, at its deploy path (see the note above).
 
     The sources are written under deploy_root, compiled there and removed again; nothing that was
     already there is touched, and a path that exists is refused rather than overwritten. loader:
     path of the Envelock loader module to load into that php CLI when its configuration does not
-    already enable it."""
+    already enable it. minor: bind the images to the PHP minor version instead of the exact build
+    (--bytecode-compat minor)."""
     if not deploy_root.is_absolute():
         raise ValueError("--deploy-root must be an absolute path: __DIR__ and __FILE__ are baked "
                          "into the bytecode as absolute paths")
@@ -4178,7 +4246,8 @@ def _bytecode_pass(files: dict[str, bytes], deploy_root: Path, php: str = "php",
         items = list(paths.items())
         for start in range(0, len(items), BYTECODE_BATCH):
             batch = dict(items[start:start + BYTECODE_BATCH])
-            images.update(_run_php(php, BYTECODE_PHP, {"files": batch}, "--bytecode", extra_args=extra))
+            images.update(_run_php(php, BYTECODE_PHP, {"files": batch, "minor": minor}, "--bytecode",
+                                   extra_args=extra))
         # What was compiled is still what was written: the same file (device and inode), with the
         # same content. Anything else means another account reached the folders after all.
         for target, (digest, identity) in written.items():
@@ -4378,6 +4447,7 @@ foreach ($in["files"] as $name => $b64) {
     $res = ["code" => "", "error" => "", "flattened" => 0, "skipped" => []];
     if ($code === false) { $res["error"] = "not base64"; $out[$name] = $res; continue; }
     if (strpos($code, '__envlk_st') !== false) { $res["error"] = "the state variable name is already used"; $out[$name] = $res; continue; }
+    mt_srand(crc32($name . "\0" . $code));        // reproducible: the same file flattens the same way
     try { $ast = $parser->parse($code); } catch (Throwable $e) { $res["error"] = "does not parse: " . $e->getMessage(); $out[$name] = $res; continue; }
     // Resolve names first (attributes only, nodes/spans preserved) so the eligibility visitor sees the
     // real target of every call, including "use function ... as ..." aliases (ENV-2026-16).
@@ -4402,19 +4472,31 @@ foreach ($in["files"] as $name => $b64) {
         }
         if (!$ok) { $res["skipped"]['unexpected statement span'] = ($res["skipped"]['unexpected statement span'] ?? 0) + 1; continue; }
         $n = count($spans);
-        // Opaque state labels: a random permutation of 0..n-1, so the case values and the transitions
-        // between them do not reveal the statement order (sequential labels 0,1,2,... would unflatten
-        // trivially). Behaviour is unchanged — the labels only route the dispatch loop, and the switch
-        // matches a case wherever it sits — so the differential fuzzer stays the proof (O6).
-        $perm = range(0, $n - 1);
-        for ($k = $n - 1; $k > 0; $k--) { $j = mt_rand(0, $k); $tmp = $perm[$k]; $perm[$k] = $perm[$j]; $perm[$j] = $tmp; }
+        // Computed transitions (decision 2026-12-01). The state labels are the successive values of a
+        // per-function congruence, label(k+1) = (label(k) * A + B) & (2^31 - 1), with A = 1 mod 4 and
+        // B odd (a full-period generator: no label repeats before 2^31 steps) and a random start, and
+        // EVERY case moves on with the same statement, `$state = ($state * A + B) & 2147483647`. No
+        // case names its successor, so the statement order cannot be read off the transitions
+        // (constant `$state = 7` targets reveal it with a text search); it takes evaluating the
+        // congruence from the entry value. A mask, not `%`: a division per transition measurably slowed
+        // call-heavy code. The arithmetic stays below 2^52, exact in any PHP integer. Behaviour is
+        // unchanged — the labels only route the dispatch loop, and the switch matches a case wherever
+        // it sits — so the differential fuzzer stays the proof (O6).
+        $m = 2147483647;
+        $mul = (mt_rand(1, 262143) << 2) | 1; $add = mt_rand(0, 1073741823) * 2 + 1;
+        $labels = [mt_rand(0, $m)];
+        for ($k = 1; $k < $n; $k++) $labels[] = ($labels[$k - 1] * $mul + $add) & $m;
+        if (count(array_unique($labels)) !== $n) { $res["error"] = "internal: repeated state label"; break; }
+        $x0 = mt_rand(1, $m);
+        $entry = "{$state}=(" . ($labels[0] ^ $x0) . "^{$x0});";
+        $step = "{$state}=({$state}*{$mul}+{$add})&{$m};break;";
         for ($i = 0; $i < $n; $i++) {
             [$s, $e] = $spans[$i];
-            $label = ($i === 0 ? "{$state}={$perm[0]};while(true){switch({$state}){" : "") . "case {$perm[$i]}:";
+            $label = ($i === 0 ? "{$entry}while(true){switch({$state}){" : "") . "case {$labels[$i]}:";
             $edits[] = [$s, 1, $seq++, $label];
             # The last segment leaves the whole dispatch loop: a plain `break` only leaves the switch and the
             # while would run the segment again (O6 regression, see test_obfuscate_flatten_function_that_falls_off_the_end_terminates).
-            $tail = $i === $n - 1 ? "break 2;default:break 2;}}" : "{$state}={$perm[$i + 1]};break;";
+            $tail = $i === $n - 1 ? "break 2;default:break 2;}}" : $step;
             $edits[] = [$e, 0, $seq++, $tail];
         }
         $res["flattened"]++;
@@ -4574,6 +4656,8 @@ def pack_tree(
     vault_strings: bool = False,
     allow_demo: bool = False,
     allow_secret_assets: bool = False,
+    allow_assets: list[str] | None = None,
+    skip_symlinks: bool = False,
     obfuscate_names: bool = False,   # O6: keyword-only in practice; the positional order above is
                                      # already fixed by callers, so a new flag joins it by name
     virtualize: list[str] | None = None,   # O4: functions to run through the mini-VM
@@ -4582,6 +4666,7 @@ def pack_tree(
     bytecode_loader: str | None = None,
     deploy_root: Path | None = None,
     obfuscate_names_ast: bool = False,
+    bytecode_compat: str = "exact",    # "minor": images load on any patch release of the PHP minor
     obfuscate_names_allowlist: list[str] | None = None,
     virtualize_loader: str | Path | None = None,
     unsafe_vm_laboratory: bool = False,
@@ -4614,6 +4699,11 @@ def pack_tree(
         if not obfuscate_names or not obfuscate_names_ast:
             raise ValueError("--obfuscate-names-allow requires --obfuscate-names and --obfuscate-names-ast")
         _parse_names_allowlist(obfuscate_names_allowlist)  # reject malformed policies before staging
+    if bytecode_compat not in ("exact", "minor"):
+        raise ValueError(f"--bytecode-compat must be exact or minor, not {bytecode_compat!r}; no "
+                         "package was produced")
+    if not bytecode and bytecode_compat != "exact":
+        raise ValueError("--bytecode-compat only applies with --bytecode; no package was produced")
     if not bytecode and (deploy_root is not None or bytecode_php is not None
                          or bytecode_loader is not None):
         # Silently ignoring them shipped encrypted SOURCE to an operator who believed the package
@@ -4689,6 +4779,16 @@ def pack_tree(
     assets_used: set[str] = set()             # --asset patterns that copied at least one file
     assets_not_copied: list[dict[str, str]] = []
     written: dict[str, bytes] = {}            # every file put in staging -> its SHA-256
+    links_skipped: list[str] = []             # --skip-symlinks: the links left out
+    fast: dict[str, bytes] = {}               # ... and its BLAKE3, for the manifest's fast index
+    blake3 = blake3_hasher() if enforce_manifest else None   # a missing package fails before any work
+
+    def record(name: str, data: bytes) -> None:
+        """Note a file just written to staging: what the manifests will list for it."""
+        written[name] = hashlib.sha256(data).digest()
+        if blake3 is not None:
+            fast[name] = blake3(data).digest()
+
     try:
         # Excluded entries (and everything under an excluded folder) are skipped before the link
         # checks: they are never read, and tools such as pnpm create links/junctions inside
@@ -4697,11 +4797,18 @@ def pack_tree(
                 source, lambda rel: forbidden(rel) or _pattern_matches(rel.as_posix(), exclude)):
             rel = item.relative_to(source)
             name = rel.as_posix()
+            # Windows junctions are not symlinks to is_symlink(), and Windows has no O_NOFOLLOW.
+            # A link is refused, or with --skip-symlinks left out (never followed, never packed:
+            # the walk does not descend into a linked folder) and listed in a warning.
+            link = item.is_symlink() or getattr(item, "is_junction", lambda: False)()
+            if link and skip_symlinks:
+                links_skipped.append(name)
+                continue
             if item.is_symlink():
-                raise ValueError(f"Symbolic link not allowed: {name}")
-            # Windows junctions are not symlinks to is_symlink(), and Windows has no
-            # O_NOFOLLOW: refuse anything whose real location is outside the source tree.
-            if getattr(item, "is_junction", lambda: False)() or not item.resolve().is_relative_to(source):
+                raise ValueError(f"Symbolic link not allowed: {name} (pack with --skip-symlinks to "
+                                 "leave links out)")
+            # Refuse anything whose real location is outside the source tree.
+            if link or not item.resolve().is_relative_to(source):
                 raise ValueError(f"Link or junction leaves the source tree: {name}")
             if item.is_dir():
                 continue
@@ -4719,9 +4826,9 @@ def pack_tree(
                 sources[name] = bounded_read(item, MAX_SOURCE)
             else:
                 data = bounded_read(item, MAX_ASSET)
-                validate_asset(rel, data, allow_secret_assets)
+                validate_asset(rel, data, allow_secret_assets, _pattern_matches(name, allow_assets))
                 target.write_bytes(data)
-                written[name] = hashlib.sha256(data).digest()
+                record(name, data)
                 copied += 1
                 for pattern in assets or []:
                     if _pattern_matches(name, [pattern]):
@@ -4836,7 +4943,7 @@ def pack_tree(
                                  "resolved include paths are baked into the bytecode, so the sources "
                                  "have to be compiled at the path the package will run from")
             sources = _bytecode_pass(sources, Path(deploy_root), bytecode_php or php,
-                                     bytecode_loader)
+                                     bytecode_loader, minor=bytecode_compat == "minor")
         # Warn when a token-level protection was requested but some files could not receive it and are
         # NOT protected by bytecode either: those ship as readable source inside the container. With
         # --bytecode on, the same files are compiled to bytecode (no source shipped), so no warning.
@@ -4861,7 +4968,7 @@ def pack_tree(
             container = protect(plaintext, signer, project_id, release_id, content_key, table,
                                 protected.to_bytes(12, "big"), path=name, flags=flags, serial=serial)
             (staging / name).write_bytes(container)
-            written[name] = hashlib.sha256(container).digest()
+            record(name, container)
             protected += 1
         info = {
             "format": FORMAT_VERSION,
@@ -4895,6 +5002,7 @@ def pack_tree(
             # as readable source. Empty when every file could be transformed.
             "files_not_token_transformed": sorted(not_token_transformed),
             "bytecode": bytecode,
+            "bytecode_compat": bytecode_compat if bytecode else "",
             "include_protection": include_protection,
             "no_prepend": no_prepend,
             "no_ffi": no_ffi,
@@ -4907,15 +5015,20 @@ def pack_tree(
             raise ValueError("Reserved name: envelock-package.json")
         package_json = (json.dumps(info, indent=2) + "\n").encode("utf-8")
         (staging / "envelock-package.json").write_bytes(package_json)
-        written["envelock-package.json"] = hashlib.sha256(package_json).digest()
+        record("envelock-package.json", package_json)
         _check_staging(staging, written)
         # Binary manifest for the loader's runtime check (pack --enforce-manifest). Written BEFORE
         # the JSON manifest so the JSON inventories it too (A1 fix: otherwise `verify` reported
         # envelock-manifest.bin as an added file and failed every time). It inventories everything
-        # present now except itself; the loader fails closed if it is gone.
+        # present now except itself; the loader fails closed if it is gone. Its fast index goes in
+        # first, so the manifest lists (and its signature covers) the index as well.
         if enforce_manifest:
-            if (staging / MANIFEST_BIN_NAME).exists():
-                raise ValueError(f"Reserved name: {MANIFEST_BIN_NAME}")
+            for reserved in (MANIFEST_FAST_NAME, MANIFEST_BIN_NAME):
+                if (staging / reserved).exists():
+                    raise ValueError(f"Reserved name: {reserved}")
+            manifest_fast = build_manifest_fast(fast)
+            (staging / MANIFEST_FAST_NAME).write_bytes(manifest_fast)
+            written[MANIFEST_FAST_NAME] = hashlib.sha256(manifest_fast).digest()
             manifest_bin = build_manifest_bin(staging, project_id, release_id, serial, signer,
                                               digests=dict(written))
             (staging / MANIFEST_BIN_NAME).write_bytes(manifest_bin)
@@ -4953,6 +5066,13 @@ def pack_tree(
         # For the caller only, never inside the package's envelock-package.json: the names of files
         # the operator asked for and did not get (".netrc", ".env.production") are not for the server.
         info["assets_not_copied"] = assets_not_copied
+        # Caller-only too: the links --skip-symlinks left out.
+        info["links_skipped"] = links_skipped
+        if links_skipped:
+            shown = ", ".join(links_skipped[:10]) + (" ..." if len(links_skipped) > 10 else "")
+            print(f"WARNING: {len(links_skipped)} symbolic link(s) or junction(s) were left out of the "
+                  f"package (--skip-symlinks): {shown}. If the application needs what they point to, "
+                  "copy it into the tree instead.", file=sys.stderr)
         # Likewise caller-only (C-17): PHP files that did not parse under the operator's CLI php.
         info["syntax_warnings"] = syntax_warnings
         # Caller-only as well: how much of Composer's vendor/ went in encrypted (None when none did), and
@@ -4985,16 +5105,26 @@ def pack_tree(
 #   114 padding to 176, zero
 #   176 Ed25519 signature over bytes 0..176
 #
-# Fixed size and no JSON because the loader has no JSON parser; the cost is that a new field means
-# a new magic. `fields` says which of the three constraints are present, so an all-zero slot is
-# never mistaken for a constraint on nothing.
+# Fixed size and no JSON because the loader has no JSON parser. `fields` says which of the three
+# constraints are present, so an all-zero slot is never mistaken for a constraint on nothing.
+#
+# Format 2 (from the release after 1.2.0; envelock_licence.h has the layout): several domains, the
+# host's IP being ONE of a list (IPv4 or IPv6, one hash per address) and a licence bound to one
+# project. Written only when one of those is asked for, so every other licence stays format 1 and
+# keeps loading on older loaders (which refuse format 2: unknown format, fail closed).
 LICENCE_BIN_MAGIC = b"ENVLKLIC"
 LICENCE_FORMAT = 1
+LICENCE_FORMAT_V2 = 2
 LICENCE_SIZE = 176 + 64
 LICENCE_FIELD_EXPIRY = 0x01
 LICENCE_FIELD_MACHINE = 0x02
 LICENCE_FIELD_DOMAIN = 0x04
 LICENCE_FIELD_IP = 0x08
+LICENCE_FIELD_PROJECT = 0x10
+LICENCE_V2_HEAD = 68
+LICENCE_V2_ENTRIES = 16              # most domains, and most addresses, one licence lists
+LICENCE_MAX_SIZE = LICENCE_V2_HEAD + 2 * LICENCE_V2_ENTRIES * 32 + 64
+ZERO16 = b"\x00" * 16
 
 
 def licence_body(expires: int, machine: bytes, domain: bytes, ip: bytes) -> bytes:
@@ -5019,29 +5149,82 @@ def licence_body(expires: int, machine: bytes, domain: bytes, ip: bytes) -> byte
     return body + b"\x00" * (176 - len(body))
 
 
+def licence_body_v2(expires: int, machine: bytes, project: bytes, domains: list[bytes],
+                    ips: list[bytes]) -> bytes:
+    """The signed part of a format 2 licence (layout in envelock_licence.h): the fixed head, then a
+    32-byte hash per allowed domain and per allowed address."""
+    if not 0 <= expires < (1 << 63):
+        raise ValueError("expires must be a non-negative Unix timestamp")
+    if len(machine) != 32 or len(project) != 16:
+        raise ValueError("the machine slot must be 32 bytes and the project 16")
+    if len(domains) > LICENCE_V2_ENTRIES or len(ips) > LICENCE_V2_ENTRIES:
+        raise ValueError(f"a licence lists at most {LICENCE_V2_ENTRIES} domains and "
+                         f"{LICENCE_V2_ENTRIES} IP addresses")
+    for entry in (*domains, *ips):
+        if len(entry) != 32 or entry == ZERO32:
+            raise ValueError("every listed domain or address must be a non-zero 32-byte hash")
+    fields = LICENCE_FIELD_EXPIRY if expires else 0
+    fields |= LICENCE_FIELD_MACHINE if machine != ZERO32 else 0
+    fields |= LICENCE_FIELD_DOMAIN if domains else 0
+    fields |= LICENCE_FIELD_IP if ips else 0
+    fields |= LICENCE_FIELD_PROJECT if project != ZERO16 else 0
+    return (LICENCE_BIN_MAGIC + bytes([LICENCE_FORMAT_V2, fields]) + struct.pack(">Q", expires)
+            + machine + project + bytes([len(domains), len(ips)]) + b"".join(domains) + b"".join(ips))
+
+
 def issue_licence(owner: dict, expires: int = 0, machine: bytes = ZERO32,
-                  domain: bytes = ZERO32, ip: bytes = ZERO32) -> bytes:
+                  domain: bytes = ZERO32, ip: bytes = ZERO32, *, domains: list[bytes] | None = None,
+                  ips: list[bytes] | None = None, project: bytes | None = None) -> bytes:
     """Sign a license with the owner key. The issuer is not stored: the loader accepts a license
     whose signature verifies under ANY trusted developer, so rotating the owner key keeps old
-    licenses working exactly as it keeps old packages working."""
+    licenses working exactly as it keeps old packages working.
+
+    domain / ip are format 1's single domain hash and whole-IPv4-set hash. domains (domain hashes),
+    ips (per-address hashes, ip_address_hash) and project (16 bytes) make it format 2; a format 1
+    domain given with them joins the list, while format 1's IP-set hash has no place in format 2."""
     validate_config(owner, "envelock-owner")
     signer = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(owner["signing_private"]))
-    body = licence_body(expires, machine, domain, ip)
+    if domains is None and ips is None and project is None:
+        body = licence_body(expires, machine, domain, ip)
+    else:
+        if ip != ZERO32:
+            raise ValueError("a licence with several domains, listed IP addresses or a project lists "
+                             "each IP address (format 2); the whole-host IPv4 hash is format 1's")
+        listed = list(domains or [])
+        if domain != ZERO32 and domain not in listed:
+            listed.insert(0, domain)
+        body = licence_body_v2(expires, machine, project or ZERO16, listed, list(ips or []))
     return body + signer.sign(body)
 
 
 def parse_licence(blob: bytes) -> dict:
-    """Split a license into its fields, verifying nothing. Raises ValueError on a wrong size or
-    magic; use verify_licence for the real checks."""
-    if len(blob) != LICENCE_SIZE:
-        raise ValueError(f"a license is {LICENCE_SIZE} bytes, got {len(blob)}")
+    """Split a license (either format) into its fields, verifying nothing. Raises ValueError on a
+    wrong size or magic; use verify_licence for the real checks. "domain"/"ip" are format 1's slots
+    (all-zero in format 2); "domains" (format 1: its domain, if bound), "ips" and "project" carry
+    format 2's lists."""
+    if len(blob) < LICENCE_V2_HEAD + 64 or len(blob) > LICENCE_MAX_SIZE:
+        raise ValueError(f"a license is {LICENCE_SIZE} bytes (format 1) or at most "
+                         f"{LICENCE_MAX_SIZE} (format 2), got {len(blob)}")
     if blob[:8] != LICENCE_BIN_MAGIC:
         raise ValueError("not an Envelock license")
-    fields = blob[9]
-    return {"format": blob[8], "fields": fields,
-            "expires": int.from_bytes(blob[10:18], "big"),
-            "machine": blob[18:50], "domain": blob[50:82], "ip": blob[82:114],
-            "signature": blob[176:]}
+    info = {"format": blob[8], "fields": blob[9], "expires": int.from_bytes(blob[10:18], "big"),
+            "machine": blob[18:50], "domain": ZERO32, "ip": ZERO32, "domains": [], "ips": [],
+            "project": ZERO16, "signature": blob[-64:]}
+    if blob[8] == LICENCE_FORMAT_V2:
+        count_domains, count_ips = blob[66], blob[67]
+        if len(blob) != LICENCE_V2_HEAD + 32 * (count_domains + count_ips) + 64:
+            raise ValueError("the license's size does not match the entries it declares")
+        at = LICENCE_V2_HEAD
+        info["project"] = blob[50:66]
+        info["domains"] = [blob[at + 32 * i:at + 32 * (i + 1)] for i in range(count_domains)]
+        at += 32 * count_domains
+        info["ips"] = [blob[at + 32 * i:at + 32 * (i + 1)] for i in range(count_ips)]
+        return info
+    if len(blob) != LICENCE_SIZE:
+        raise ValueError(f"a format 1 license is {LICENCE_SIZE} bytes, got {len(blob)}")
+    info["domain"], info["ip"] = blob[50:82], blob[82:114]
+    info["domains"] = [info["domain"]] if info["domain"] != ZERO32 else []
+    return info
 
 
 def verify_licence(blob: bytes, trusted_public_hex: list[str]) -> dict:
@@ -5049,9 +5232,9 @@ def verify_licence(blob: bytes, trusted_public_hex: list[str]) -> dict:
     ValueError naming the reason otherwise. Expiry is checked here too so the CLI reports the same
     verdict the loader will reach, but the loader re-checks it at run time — the clock moves."""
     licence = parse_licence(blob)
-    if licence["format"] != LICENCE_FORMAT:
+    if licence["format"] not in (LICENCE_FORMAT, LICENCE_FORMAT_V2):
         raise ValueError(f"unsupported license format {licence['format']}")
-    body, signature = blob[:176], licence["signature"]
+    body, signature = blob[:-64], licence["signature"]
     keys = [k for k in trusted_public_hex if k]
     if any(ed25519_small_order(bytes.fromhex(k)) for k in keys):   # ENC-14: accepts forgeries
         raise ValueError("a trusted owner key is a small-order Ed25519 point; refusing to trust it")
@@ -5101,8 +5284,70 @@ def _read_small(path: str) -> bytes | None:
     return raw.split(b"\0", 1)[0].strip(b" \t\r\n")
 
 
+def _windows_machine_parts() -> list[bytes]:
+    """MachineGuid, then the MACs of the hardware network interfaces (GetIfTable2's HardwareInterface
+    flag), lowercased, once each, sorted -- as envelock_machine_fingerprint() reads them on Windows."""
+    import ctypes
+    import winreg
+    parts: list[bytes] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            guid, kind = winreg.QueryValueEx(key, "MachineGuid")
+        value = str(guid).encode("ascii", "replace").strip(b" \t\r\n")
+        if kind == winreg.REG_SZ and 0 < len(value) < 48:
+            parts.append(value.translate(_ASCII_LOWER_BYTES))
+    except OSError:
+        pass
+    iphlpapi = ctypes.WinDLL("iphlpapi")
+    table = ctypes.c_void_p()
+    macs: list[bytes] = []
+    if iphlpapi.GetIfTable2(ctypes.byref(table)) == 0 and table.value:
+        try:
+            count = ctypes.c_ulong.from_address(table.value).value
+            for index in range(count):
+                row = table.value + 8 + index * 1352          # MIB_IF_ROW2, 1352 bytes, Table at 8
+                hardware = ctypes.c_ubyte.from_address(row + 1152).value & 0x01
+                length = ctypes.c_ulong.from_address(row + 1056).value
+                address = ctypes.string_at(row + 1060, 6)
+                if not hardware or length != 6 or address in (b"\x00" * 6, b"\xff" * 6):
+                    continue
+                mac = ":".join(f"{b:02x}" for b in address).encode("ascii")
+                if mac not in macs:
+                    macs.append(mac)
+        finally:
+            iphlpapi.FreeMibTable(table)
+    if len(macs) > _FINGERPRINT_ENTRIES_MAX:
+        raise ValueError(_TOO_MANY_NET)
+    return parts + sorted(macs)
+
+
+def _macos_hardware_uuid() -> bytes | None:
+    """The hardware UUID (IOPlatformUUID) as gethostuuid() returns it, lowercased canonical text."""
+    import ctypes
+
+    class _timespec(ctypes.Structure):
+        _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+    try:
+        libc = ctypes.CDLL(None)
+        raw = (ctypes.c_ubyte * 16)()
+        if libc.gethostuuid(raw, ctypes.byref(_timespec(5, 0))) != 0:
+            return None
+    except (OSError, AttributeError):
+        return None
+    value = bytes(raw)
+    if value == ZERO16:
+        return None
+    text = value.hex()
+    return f"{text[:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:]}".encode("ascii")
+
+
 def machine_fingerprint() -> bytes:
     """Fingerprint of THIS host, so a license can be bound to one machine.
+
+    Windows: MachineGuid plus the MACs of the hardware network interfaces; macOS: the hardware UUID;
+    every other system as follows (each kind with a label of its own).
 
     Deliberately derived from what the machine already reports — /etc/machine-id (or the D-Bus
     equivalent) plus the MAC addresses of the physical interfaces — rather than from anything
@@ -5112,6 +5357,19 @@ def machine_fingerprint() -> bytes:
     enumeration order cannot change the result; more than 256 of them, or a buffer of 4096 bytes or
     more, is refused on both sides (ENC-19).
     """
+    import sys
+    if sys.platform == "win32":
+        parts = _windows_machine_parts()
+        if not parts:
+            raise ValueError("this host reports neither a MachineGuid nor a hardware MAC address; a "
+                             "license cannot be bound to it (issue an unbound one instead)")
+        return _fingerprint(b"envelock-machine-win-1", parts)
+    if sys.platform == "darwin":
+        hardware = _macos_hardware_uuid()
+        if hardware is None:
+            raise ValueError("this Mac reports no hardware UUID; a license cannot be bound to it "
+                             "(issue an unbound one instead)")
+        return _fingerprint(b"envelock-machine-mac-1", [hardware])
     parts: list[bytes] = []
     for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
         value = _read_small(candidate)
@@ -5197,7 +5455,7 @@ def domain_hash(name: str) -> bytes:
     it is no longer trivially spoofed (ENV-2026-06) — but a domain binding is still a
     NON-cryptographic control. What it buys is that copying a deployment to another server does not
     keep working; it is not an access control, and is documented as such. Bind with --machine or
-    --ip for anything stronger. Windows builds of the loader refuse domain-bound licences.
+    --ip for anything stronger. Windows loaders up to 1.2.0 refuse domain-bound licences.
     """
     return hashlib.sha256(b"envelock-domain-1\n" + canonical_domain(name).encode("ascii")).digest()
 
@@ -5213,29 +5471,25 @@ def host_domain() -> str:
     return socket.gethostname()
 
 
-def host_ipv4_addresses() -> list[str]:
-    """This host's non-loopback IPv4 addresses, dotted-quad, sorted.
+def _address_text(packed: bytes) -> str | None:
+    """An interface address as the loader writes it (envelock_ip_text): dotted quad, or IPv6 in its
+    RFC 5952 form; None for an IPv6 address a licence never binds (link-local, or the first 80 bits
+    zero: unspecified, loopback, IPv4-mapped and -compatible)."""
+    import ipaddress
+    if len(packed) == 4:
+        return str(ipaddress.IPv4Address(packed))
+    if packed[:10] == b"\x00" * 10 or (packed[0] == 0xFE and packed[1] & 0xC0 == 0x80):
+        return None
+    return ipaddress.IPv6Address(packed).compressed
 
-    Enumerated with getifaddrs, exactly as the loader's envelock_host_ips_hash() does: EVERY AF_INET
-    address of every non-loopback interface, not just the primary one. Reading one address per
-    interface (SIOCGIFADDR) used to miss secondary addresses (eth0 with an alias), so a host with a
-    secondary IP produced an encoder fingerprint that the loader — which sees all of them — then
-    rejected on that same host (audit NU-03). On platforms without getifaddrs (e.g. Windows, where
-    the loader's hash is also a stub) there is no IP binding, as before.
-    """
-    import sys
-    if not sys.platform.startswith("linux"):
-        return []
+
+def _posix_addresses() -> list[str]:
+    """getifaddrs, as the loader enumerates it: every address of every non-loopback interface."""
     import ctypes
     import ctypes.util
     import socket
-
-    class _sockaddr(ctypes.Structure):
-        _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_char * 14)]
-
-    class _sockaddr_in(ctypes.Structure):
-        _fields_ = [("sin_family", ctypes.c_ushort), ("sin_port", ctypes.c_ushort),
-                    ("sin_addr", ctypes.c_ubyte * 4)]
+    import sys
+    bsd = sys.platform == "darwin" or "bsd" in sys.platform
 
     class _ifaddrs(ctypes.Structure):
         pass
@@ -5244,9 +5498,9 @@ def host_ipv4_addresses() -> list[str]:
         ("ifa_next", ctypes.POINTER(_ifaddrs)),
         ("ifa_name", ctypes.c_char_p),
         ("ifa_flags", ctypes.c_uint),
-        ("ifa_addr", ctypes.POINTER(_sockaddr)),
-        ("ifa_netmask", ctypes.POINTER(_sockaddr)),
-        ("ifa_ifu", ctypes.POINTER(_sockaddr)),
+        ("ifa_addr", ctypes.c_void_p),
+        ("ifa_netmask", ctypes.c_void_p),
+        ("ifa_ifu", ctypes.c_void_p),
         ("ifa_data", ctypes.c_void_p),
     ]
     try:
@@ -5264,14 +5518,102 @@ def host_ipv4_addresses() -> list[str]:
         node = head
         while node:
             ifa = node.contents
-            if ifa.ifa_addr and ifa.ifa_addr.contents.sa_family == socket.AF_INET \
-                    and not (ifa.ifa_flags & IFF_LOOPBACK):
-                sin = ctypes.cast(ifa.ifa_addr, ctypes.POINTER(_sockaddr_in)).contents
-                out.append(".".join(str(b) for b in sin.sin_addr))
             node = ifa.ifa_next
+            if not ifa.ifa_addr or ifa.ifa_flags & IFF_LOOPBACK:
+                continue
+            # sockaddr: BSD and macOS start with sa_len and a one-byte family, Linux with a two-byte
+            # family. The address sits at offset 4 (IPv4) or 8 (IPv6) in both.
+            family = (ctypes.c_ubyte.from_address(ifa.ifa_addr + 1).value if bsd
+                      else ctypes.c_ushort.from_address(ifa.ifa_addr).value)
+            if family == socket.AF_INET:
+                text = _address_text(ctypes.string_at(ifa.ifa_addr + 4, 4))
+            elif family == socket.AF_INET6:
+                text = _address_text(ctypes.string_at(ifa.ifa_addr + 8, 16))
+            else:
+                continue
+            if text is not None:
+                out.append(text)
     finally:
         freeifaddrs(head)
-    return sorted(out)
+    return out
+
+
+def _windows_addresses() -> list[str]:
+    """GetUnicastIpAddressTable, as the loader enumerates it on Windows; 127/8 is the loopback's."""
+    import ctypes
+    iphlpapi = ctypes.WinDLL("iphlpapi")
+    table = ctypes.c_void_p()
+    if iphlpapi.GetUnicastIpAddressTable(0, ctypes.byref(table)) != 0 or not table.value:
+        return []
+    out: list[str] = []
+    try:
+        count = ctypes.c_ulong.from_address(table.value).value
+        for index in range(count):
+            row = table.value + 8 + index * 80               # MIB_UNICASTIPADDRESS_ROW, 80 bytes
+            family = ctypes.c_ushort.from_address(row).value
+            if family == 2:                                  # AF_INET
+                packed = ctypes.string_at(row + 4, 4)
+                text = None if packed[0] == 127 else _address_text(packed)
+            elif family == 23:                               # AF_INET6
+                text = _address_text(ctypes.string_at(row + 8, 16))
+            else:
+                continue
+            if text is not None:
+                out.append(text)
+    finally:
+        iphlpapi.FreeMibTable(table)
+    return out
+
+
+def host_addresses() -> list[str]:
+    """Every address of this host a licence may list (IPv4 and IPv6), in the loader's text form, as
+    envelock_host_ip_hashes() enumerates them. Empty where they cannot be listed."""
+    import sys
+    try:
+        return _windows_addresses() if sys.platform == "win32" else _posix_addresses()
+    except (OSError, AttributeError, ValueError):
+        return []
+
+
+def host_ipv4_addresses() -> list[str]:
+    """This host's non-loopback IPv4 addresses, dotted-quad, sorted.
+
+    Enumerated exactly as the loader's envelock_host_ips_hash() does (getifaddrs; on Windows
+    GetUnicastIpAddressTable): EVERY IPv4 address of every non-loopback interface, not just the
+    primary one. Reading one address per interface (SIOCGIFADDR) used to miss secondary addresses
+    (eth0 with an alias), so a host with a secondary IP produced an encoder fingerprint that the
+    loader — which sees all of them — then rejected on that same host (audit NU-03).
+    """
+    return sorted(a for a in host_addresses() if ":" not in a)
+
+
+def canonical_ip_address(value: str) -> str:
+    """An IP address a format 2 licence can list, in the loader's text form; ValueError for anything
+    else: not an address, or one a server never matches (loopback, unspecified, link-local IPv6,
+    IPv4-mapped forms, a zone index)."""
+    import ipaddress
+    text = str(value).strip()
+    if "%" in text:
+        raise ValueError(f"{value!r}: an address with a zone index (%...) is link-local; list the "
+                         "server's routable address")
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        raise ValueError(f"{value!r} is not an IPv4 or IPv6 address") from None
+    if address.is_loopback or address.is_unspecified:
+        raise ValueError(f"{value!r} is a loopback or unspecified address, which a server never "
+                         "matches")
+    canonical = _address_text(address.packed)
+    if canonical is None:
+        raise ValueError(f"{value!r} is a link-local or IPv4-mapped IPv6 address, which a licence "
+                         "cannot list; give the server's routable address")
+    return canonical
+
+
+def ip_address_hash(value: str) -> bytes:
+    """Format 2's hash of one allowed address: SHA-256("envelock-ip-2\n" + canonical text),
+    matching envelock_host_ip_hashes() in the loader."""
+    return hashlib.sha256(b"envelock-ip-2\n" + canonical_ip_address(value).encode("ascii")).digest()
 
 
 def host_ips_hash() -> bytes:
@@ -5288,20 +5630,35 @@ def host_ips_hash() -> bytes:
     return _fingerprint(b"envelock-ip-1", [a.encode("ascii") for a in sorted(addresses)])
 
 
-def resolve_licence_fields(days: int | None = None, expires: str | None = None,
-                           machine: str | None = None, domain: str | None = None,
-                           ip: str | None = None) -> tuple[int, bytes, bytes, bytes, list[str]]:
-    """Turn the user-facing licence inputs into the four signed fields, with EXACTLY the checks the
-    `licence issue` CLI performs, so a GUI (or any caller) issues the same licences as the command
-    line. Returns (expires_ts, machine, domain, ip, warnings); each binding is 32 bytes, ZERO32 when
-    unbound. `warnings` are plain messages (no 'WARNING:' prefix) the caller should show to the user.
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}")
 
-    `days`/`expires` are the two ways to set an expiry (mutually exclusive); `machine`/`domain`/`ip`
-    each take 'this' (fingerprint THIS host) or a 64-hex value. The released CLI keeps its own inline
-    copy of these checks; test_licence_resolver_matches_cli pins the two together on the deterministic
-    inputs so they cannot drift, and the all-zero rejections are the audited ENC-18/C-27 guards: a
-    binding slot of all zeros means 'any', so silently dropping the binding the user asked for is
-    refused rather than issued."""
+
+def resolve_licence_request(days: int | None = None, expires: str | None = None,
+                            machine: str | None = None, domains: list[str] | None = None,
+                            ips: list[str] | None = None, project: str | None = None) -> dict:
+    """Turn the user-facing licence inputs into what is signed, with EXACTLY the checks the
+    `licence issue` CLI performs (the CLI and the assistant both call this), so both issue the same
+    licences. Returns {"format", "expires", "machine", "domain", "ip", "domains", "ips", "project",
+    "warnings"}: bytes ready for issue_licence (ZERO32/ZERO16 when unbound) and plain warning texts.
+
+    `days`/`expires` are the two ways to set an expiry (mutually exclusive); `machine` takes 'this'
+    or a 64-hex fingerprint. With at most one domain, at most one IP value that is 'this' or a 64-hex
+    hash of the whole IPv4 set, and no project, the licence is format 1 as before. Several domains,
+    an IP address (IPv4 or IPv6, repeatable; 'this' then lists this host's addresses) or a project
+    UUID make it format 2: the server's name must be one of the domains and one of its addresses one
+    of the IPs. The all-zero rejections are the audited ENC-18/C-27 guards: a binding slot of all
+    zeros means 'any', so silently dropping a binding the user asked for is refused, not issued."""
+    domains = list(domains or [])
+    ips = list(ips or [])
+    # An EMPTY value (a script whose fingerprint capture failed: --machine "$FP" with FP empty) used
+    # to issue an UNBOUND licence with exit 0 -- more than was asked. Omitting the option is how to
+    # ask for no binding (audit 2026-11-17).
+    for name, values in (("machine", [machine] if machine is not None else []), ("domain", domains),
+                         ("ip", ips), ("project", [project] if project is not None else [])):
+        for value in values:
+            if value is None or not str(value).strip():
+                raise ValueError(f"--{name} is empty; pass a value (or 'this'), or omit --{name} for a "
+                                 f"licence not bound to it")
     if days is not None and expires:
         raise ValueError("--days and --expires are alternatives")
     expires_ts = 0
@@ -5310,53 +5667,123 @@ def resolve_licence_fields(days: int | None = None, expires: str | None = None,
             raise ValueError("--days must be between 1 and 36500")
         expires_ts = int(time.time()) + days * 86400
     elif expires:
-        # End-of-day UTC via calendar.timegm, exactly like the CLI (ENV-2026-18: no DST double
-        # correction). strptime validates the format before anything is derived.
+        # End-of-day UTC via calendar.timegm (ENV-2026-18: no DST double correction). strptime
+        # validates the format before anything is derived.
         expires_ts = calendar.timegm(time.strptime(expires + " 23:59:59", "%Y-%m-%d %H:%M:%S"))
         if expires_ts <= time.time():
+            # An already-expired licence is refused by every loader (ENC-23).
             raise ValueError(f"--expires {expires} is in the past; the licence would be expired on issue")
     warnings: list[str] = []
-    domain_b = ZERO32
-    if domain:
-        if domain == "this":
-            domain_b = domain_hash(host_domain())
-            warnings.append("--domain this binds THIS machine's own name (" + host_domain()
-                            + "); on a web server the loader compares SERVER_NAME (the configured "
-                            "server name), which is usually different. Bind the site's name instead "
-                            "unless the package only runs from the CLI.")
-        else:
-            domain_b = domain_hash(domain)
-    ip_b = ZERO32
-    if ip:
-        if ip == "this":
-            ip_b = host_ips_hash()
-        else:
-            ip_b = bytes.fromhex(ip)
-            if len(ip_b) != 32:
-                raise ValueError("--ip takes 'this' or 64 hex characters")
-            if ip_b == ZERO32:
-                raise ValueError("--ip is all zeros, which a licence reads as 'any IP' (no binding): "
-                                 "the binding you asked for would be silently dropped. Pass a real IP "
-                                 "hash (envelock licence host-id on the target), or omit --ip for an "
-                                 "unbound licence.")
+    format2 = (len(domains) > 1 or len(ips) > 1 or project is not None
+               or any(v != "this" and not _HEX64.fullmatch(v) for v in ips))
+
     machine_b = ZERO32
     if machine:
         if machine == "this":
             machine_b = machine_fingerprint()
         else:
-            machine_b = bytes.fromhex(machine)
-            if len(machine_b) != 32:
+            if not _HEX64.fullmatch(machine):
                 raise ValueError("--machine takes 'this' or 64 hex characters")
+            machine_b = bytes.fromhex(machine)
             if machine_b == ZERO32:
                 raise ValueError("--machine is all zeros, which a licence reads as 'any machine' (no "
                                  "binding): the binding you asked for would be silently dropped. Pass "
                                  "a real fingerprint (envelock licence machine-id on the target), or "
                                  "omit --machine for an unbound licence.")
-    if machine_b != ZERO32 or domain_b != ZERO32 or ip_b != ZERO32:
-        warnings.append("this licence is bound to a machine, domain or IP address. Loaders on Windows "
-                        "servers cannot check those bindings and REFUSE it: it will not run on a "
-                        "Windows server. Issue an unbound (expiry-only) licence for Windows hosts.")
-    return expires_ts, machine_b, domain_b, ip_b, warnings
+
+    domain_hashes: list[bytes] = []
+    for value in domains:
+        if value == "this":
+            digest = domain_hash(host_domain())
+            warnings.append("--domain this binds THIS machine's own name (" + host_domain()
+                            + "); on a web server the loader compares SERVER_NAME (the configured "
+                            "server name), which is usually different. Bind the site's name instead "
+                            "unless the package only runs from the CLI.")
+        else:
+            digest = domain_hash(value)
+        if digest not in domain_hashes:
+            domain_hashes.append(digest)
+
+    ip_b = ZERO32
+    ip_hashes: list[bytes] = []
+    if not format2:
+        if ips:
+            if ips[0] == "this":
+                ip_b = host_ips_hash()
+            else:
+                ip_b = bytes.fromhex(ips[0])
+                if ip_b == ZERO32:
+                    raise ValueError("--ip is all zeros, which a licence reads as 'any IP' (no "
+                                     "binding): the binding you asked for would be silently dropped. "
+                                     "Pass a real IP hash (envelock licence host-id on the target), "
+                                     "or omit --ip for an unbound licence.")
+    else:
+        for value in ips:
+            if _HEX64.fullmatch(value):
+                raise ValueError("with several IP addresses, several domains or --project, give each "
+                                 "IP address itself (or 'this'), not a 64-hex hash")
+            listed = host_addresses() if value == "this" else [value]
+            if value == "this" and not listed:
+                raise ValueError("this host reports no IP address a licence can list")
+            for address in listed:
+                digest = ip_address_hash(address)
+                if digest not in ip_hashes:
+                    ip_hashes.append(digest)
+    if len(domain_hashes) > LICENCE_V2_ENTRIES or len(ip_hashes) > LICENCE_V2_ENTRIES:
+        raise ValueError(f"a licence lists at most {LICENCE_V2_ENTRIES} domains and "
+                         f"{LICENCE_V2_ENTRIES} IP addresses")
+
+    project_b = ZERO16
+    if project is not None:
+        try:
+            project_b = uuid.UUID(str(project).strip()).bytes
+        except ValueError:
+            raise ValueError("--project takes the project's UUID (envelock-package.json: "
+                             "project_id)") from None
+        if project_b == ZERO16:
+            raise ValueError("--project is the all-zero UUID, which a licence reads as 'every "
+                             "project'; give the project's own UUID")
+
+    if machine_b != ZERO32 or domain_hashes or ip_b != ZERO32 or ip_hashes:
+        # Loaders before this release had no machine, domain or IP lookup on Windows (nor a machine
+        # one on macOS) and REFUSE such a licence there (fail closed).
+        warnings.append("this licence is bound to a machine, domain or IP address: on a Windows "
+                        "server (and for a machine binding on macOS) it needs a loader of this "
+                        "release or later; older loaders there refuse it.")
+    if format2:
+        warnings.append("this licence uses format 2 (several domains, listed IP addresses or a "
+                        "project): servers need a loader of this release or later, older loaders "
+                        "refuse it.")
+    return {"format": 2 if format2 else 1, "expires": expires_ts, "machine": machine_b,
+            "domain": domain_hashes[0] if domain_hashes and not format2 else ZERO32,
+            "ip": ip_b, "domains": domain_hashes if format2 else [],
+            "ips": ip_hashes, "project": project_b, "warnings": warnings}
+
+
+def issue_licence_request(owner: dict, request: dict) -> bytes:
+    """Sign what resolve_licence_request returned."""
+    if request["format"] == 1:
+        return issue_licence(owner, expires=request["expires"], machine=request["machine"],
+                             domain=request["domain"], ip=request["ip"])
+    return issue_licence(owner, expires=request["expires"], machine=request["machine"],
+                         domains=request["domains"], ips=request["ips"], project=request["project"])
+
+
+def resolve_licence_fields(days: int | None = None, expires: str | None = None,
+                           machine: str | None = None, domain: str | None = None,
+                           ip: str | None = None) -> tuple[int, bytes, bytes, bytes, list[str]]:
+    """Format 1's four signed fields from single values (resolve_licence_request with at most one
+    domain and one IP value that is 'this' or a 64-hex hash): (expires_ts, machine, domain, ip,
+    warnings); each binding is 32 bytes, ZERO32 when unbound."""
+    # Here an empty value means "not asked for" (the assistant's empty field), never a binding.
+    machine, domain, ip, expires = (machine or None), (domain or None), (ip or None), (expires or None)
+    if ip is not None and ip != "this" and not _HEX64.fullmatch(str(ip)):
+        raise ValueError("--ip takes 'this' or 64 hex characters")
+    request = resolve_licence_request(days=days, expires=expires, machine=machine,
+                                      domains=[domain] if domain else None,
+                                      ips=[ip] if ip else None)
+    return (request["expires"], request["machine"], request["domain"], request["ip"],
+            request["warnings"])
 
 
 # ---------------------------------------------------------------- compatibility preflight
@@ -5849,10 +6276,12 @@ def recommend_options(source: Path, extensions: set, masks: dict | None = None) 
                                "need cleartext source on disk for some reason.")
         verify["--bytecode"] = (
             "the code is compatible (nothing here needs its own source), but whether it can be used depends "
-            "on the server and on your build setup, which this analysis cannot see: (1) the server runs a "
-            "NON-thread-safe PHP (NTS) — the thread-safe loaders (Windows TS, Linux ZTS) refuse bytecode; "
+            "on the server and on your build setup, which this analysis cannot see: (1) the server's PHP "
+            "and the packing CLI have the same thread safety (a thread-safe server needs a thread-safe "
+            "packing CLI, and the other way round); "
             "(2) --bytecode-php is a php CLI of EXACTLY the server's version and build, and a PHP update on "
-            "the server (even 8.4.27 -> 8.4.28) means repacking; (3) --bytecode-loader is a pack-time loader "
+            "the server (even 8.4.27 -> 8.4.28) means repacking, unless --bytecode-compat minor binds the "
+            "images to the PHP minor version instead; (3) --bytecode-loader is a pack-time loader "
             "built with the emitter (--enable-envelock-bcemit, docs/BUILDING.md §2; the loaders in prebuilt/ "
             "have none); (4) --deploy-root is the absolute path the app will run from. Check: "
             "scripts/envelock-preflight.php on the server shows its PHP version and thread safety. If any "
@@ -6085,10 +6514,10 @@ PROJECT_OPTION_TYPES = {
     "compact": bool, "encode_strings": bool, "obfuscate_methods": bool, "manifest": bool,
     "obfuscate_properties": bool, "no_ffi": bool, "sealed": bool, "enforce_manifest": bool,
     "obfuscate_flow": bool, "vault_strings": bool, "allow_demo": bool,
-    "allow_secret_assets": bool, "obfuscate_names": bool, "virtualize": list, "bytecode": bool,
+    "allow_secret_assets": bool, "allow_assets": list, "skip_symlinks": bool, "obfuscate_names": bool, "virtualize": list, "bytecode": bool,
     "bytecode_php": str, "bytecode_loader": str, "deploy_root": str, "obfuscate_names_ast": bool,
     "obfuscate_names_allowlist": list, "virtualize_loader": str, "unsafe_vm_laboratory": bool,
-    "obfuscate_flatten": bool, "target_os": str,
+    "obfuscate_flatten": bool, "target_os": str, "bytecode_compat": str,
 }
 # What `pack` does when an option is not given (the runtime manifest is on by default).
 PROJECT_OPTION_DEFAULTS = {"enforce_manifest": True, "php": "php", "target_os": "portable"}
@@ -6203,7 +6632,7 @@ def _absolute_project_paths(options: dict) -> dict:
 
 
 # pack's command-line names that differ from the option (pack_tree keyword) they set.
-CLI_OPTION_NAMES = {"asset": "assets", "php_ext": "extensions",
+CLI_OPTION_NAMES = {"asset": "assets", "allow_asset": "allow_assets", "php_ext": "extensions",
                     "obfuscate_names_allow": "obfuscate_names_allowlist", "target": "target_os"}
 OPTION_CLI_NAMES = {option: dest for dest, option in CLI_OPTION_NAMES.items()}
 
@@ -6270,20 +6699,32 @@ def recommendation_exclude(rec: dict) -> list[str]:
 RECOMMEND_USER_SETUP = ("--bytecode",)
 
 
-def recommendation_left_off(rec: dict) -> list[str]:
-    """The flags a recommendation suggests that a project does not take from it (RECOMMEND_USER_SETUP)."""
-    return [flag for flag in rec.get("on", []) if flag in RECOMMEND_USER_SETUP]
+def bytecode_ready(options: dict | None) -> bool:
+    """Whether project options already set up what only the user can for --bytecode: a php CLI of the
+    server's exact build, a pack-time loader with the emitter and the path the app will run from."""
+    options = options or {}
+    return all(options.get(name) for name in ("bytecode_php", "bytecode_loader", "deploy_root"))
 
 
-def _recommended_on(rec: dict) -> list[str]:
-    return [flag for flag in rec.get("on", []) if flag not in RECOMMEND_USER_SETUP]
+def recommendation_left_off(rec: dict, options: dict | None = None) -> list[str]:
+    """The flags a recommendation suggests that a project does not take from it (RECOMMEND_USER_SETUP),
+    given the project's current options: --bytecode is taken once they set it up (bytecode_ready)."""
+    ready = bytecode_ready(options)
+    return [flag for flag in rec.get("on", [])
+            if flag in RECOMMEND_USER_SETUP and not (flag == "--bytecode" and ready)]
 
 
-def recommendation_switches(rec: dict) -> dict:
+def _recommended_on(rec: dict, options: dict | None = None) -> list[str]:
+    left = set(recommendation_left_off(rec, options))
+    return [flag for flag in rec.get("on", []) if flag not in left]
+
+
+def recommendation_switches(rec: dict, options: dict | None = None) -> dict:
     """The on/off options a recommendation decides, as project options: each flag it turns on, and
     each it turns off (to pack's default); the options it does not mention are not in the result,
     so applying it leaves them as they were (the JSON --manifest, which recommend never judges).
-    The flags only the user can set up (recommendation_left_off) are left as they were too."""
+    The flags only the user can set up (recommendation_left_off) are left as they were too, unless
+    the project's current options already set them up."""
     switches = {}
     for flag in rec.get("off", {}):
         if flag == "--no-manifest":
@@ -6292,21 +6733,22 @@ def recommendation_switches(rec: dict) -> dict:
         name = CLI_OPTION_NAMES.get(flag[2:].replace("-", "_"), flag[2:].replace("-", "_"))
         if PROJECT_OPTION_TYPES.get(name) is bool:
             switches[name] = False
-    switches.update(options_from_pack_flags(_recommended_on(rec)))
+    switches.update(options_from_pack_flags(_recommended_on(rec, options)))
     return switches
 
 
-def recommended_project_options(source: Path, rec: dict | None = None) -> dict:
+def recommended_project_options(source: Path, rec: dict | None = None, options: dict | None = None) -> dict:
     """The options `recommend` suggests for source, as project options for a new project: the
     flags it turns on, except those only the user can set up (recommendation_left_off), and every
-    exclusion it makes (recommendation_exclude)."""
+    exclusion it makes (recommendation_exclude). options: what the project already has, which can
+    set up --bytecode (bytecode_ready)."""
     if rec is None:
         rec = recommend_options(Path(source), set(DEFAULT_EXTENSIONS))
-    options = options_from_pack_flags(_recommended_on(rec))
+    result = options_from_pack_flags(_recommended_on(rec, options))
     exclude = recommendation_exclude(rec)
     if exclude:
-        options["exclude"] = exclude
-    return options
+        result["exclude"] = exclude
+    return result
 
 
 def options_from_pack_flags(flags: list[str]) -> dict:
@@ -7228,6 +7670,8 @@ class Store:
         options = {option: bool(info[field]) for field, option in self.PACKAGE_OPTION_FIELDS.items()
                    if field in info}
         options = {k: v for k, v in options.items() if v or k == "enforce_manifest"}
+        if options.get("bytecode") and info.get("bytecode_compat") == "minor":
+            options["bytecode_compat"] = "minor"
         entry = {"date": _now(), "output": os.path.abspath(path.parent), "imported": True}
         entry.update({k: info[k] for k in ("release_id", "serial") if k in info})
         with self._write():
@@ -7477,6 +7921,24 @@ def _install_termination_handlers() -> None:
             pass
 
 
+def _recovery_options(parser: argparse.ArgumentParser, scope: str = "") -> None:
+    """A recovery key is created by default, as the assistant does: it is what lets a developer whose
+    primary signing key was stolen keep signing for the same servers (owner promote-recovery). Move it
+    offline afterwards with 'owner split-recovery'. --no-recovery opts out; --with-recovery, the old
+    opt-in, is still accepted."""
+    parser.add_argument("--with-recovery", dest="with_recovery", action="store_true", default=True,
+                        help="Also create a recovery key (the default)" + scope)
+    parser.add_argument("--no-recovery", dest="with_recovery", action="store_false",
+                        help="Do not create a recovery key" + scope)
+
+
+def _recovery_note(owner_file: Path, created: bool) -> None:
+    """After a new owner file: where its recovery key is, and how to keep it offline."""
+    if created:
+        print(f"{owner_file} also holds a recovery key. Move it to a file you keep offline: "
+              f"envelock owner split-recovery --owner {owner_file} --out <offline file>", file=sys.stderr)
+
+
 def main() -> int:
     # Private key material and its parent directories must not inherit a lax umask.
     os.umask(0o077)
@@ -7486,7 +7948,7 @@ def main() -> int:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--no-encrypt", action="store_true",
                    help="Store private keys UNENCRYPTED (not recommended)")
-    p.add_argument("--with-recovery", action="store_true", help="Also generate a recovery key")
+    _recovery_options(p)
     p = sub.add_parser("init-recipient", help="Create a recipient X25519 pair; private")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--label", required=True)
@@ -7525,7 +7987,7 @@ def main() -> int:
     p.add_argument("--label", help="Recipient label (recipient only)")
     p.add_argument("--no-encrypt", action="store_true",
                    help="Store private keys UNENCRYPTED (not recommended)")
-    p.add_argument("--with-recovery", action="store_true", help="Recovery key (owner only)")
+    _recovery_options(p, " (owner only)")
     p = sub.add_parser("recipient", help="Manage the server identity file (trust store)")
     rsub = p.add_subparsers(dest="subcommand", required=True)
     pa = rsub.add_parser("add", help="Add a recipient and its developer to the identity file")
@@ -7595,14 +8057,23 @@ def main() -> int:
     pl.add_argument("--expires", help="Expire at this UTC date, YYYY-MM-DD (omit for no expiry)")
     pl.add_argument("--machine", help="Bind to a host fingerprint: 'this' for the local host, "
                                       "or a 64-hex fingerprint the customer reported")
-    pl.add_argument("--domain", help="Bind to a served host name, as the loader reads it from "
-                                     "SERVER_NAME (nginx server_name / Apache ServerName; the machine's "
-                                     "own name only for the CLI): e.g. app.example.com. 'this' hashes "
-                                     "THIS machine's own name (gethostname), which is usually NOT a "
-                                     "site's SERVER_NAME. IDNs are bound in punycode. Windows loaders "
-                                     "refuse domain-bound licences")
-    pl.add_argument("--ip", help="Bind to the server's own IPv4 addresses: 'this' for the local "
-                                 "host, or a 64-hex fingerprint the customer reported")
+    pl.add_argument("--domain", action="append",
+                    help="Bind to a served host name, as the loader reads it from SERVER_NAME (nginx "
+                         "server_name / Apache ServerName / IIS; the machine's own name only for the "
+                         "CLI): e.g. app.example.com. Repeatable (up to 16): the server's name must "
+                         "be one of them. 'this' hashes THIS machine's own name, which is usually NOT "
+                         "a site's SERVER_NAME. IDNs are bound in punycode")
+    pl.add_argument("--ip", action="append",
+                    help="Bind to the server's IP addresses. An address (IPv4 or IPv6, repeatable up "
+                         "to 16): one of the server's addresses must be listed. 'this' alone: the "
+                         "whole IPv4 set of this host (or of the host whose 64-hex hash `licence "
+                         "host-id` printed there); with other addresses, domains or --project, "
+                         "'this' lists this host's addresses")
+    pl.add_argument("--project",
+                    help="Apply the licence to one project only (its UUID, project_id in "
+                         "envelock-package.json): files of other projects on the server are not "
+                         "bound by it. Point envelock.licence at several licence files, separated "
+                         "like include_path, to license several projects on one server")
     pl.add_argument("--force", action="store_true",
                     help="Overwrite --out (refused by default: a license names a deployment)")
     lsub.add_parser("machine-id", help="Print this host's fingerprint, to bind a license to it")
@@ -7727,6 +8198,12 @@ def main() -> int:
     p.add_argument("--bytecode-loader", default=None,
                    help="Path of the Envelock loader module to load into that php CLI, when it is "
                         "not enabled in its configuration")
+    p.add_argument("--bytecode-compat", choices=["exact", "minor"], default="exact",
+                   help="What a bytecode image is bound to. 'exact' (default): the exact PHP build "
+                        "that compiled it, so any PHP update on the server means repacking. 'minor': "
+                        "any patch release of the same PHP minor (8.3.6 -> 8.3.36) with the same "
+                        "build options (thread safety, debug, architecture); a new minor still means "
+                        "repacking. Needs a pack-time loader of this release or later")
     p.add_argument("--deploy-root", type=Path, default=None,
                    help="Absolute path the package will be deployed at (required with --bytecode). "
                         "The sources are compiled there and removed again, so __DIR__, __FILE__ and "
@@ -7776,6 +8253,14 @@ def main() -> int:
     p.add_argument("--allow-secret-assets", action="store_true",
                    help="Permit config assets (.json/.env/.ini/...) whose content looks like "
                         "credentials. Assets are NOT encrypted; only use this after reviewing them")
+    p.add_argument("--allow-asset", action="append", default=[],
+                   help="Pattern of an asset to copy although its name (.pem, .sqlite, "
+                        "credentials.json...) or content (credentials) would refuse it (repeatable). "
+                        "Assets are NOT encrypted: name only files you reviewed. Never lifts the "
+                        "refusal of PHP or of Envelock key files")
+    p.add_argument("--skip-symlinks", action="store_true",
+                   help="Leave symbolic links and junctions out of the package, with a warning, "
+                        "instead of refusing to pack (they are never followed)")
     p.add_argument("--target", choices=["portable", "linux"], default="portable",
                    help="File-name portability to enforce. 'portable' (default) refuses names a "
                         "Windows OR POSIX server would reject; 'linux' allows names a Linux server "
@@ -7787,6 +8272,7 @@ def main() -> int:
     try:
         if args.command == "init-owner":
             save_json(args.out, make_owner(with_recovery=args.with_recovery), new_password(args))
+            _recovery_note(args.out, args.with_recovery)
         elif args.command == "init-recipient":
             save_json(args.out, make_recipient(args.label), new_password(args))
         elif args.command == "export-public":
@@ -7862,6 +8348,7 @@ def main() -> int:
                     raise ValueError("keygen owner does not take --label (a label names a RECIPIENT); "
                                      "nothing was written")
                 save_json(args.out, make_owner(with_recovery=args.with_recovery), new_password(args))
+                _recovery_note(args.out, args.with_recovery)
             else:
                 if not args.label:
                     raise ValueError("keygen recipient requires --label")
@@ -7971,105 +8458,55 @@ def main() -> int:
                     print("  hash  :", host_ips_hash().hex())
                 except ValueError as error:
                     print("ipv4    :", error)
+                addresses = host_addresses()
+                print("addresses (each can be listed with --ip):", "none" if not addresses else "")
+                for address in addresses:
+                    print(f"  {address}  {ip_address_hash(address).hex()}")
                 print("note: on a web server the loader compares SERVER_NAME (the configured server "
                       "name), which is usually the site name rather than this machine's own name; "
                       "bind --domain to that one")
             elif args.subcommand == "inspect":
-                info = parse_licence(bounded_read(args.path, LICENCE_SIZE + 1))
+                info = parse_licence(bounded_read(args.path, LICENCE_MAX_SIZE + 1))
                 shown = {"format": info["format"],
                          "expires": _utc_text(info["expires"]) if info["expires"] else "never",
                          "machine": (info["machine"].hex()
                                      if info["machine"] != ZERO32 else "any"),
                          "domain": info["domain"].hex() if info["domain"] != ZERO32 else "any",
                          "ip": info["ip"].hex() if info["ip"] != ZERO32 else "any"}
+                if info["format"] == LICENCE_FORMAT_V2:
+                    shown.update({
+                        "project": str(uuid.UUID(bytes=info["project"]))
+                        if info["project"] != ZERO16 else "any",
+                        "domain": [d.hex() for d in info["domains"]] or "any",
+                        "ip": [i.hex() for i in info["ips"]] or "any"})
                 print(json.dumps(shown, indent=2))
                 print("note: this does NOT verify the signature; the loader does that")
             else:
                 owner = read_config(args.owner, "envelock-owner")
-                expires = 0
-                if args.days is not None and args.expires:
-                    raise ValueError("--days and --expires are alternatives")
-                if args.days is not None:
-                    if not 0 < args.days <= 36500:
-                        raise ValueError("--days must be between 1 and 36500")
-                    expires = int(time.time()) + args.days * 86400
-                elif args.expires:
-                    # Interpret the date as end-of-day UTC with calendar.timegm: unambiguous and free of
-                    # the daylight-saving double-correction that time.mktime()-time.timezone produced on
-                    # DST dates (ENV-2026-18). strptime validates the format before anything is written.
-                    expires = calendar.timegm(time.strptime(args.expires + " 23:59:59",
-                                                            "%Y-%m-%d %H:%M:%S"))
-                    if expires <= time.time():
-                        # An already-expired licence is refused by every loader (ENC-23).
-                        raise ValueError(f"--expires {args.expires} is in the past; the licence "
-                                         "would be expired on issue")
-                # An EMPTY --machine/--domain/--ip (a script whose fingerprint capture failed: --machine
-                # "$FP" with FP empty) used to issue an UNBOUND licence with exit 0 -- more than was
-                # asked. Omitting the option is how to ask for no binding (audit 2026-11-17).
-                for name in ("machine", "domain", "ip"):
-                    value = getattr(args, name)
-                    if value is not None and not value.strip():
-                        raise ValueError(f"--{name} is empty; pass a value (or 'this'), or omit "
-                                         f"--{name} for a licence not bound to it")
-                domain = ip = ZERO32
-                if args.domain:
-                    domain = (domain_hash(host_domain()) if args.domain == "this"
-                              else domain_hash(args.domain))
-                if args.ip:
-                    if args.ip == "this":
-                        ip = host_ips_hash()
-                    else:
-                        ip = bytes.fromhex(args.ip)
-                        if len(ip) != 32:
-                            raise ValueError("--ip takes 'this' or 64 hex characters")
-                        if ip == ZERO32:
-                            raise ValueError("--ip is all zeros, which a licence reads as 'any IP' (no "
-                                             "binding): the binding you asked for would be silently "
-                                             "dropped. Pass a real IP hash (envelock licence host-id on "
-                                             "the target), or omit --ip for an unbound licence.")
-                machine = ZERO32
-                if args.machine:
-                    if args.machine == "this":
-                        machine = machine_fingerprint()
-                    else:
-                        machine = bytes.fromhex(args.machine)
-                        if len(machine) != 32:
-                            raise ValueError("--machine takes 'this' or 64 hex characters")
-                        if machine == ZERO32:
-                            raise ValueError("--machine is all zeros, which a licence reads as 'any "
-                                             "machine' (no binding): the binding you asked for would be "
-                                             "silently dropped. Pass a real fingerprint (envelock "
-                                             "licence machine-id on the target), or omit --machine for "
-                                             "an unbound licence.")
+                request = resolve_licence_request(days=args.days, expires=args.expires,
+                                                  machine=args.machine, domains=args.domain,
+                                                  ips=args.ip, project=args.project)
                 if args.out.exists() and not args.force:
                     raise ValueError(f"refusing to overwrite {args.out} (use --force)")
-                if args.domain == "this":
-                    print("WARNING: --domain this binds THIS machine's own name ("
-                          + host_domain() + "); on a web server the loader compares SERVER_NAME "
-                          "(the configured server name), which is usually different. Bind the "
-                          "site's name instead unless the package only runs from the CLI.",
-                          file=sys.stderr)
-                if machine != ZERO32 or domain != ZERO32 or ip != ZERO32:
-                    # The Windows loader has no machine, domain or IP fingerprint: it REFUSES such a
-                    # licence (fail closed) rather than ignore the binding (ENC-18).
-                    print("WARNING: this licence is bound to a machine, domain or IP address. "
-                          "Loaders on Windows servers cannot check those bindings and REFUSE it: "
-                          "it will not run on a Windows server. Issue an unbound (expiry-only) "
-                          "licence for Windows hosts.", file=sys.stderr)
-                blob = issue_licence(owner, expires=expires, machine=machine,
-                                     domain=domain, ip=ip)
+                for warning in request["warnings"]:
+                    print("WARNING: " + warning, file=sys.stderr)
+                blob = issue_licence_request(owner, request)
                 # A license is NOT secret — its integrity comes from the signature — so it is
                 # written world-readable. That matters: the PHP worker usually runs as the pool
                 # user, and a 0600 file owned by root would be unreadable to it and would fail
                 # closed in a way that looks like a bad license.
                 # Atomic replace (ENV-2026-20): a running server never sees licence.bin missing.
                 write_public(args.out, blob)
-                print(f"License written to {args.out}")
+                expires = request["expires"]
+                machine = request["machine"]
+                print(f"License written to {args.out} (format {request['format']})")
                 print("  expires : "
                       + (_utc_text(expires) if expires else "never"))
                 print(f"  machine : {machine.hex() if machine != ZERO32 else 'any'}")
-                print(f"  domain  : {args.domain if domain != ZERO32 else 'any'}")
-                print(f"  ip      : {args.ip if ip != ZERO32 else 'any'}")
+                print(f"  domain  : {', '.join(args.domain) if args.domain else 'any'}")
+                print(f"  ip      : {', '.join(args.ip) if args.ip else 'any'}")
+                if request["format"] == 2:
+                    print(f"  project : {args.project or 'any'}")
                 print("Point envelock.licence at it in php.ini. It is not secret, but it is "
                       "per-server: issue one per host.")
         elif args.command == "inspect":
@@ -8518,7 +8955,7 @@ def _add_store_parsers(sub, pack_parser) -> None:
     p.add_argument("--json", action="store_true")
     p = ss.add_parser("add-owner", help="Create a signing key (owner) inside the store")
     p.add_argument("--label", required=True)
-    p.add_argument("--with-recovery", action="store_true", help="Also create a recovery key")
+    _recovery_options(p)
     p = ss.add_parser("add-recipient", help="Create a server key (recipient) inside the store")
     p.add_argument("--label", required=True)
     p = ss.add_parser("import-key", help="Copy key files made before (owner, recipient, .pub.json, "

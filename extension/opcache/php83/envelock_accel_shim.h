@@ -29,14 +29,12 @@
 #include "zend.h"
 #include "zend_API.h"
 
-/* ENV-2026-03: the bytecode layer keeps per-process state (the page arena and the ZCG/ZCSG shim
- * globals) in plain process globals, NOT thread-local storage. Two threads in a ZTS SAPI would race on
- * the arena and one could munmap it while another is still reading an op_array out of it. Until that
- * state is made thread-local, refuse to build the layer for a thread-safe engine. A ZTS build must be
- * source-only (config.m4 and the build scripts drop the layer under ZTS; this is the compile backstop). */
-#ifdef ZTS
-# error "Envelock bytecode layer is not thread-safe (ENV-2026-03): build a non-ZTS (NTS) loader, or build the loader without the bytecode layer for a ZTS SAPI."
-#endif
+/* ENV-2026-03, lifted: under ZTS every piece of state the layer uses is thread-local (the shim
+ * globals, the walk's bounds and bookkeeping in envelock_bc_harden.h, the arena, the build identity,
+ * the emitter's allocator bookkeeping) and the fault guard is per thread, with process-wide handlers
+ * installed once (envelock_bc.c). The one process-wide thing left is the emitter's swap of
+ * zend_execute_ex/zend_execute_internal while it compiles, so under ZTS envelock_bc_emit_file runs
+ * only in the single-threaded command-line SAPI (what pack uses). */
 #include "zend_compile.h"
 #include "zend_hash.h"
 #include "zend_string.h"
@@ -166,14 +164,14 @@ typedef union _envelock_align_test {
 #endif
 #define ZEND_ALIGNED_SIZE(size) ZEND_MM_ALIGNED_SIZE_EX(size, ENVELOCK_PLATFORM_ALIGNMENT)
 
-extern envelock_accel_globals envelock_ag;
-extern envelock_accel_shared_globals envelock_sag;
+extern ZEND_EXT_TLS envelock_accel_globals envelock_ag;          /* per thread under ZTS */
+extern ZEND_EXT_TLS envelock_accel_shared_globals envelock_sag;
 
 #define ZCG(v)  (envelock_ag.v)
 #define ZCSG(v) (envelock_sag.v)
 /* OPcache's SHM metrics. There is no shared memory, so nothing is ever "exhausted". */
 #define ZSMMG(v) (envelock_smm_shim_##v)
-extern int envelock_smm_shim_memory_exhausted;
+extern ZEND_EXT_TLS int envelock_smm_shim_memory_exhausted;
 
 /* OPcache's own interned-string arena does not exist here. IS_ACCEL_INTERNED therefore answers
  * "no" for every string: all of them go through the serialization string table, which is the safe

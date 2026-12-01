@@ -71,9 +71,10 @@ if test "$PHP_ENVELOCK" != "no"; then
   dnl compiled in and ENVELOCK_HAVE_BYTECODE=1; otherwise the loader is built source-only (it runs
   dnl source packages and refuses a FLAG_BYTECODE file at runtime). Generate a layer with
   dnl extension/opcache/gen_persist.py against the matching PHP source tree.
-  dnl ENV-2026-03: the bytecode layer keeps per-process state without thread-local storage, so it is
-  dnl not thread-safe. Drop it (build a source-only loader) for a ZTS engine, so a thread-safe build
-  dnl still succeeds; the #error in envelock_accel_shim.h is the compile-time backstop if it is forced.
+  dnl ENV-2026-03, lifted: under ZTS the layer's state is thread-local and its fault guard per thread
+  dnl (opcache/php8x/envelock_bc.c), so a thread-safe loader runs bytecode packages too. The pack-time
+  dnl emitter, which swaps process-global engine hooks while it compiles, then runs only in the
+  dnl single-threaded command-line SAPI (a ZTS loader accepts only images from a ZTS PHP).
   ENVELOCK_ZTS="no"
   if test "x$PHP_THREAD_SAFETY" = "xyes"; then
     ENVELOCK_ZTS="yes"
@@ -87,13 +88,11 @@ if test "$PHP_ENVELOCK" != "no"; then
   fi
   ENVELOCK_HAVE_BC=0
   ENVELOCK_BC_SOURCES=""
-  if test -n "$ENVELOCK_EXT_SRCDIR" && test "$ENVELOCK_ZTS" != "yes"; then
+  if test -n "$ENVELOCK_EXT_SRCDIR"; then
     ENVELOCK_HAVE_BC=1
     PHP_ADD_BUILD_DIR([$ENVELOCK_EXT_SRCDIR/opcache/$ENVELOCK_PHP_MM])
     PHP_ADD_INCLUDE([$ENVELOCK_EXT_SRCDIR/opcache/$ENVELOCK_PHP_MM])
     ENVELOCK_BC_SOURCES="envelock_bcpoc.c opcache/$ENVELOCK_PHP_MM/envelock_arena.c opcache/$ENVELOCK_PHP_MM/envelock_bc.c opcache/$ENVELOCK_PHP_MM/envelock_persist.c opcache/$ENVELOCK_PHP_MM/envelock_file_cache.c opcache/$ENVELOCK_PHP_MM/envelock_script.c"
-  elif test "$ENVELOCK_ZTS" = "yes"; then
-    AC_MSG_WARN([Envelock: thread-safe (ZTS) engine detected; building a source-only loader. The bytecode layer is not ZTS-safe (ENV-2026-03) and is omitted; FLAG_BYTECODE files are refused at runtime.])
   else
     AC_MSG_WARN([Envelock: no bytecode layer for PHP $ENVELOCK_PHP_VER; building a source-only loader (FLAG_BYTECODE refused at runtime). Run extension/opcache/gen_persist.py to add one.])
   fi
@@ -138,7 +137,12 @@ if test "$PHP_ENVELOCK" != "no"; then
       ENVELOCK_SHARED_LIBADD="$ENVELOCK_SHARED_LIBADD -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack"
       ;;
   esac
+  dnl BLAKE3 (the verification caches' key, envelock_crypto.c): the official C implementation in
+  dnl third_party/blake3/, compiled through the envelock_blake3*.c units. Each sets its own
+  dnl instruction set and visibility (envelock_blake3.h), so they need no flag here, and an
+  dnl architecture's foreign SIMD units compile to nothing.
+  ENVELOCK_BLAKE3_SOURCES="envelock_blake3.c envelock_blake3_dispatch.c envelock_blake3_portable.c envelock_blake3_sse2.c envelock_blake3_sse41.c envelock_blake3_avx2.c envelock_blake3_neon.c"
   PHP_NEW_EXTENSION([envelock],
-    [envelock.c envelock_crypto.c envelock_file.c envelock_secret.c envelock_integrity.c envelock_licence.c envelock_clock.c envelock_trusted_time.c envelock_vm.c $ENVELOCK_BC_SOURCES],
+    [envelock.c envelock_crypto.c envelock_file.c envelock_secret.c envelock_integrity.c envelock_licence.c envelock_clock.c envelock_trusted_time.c envelock_vm.c $ENVELOCK_BLAKE3_SOURCES $ENVELOCK_BC_SOURCES],
     [$ext_shared], [], [-fvisibility=hidden $ENVELOCK_HARDEN_CFLAGS -DENVELOCK_HAVE_BYTECODE=$ENVELOCK_HAVE_BC $ENVELOCK_BCPOC_DEF])
 fi

@@ -28,6 +28,8 @@ for file in "$root"/extension/*.c "$root"/extension/*.h "$root"/extension/config
 done
 # O1 bytecode layer: vendored, per PHP version (config.m4 picks the directory).
 cp -R "$root/extension/opcache" "$scratch/opcache"
+# BLAKE3, the official C implementation the envelock_blake3*.c units compile (envelock_blake3.h).
+cp -R "$root/extension/third_party" "$scratch/third_party"
 # -Wformat is required for -Werror=format-security: GCC >= 14 makes "format-security without
 # -Wformat" a hard error (it was silently ignored before), which aborted the hardened build and
 # silently fell back to an unhardened module. -Wformat is harmless on older compilers.
@@ -125,9 +127,9 @@ case "$(uname -s)" in
   Darwin) exported="$(nm -gU "$module" 2>/dev/null | awk '{print $NF}')" ;;
   *)      exported="" ;;
 esac
-if printf '%s\n' "$exported" | grep -Eq 'envelock_|bc_emit|bc_run'; then
+if printf '%s\n' "$exported" | grep -Eq 'envelock_|bc_emit|bc_run|blake3'; then
   echo "SECURITY: module exports forbidden symbols (must export only get_module):" >&2
-  printf '%s\n' "$exported" | grep -E 'envelock_|bc_emit|bc_run' >&2
+  printf '%s\n' "$exported" | grep -E 'envelock_|bc_emit|bc_run|blake3' >&2
   exit 1
 fi
 if [ -n "${ENVELOCK_OPENSSL_STATIC:-}" ]; then

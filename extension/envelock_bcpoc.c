@@ -43,18 +43,23 @@
  * caller-supplied image — an RCE surface) only under ENVELOCK_BCRUN, which is TEST ONLY (ENV-2026-02). */
 #if defined(ENVELOCK_BCEMIT)
 
-/* envelock_bc_emit(string $path): string|false */
+/* envelock_bc_emit(string $path, bool $minor = false): string|false. $minor binds the image to the
+ * PHP minor version instead of the exact build (pack --bytecode-compat minor). */
 PHP_FUNCTION(envelock_bc_emit)
 {
     char *path;
     size_t path_length;
+    bool minor = false;
     zend_file_handle file_handle;
     unsigned char *image = NULL;
     size_t image_length = 0;
     const char *error = NULL;
+    int rc;
 
-    ZEND_PARSE_PARAMETERS_START(1, 1)
+    ZEND_PARSE_PARAMETERS_START(1, 2)
         Z_PARAM_PATH(path, path_length)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(minor)
     ZEND_PARSE_PARAMETERS_END();
 
 #if defined(ENVELOCK_BCRUN)
@@ -62,7 +67,10 @@ PHP_FUNCTION(envelock_bc_emit)
     envelock_bc_test_legacy_call_ops = false;
 #endif
     zend_stream_init_filename_ex(&file_handle, zend_string_init(path, path_length, 0));
-    if (envelock_bc_emit_file(&file_handle, &image, &image_length, &error) != SUCCESS) {
+    envelock_bc_emit_set_compat(minor);
+    rc = envelock_bc_emit_file(&file_handle, &image, &image_length, &error);
+    envelock_bc_emit_set_compat(0);
+    if (rc != SUCCESS) {
         zend_destroy_file_handle(&file_handle);
         php_error_docref(NULL, E_WARNING, "Envelock bytecode: %s", error ? error : "failed");
         RETURN_FALSE;

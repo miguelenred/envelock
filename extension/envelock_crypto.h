@@ -111,10 +111,15 @@ int envelock_decrypt_with_key_into(const unsigned char *blob, size_t length,
     const unsigned char content_key[32], unsigned char *out, size_t capacity, size_t *out_length);
 int envelock_sha256(const unsigned char *data, size_t length, unsigned char out[32]);
 /* The per-worker verification caches' key: a 32-byte collision-resistant digest of the whole
- * container, SHA-256 or BLAKE2b depending on the CPU (see envelock_crypto.c). select: 0 = auto,
- * 1 = SHA-256, 2 = BLAKE2b; after envelock_crypto_init(), before any thread runs. */
+ * container, SHA-256 or BLAKE3 depending on the CPU (see envelock_crypto.c). select: 0 = auto, or
+ * one of these ids; after envelock_crypto_init(), before any thread runs. The ids are also the
+ * algorithm byte of the runtime manifest's fast index (envelock-manifest-blake3.bin). */
+#define ENVELOCK_CACHE_SHA256 1
+#define ENVELOCK_CACHE_BLAKE2B 2
+#define ENVELOCK_CACHE_BLAKE3 3
 int envelock_cache_digest(const unsigned char *data, size_t length, unsigned char out[32]);
 void envelock_cache_digest_select(int mode);
+int envelock_cache_digest_id(void);
 int envelock_cache_digest_is_sha256(void);
 const char *envelock_cache_digest_name(void);
 /* AES-256-GCM decrypt into a caller buffer of at least `ciphertext_length` bytes. Objective O7:

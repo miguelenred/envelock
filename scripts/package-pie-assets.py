@@ -10,10 +10,14 @@ an exact name (docs/BUILDING.md, "Publishing a release for PIE"):
   Windows  php_envelock-{version}-{8.x}-{nts|ts}-{vs16|vs17}-x86_64.zip
            holding the DLL under the same base name (PIE installs it as ext\\php_envelock.dll),
            plus LICENSE and NOTICE (PIE puts other files in php\\extras\\envelock\\).
-  Linux    php_envelock-{version}_php{8.x}-x86_64-linux-glibc-{nts|zts}.zip
+  Linux    php_envelock-{version}_php{8.x}-{x86_64|arm64}-linux-{glibc|musl}-{nts|zts}.zip
            holding envelock.so at the top level (plus LICENSE and NOTICE).
-  macOS    php_envelock-{version}_php{8.x}-arm64-darwin-bsdlibc-nts.zip (Apple silicon; PIE names
-           the C library of every macOS "bsdlibc"), holding envelock.so at the top level, as on Linux.
+  macOS    php_envelock-{version}_php{8.x}-{arm64|x86_64}-darwin-bsdlibc-{nts|zts}.zip (PIE names the
+           C library of every macOS "bsdlibc"), holding envelock.so at the top level, as on Linux.
+(PIE's own spelling, php/pie src/Platform/PrePackagedBinaryAssetName.php: aarch64 is "arm64".)
+
+prebuilt/loader/ folders: windows-x64, linux-x86_64, linux-aarch64, linux-x86_64-musl,
+linux-aarch64-musl, macos-arm64, macos-x86_64; each holds php-{8.x}-{nts|ts|zts}/.
 
 Every binary must be listed with its hash in prebuilt/SHA256SUMS (the tested build, nothing else).
 Each DLL's compiler tag is read from its PE header (linker 14.2x = vs16, 14.3x/14.4x = vs17, 14.5x = vs18) and must
@@ -66,8 +70,13 @@ def windows_asset(version, minor, ts, compiler):
     return f"php_{EXTENSION}-{version}-{minor}-{ts}-{compiler}-x86_64"
 
 
-def linux_asset(version, minor, ts):
-    return f"php_{EXTENSION}-{version}_php{minor}-x86_64-linux-glibc-{ts}"
+# Linux folder architecture -> (PIE's name for it, ELF e_machine); macOS -> Mach-O CPU type.
+LINUX_ARCHES = {"x86_64": ("x86_64", 62), "aarch64": ("arm64", 183)}
+MACOS_ARCHES = {"arm64": 0x0100000C, "x86_64": 0x01000007}
+
+
+def linux_asset(version, minor, ts, arch="x86_64", libc="glibc"):
+    return f"php_{EXTENSION}-{version}_php{minor}-{arch}-linux-{libc}-{ts}"
 
 
 def pe_compiler(data):
@@ -91,19 +100,28 @@ def pe_compiler(data):
     raise ValueError(f"unexpected linker version {major}.{minor}")
 
 
-def macos_asset(version, minor, ts):
-    return f"php_{EXTENSION}-{version}_php{minor}-arm64-darwin-bsdlibc-{ts}"
+def macos_asset(version, minor, ts, arch="arm64"):
+    return f"php_{EXTENSION}-{version}_php{minor}-{arch}-darwin-bsdlibc-{ts}"
+
+
+def is_elf(data, machine):
+    """A 64-bit ELF object for the given e_machine (62 = x86-64, 183 = AArch64)."""
+    return data[:4] == b"\x7fELF" and data[4] == 2 and struct.unpack_from("<H", data, 18)[0] == machine
 
 
 def is_elf_x86_64(data):
-    return data[:4] == b"\x7fELF" and data[4] == 2 and struct.unpack_from("<H", data, 18)[0] == 62
+    return is_elf(data, 62)
+
+
+def is_macho(data, cputype):
+    """A 64-bit little-endian Mach-O of that CPU type (arm64 0x0100000C, x86_64 0x01000007), a
+    loadable bundle or dylib, which is what phpize builds on macOS."""
+    return len(data) >= 16 and data[:4] == b"\xcf\xfa\xed\xfe" and \
+        struct.unpack_from("<I", data, 4)[0] == cputype and struct.unpack_from("<I", data, 12)[0] in (6, 8)
 
 
 def is_macho_arm64(data):
-    """A 64-bit little-endian Mach-O for arm64 (CPU_TYPE_ARM64 = 0x0100000C), a loadable bundle or
-    dylib, which is what phpize builds on macOS."""
-    return len(data) >= 16 and data[:4] == b"\xcf\xfa\xed\xfe" and \
-        struct.unpack_from("<I", data, 4)[0] == 0x0100000C and struct.unpack_from("<I", data, 12)[0] in (6, 8)
+    return is_macho(data, MACOS_ARCHES["arm64"])
 
 
 def deterministic_zip(path, members):
@@ -139,14 +157,19 @@ def main(argv=None):
         for ts in ("nts", "ts"):
             rel = f"loader/windows-x64/php-{minor}-{ts}/php_{EXTENSION}.dll"
             if (prebuilt / rel).is_file():
-                plan.append(("windows", minor, ts, rel))
-        for ts in ("nts", "zts"):
-            rel = f"loader/linux-x86_64/php-{minor}-{ts}/{EXTENSION}.so"
-            if (prebuilt / rel).is_file():
-                plan.append(("linux", minor, ts, rel))
-        rel = f"loader/macos-arm64/php-{minor}-nts/{EXTENSION}.so"
-        if (prebuilt / rel).is_file():
-            plan.append(("macos", minor, "nts", rel))
+                plan.append(("windows", minor, ts, rel, "x86_64", None))
+        for arch in LINUX_ARCHES:
+            for libc in ("glibc", "musl"):
+                folder = f"linux-{arch}" + ("-musl" if libc == "musl" else "")
+                for ts in ("nts", "zts"):
+                    rel = f"loader/{folder}/php-{minor}-{ts}/{EXTENSION}.so"
+                    if (prebuilt / rel).is_file():
+                        plan.append(("linux", minor, ts, rel, arch, libc))
+        for arch in MACOS_ARCHES:
+            for ts in ("nts", "zts"):
+                rel = f"loader/macos-{arch}/php-{minor}-{ts}/{EXTENSION}.so"
+                if (prebuilt / rel).is_file():
+                    plan.append(("macos", minor, ts, rel, arch, "bsdlibc"))
     if not plan:
         sys.exit(f"no loaders under {prebuilt / 'loader'}")
     if out.exists():
@@ -154,7 +177,7 @@ def main(argv=None):
 
     built = []
     errors = []
-    for system, minor, ts, rel in plan:
+    for system, minor, ts, rel, arch, libc in plan:
         data = (prebuilt / rel).read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         if sums.get(rel) != digest:
@@ -176,24 +199,25 @@ def main(argv=None):
             base = windows_asset(args.version, minor, ts, compiler)
             members = [(base + ".dll", data)] + extras
         elif system == "macos":
-            if not is_macho_arm64(data):
-                errors.append(f"{rel}: not an arm64 Mach-O module")
+            if not is_macho(data, MACOS_ARCHES[arch]):
+                errors.append(f"{rel}: not an {arch} Mach-O module")
                 continue
             problem = build_id_problem(data, expected_build_id(system, minor, ts))
             if problem:
                 errors.append(f"{rel}: {problem}")
                 continue
-            base = macos_asset(args.version, minor, ts)
+            base = macos_asset(args.version, minor, ts, arch)
             members = [(f"{EXTENSION}.so", data)] + extras
         else:
-            if not is_elf_x86_64(data):
-                errors.append(f"{rel}: not an x86-64 ELF object")
+            pie_arch, machine = LINUX_ARCHES[arch]
+            if not is_elf(data, machine):
+                errors.append(f"{rel}: not an {'x86-64' if arch == 'x86_64' else 'AArch64'} ELF object")
                 continue
             problem = build_id_problem(data, expected_build_id(system, minor, ts))
             if problem:
                 errors.append(f"{rel}: {problem}")
                 continue
-            base = linux_asset(args.version, minor, ts)
+            base = linux_asset(args.version, minor, ts, pie_arch, libc)
             members = [(f"{EXTENSION}.so", data)] + extras
         built.append((base + ".zip", members))
     if errors:

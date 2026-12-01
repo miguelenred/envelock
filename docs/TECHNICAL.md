@@ -75,7 +75,7 @@ encoder (encoder/envelock.py)               PHP 8.2-8.6 + GENERIC loader (extens
 
 The typical lifecycle (full detail in [MANUAL.md §6-7](MANUAL.md#6-create-owner-and-recipients)):
 
-1. `init-owner` — create the Ed25519 signing identity (optionally `--with-recovery`).
+1. `init-owner` — create the Ed25519 signing identity, with a recovery key by default (`--no-recovery` omits it).
 2. `init-recipient` — create a recipient's X25519 pair; `export-public` extracts its public key (all
    the owner needs to package).
 3. `new-project` — mint a project UUID.
@@ -182,11 +182,14 @@ the PHP process or dump memory after decryption can reach the code. Encryption c
 
 Per-worker caches (verified signatures, unwrapped packages, derived keys) mean the asymmetric cost
 (Ed25519 + X25519 KEM + AES-GCM) is paid once per worker, not per request. The digest that keys the
-per-worker verified cache is SHA-256 on CPUs with SHA instructions and BLAKE2b otherwise;
-`envelock.cache_digest` (`auto`, `sha256`, `blake2b`) forces one. For packages with the runtime
-manifest (the default) on a single-developer host, `envelock.manifest_fastpath` (on by default) lets
-the package's one signed manifest stand in for every file's first-load signature verify (~5x faster
-first request), and is fail-closed. Security prevails over speed: a resident-worker SAPI is fastest but keeps the
+per-worker verified cache is SHA-256 on CPUs with SHA instructions and BLAKE3 otherwise (the
+official C implementation, vendored in `extension/third_party/blake3/`); `envelock.cache_digest`
+(`auto`, `sha256`, `blake3`, `blake2b`) forces one. For packages with the runtime manifest (the
+default) on a single-developer host, `envelock.manifest_fastpath` (on by default) lets the package's
+one signed manifest stand in for every file's first-load signature verify (~5x faster first
+request), and is fail-closed. The manifest's entries are SHA-256; with a BLAKE3 cache digest the
+loader seeds from `envelock-manifest-blake3.bin` instead, a list of every file's BLAKE3 that the
+manifest itself lists (so its signature covers it), and a file's first load needs one digest, not two. Security prevails over speed: a resident-worker SAPI is fastest but keeps the
 decrypted program resident. Measured figures and trade-offs are in [RENDIMIENTO.md](RENDIMIENTO.md).
 
 ## 9. Where to go next

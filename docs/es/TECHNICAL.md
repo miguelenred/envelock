@@ -82,7 +82,7 @@ encoder (encoder/envelock.py)               PHP 8.2-8.6 + GENERIC loader (extens
 
 El ciclo de vida típico (todo el detalle en [MANUAL.md §6-7](MANUAL.md#6-crear-owner-y-destinatarios)):
 
-1. `init-owner`: crea la identidad de firma Ed25519 (opcionalmente con `--with-recovery`).
+1. `init-owner`: crea la identidad de firma Ed25519, con clave de recuperación por defecto (`--no-recovery` la omite).
 2. `init-recipient`: crea el par X25519 de un destinatario; `export-public` extrae su clave pública
    (todo lo que el owner necesita para empaquetar).
 3. `new-project`: genera un UUID de proyecto.
@@ -199,11 +199,15 @@ procesos, permisos de ficheros); no lo sustituye. El modelo de amenazas completo
 Las cachés por worker (firmas verificadas, paquetes desenvueltos, claves derivadas) hacen que el
 coste asimétrico (Ed25519 + KEM X25519 + AES-GCM) se pague una vez por worker, no por petición. El
 digest que indexa la caché por worker de ficheros verificados es SHA-256 en las CPU con instrucciones
-SHA y BLAKE2b en las demás; `envelock.cache_digest` (`auto`, `sha256`, `blake2b`) fuerza uno. Para
-paquetes con el manifiesto de tiempo de ejecución (el valor por defecto) en un host con un solo
-desarrollador, `envelock.manifest_fastpath` (activado por defecto) permite que el único manifiesto
-firmado del paquete sustituya a la verificación de firma de cada fichero en su primera carga
-(primera petición ~5 veces más rápida), y falla en cerrado. La seguridad prevalece sobre la
+SHA y BLAKE3 en las demás (la implementación oficial en C, incluida en
+`extension/third_party/blake3/`); `envelock.cache_digest` (`auto`, `sha256`, `blake3`, `blake2b`)
+fuerza uno. Para paquetes con el manifiesto de tiempo de ejecución (el valor por defecto) en un host
+con un solo desarrollador, `envelock.manifest_fastpath` (activado por defecto) permite que el único
+manifiesto firmado del paquete sustituya a la verificación de firma de cada fichero en su primera
+carga (primera petición ~5 veces más rápida), y falla en cerrado. Las entradas del manifiesto son
+SHA-256; con un digest de caché BLAKE3, el loader siembra desde `envelock-manifest-blake3.bin`, una
+lista del BLAKE3 de cada fichero que el propio manifiesto lista (así su firma la cubre), y la primera
+carga de un fichero necesita un digest, no dos. La seguridad prevalece sobre la
 velocidad: una SAPI con workers residentes es la más rápida, pero mantiene residente el programa
 descifrado. Las cifras medidas y los compromisos están en [RENDIMIENTO.md](RENDIMIENTO.md).
 

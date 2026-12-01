@@ -195,6 +195,18 @@ FILE *envelock_identity_open(const char *path)
     return file;
 }
 
+/* envelock.identity_follow_symlinks is about POSIX symlinked secrets (Kubernetes, Docker): on Windows
+ * the identity is opened and checked exactly as without it. */
+FILE *envelock_identity_open_resolved(const char *path)
+{
+    return envelock_identity_open(path);
+}
+
+const char *envelock_identity_file_check_resolved(FILE *file)
+{
+    return envelock_identity_file_check(file);
+}
+
 FILE *envelock_plain_open(const char *path)
 {
     wchar_t *wide;
@@ -228,6 +240,7 @@ long long envelock_file_size(FILE *file)
 # include <fcntl.h>
 # include <sys/stat.h>
 # include <unistd.h>
+# include <stdlib.h>   /* realpath(), free(): envelock_identity_open_resolved */
 # ifndef O_CLOEXEC
 #  define O_CLOEXEC 0
 # endif
@@ -263,6 +276,37 @@ FILE *envelock_identity_open(const char *path)
     file = fdopen(fd, "rb");
     if (!file) close(fd);
     return file;
+}
+
+FILE *envelock_identity_open_resolved(const char *path)
+{
+    FILE *file;
+    int fd;
+    char *real;
+    if (!path) return NULL;
+    real = realpath(path, NULL);
+    if (!real) return NULL;
+    /* Resolved: the final component is the file itself, so O_NOFOLLOW still refuses a symlink swapped
+     * in after realpath(); an intermediate folder swapped meanwhile can only lead to a file that must
+     * still pass envelock_identity_file_check_resolved (root-owned, 0400/0600) on this very fd. */
+    fd = open(real, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    free(real);
+    if (fd < 0) return NULL;
+    file = fdopen(fd, "rb");
+    if (!file) close(fd);
+    return file;
+}
+
+const char *envelock_identity_file_check_resolved(FILE *file)
+{
+    struct stat info;
+    const char *reason = envelock_identity_file_check(file);
+    if (reason) return reason;
+    if (fstat(fileno(file), &info) != 0 || info.st_uid != 0) {
+        return "must be owned by root when envelock.identity_follow_symlinks is on (the file the "
+               "symlinks lead to; mode 0600 or 0400, no group/other access)";
+    }
+    return NULL;
 }
 
 /* POSIX has no UNC namespace; a plain open is the same as the identity open (the manifest's

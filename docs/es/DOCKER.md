@@ -43,6 +43,12 @@ para el que se escribió.
 | `ghcr.io/miguelenred/envelock:<version>-php8.5` | 8.5 |
 | `ghcr.io/miguelenred/envelock:<version>-php8.6` | 8.6 |
 
+Cada versión tiene también una imagen **PHP-FPM**, `<version>-php8.x-fpm` (por ejemplo
+`1.3.0-php8.4-fpm`), desde la versión siguiente a la 1.2.0: sobre la imagen oficial
+`php:8.x-fpm-bookworm`, con su propia configuración de pool (el maestro arranca como root y lee la
+identidad una vez, los workers se ejecutan como `www-data` y escuchan en el puerto 9000). La imagen FPM
+oficial de PHP 8.6 es thread-safe, así que `-php8.6-fpm` lleva el loader thread-safe.
+
 `<version>` es la versión de Envelock, por ejemplo `1.2.0`. Cada imagen lleva el último parche de su
 versión de PHP en el momento de publicarse (por ejemplo 8.4.28). Se construyen sobre las imágenes oficiales
 `php:8.x-cli-bookworm`, salvo la 8.6, sobre `php:8.6-nts-bookworm`: desde PHP 8.6 las imágenes oficiales
@@ -134,6 +140,14 @@ fichero `0400`), y apunta PHP a la copia. La carpeta se crea dentro de:
    IPC de este (todos los de un pod de Kubernetes, `--ipc=host` o `--ipc=shareable`) pueden leerla ahí
    si se ejecutan con el mismo usuario.
 
+**Sin la copia, desde tu propia imagen:** `envelock.identity_follow_symlinks = 1` permite que el loader lea
+un secreto de Kubernetes donde está montado (`identity.bin -> ..data/identity.bin`), siempre que el
+fichero al que llevan los enlaces sea **de root** y tenga modo `0400`/`0600`. Encaja con un maestro de
+PHP-FPM que arranca como root y un secreto con `defaultMode: 0400` (los ficheros de los secretos son de
+root). Un pod que ejecuta PHP con un usuario que no es root recibe el secreto legible por el grupo
+(`fsGroup`), y el loader lo rechaza con la directiva o sin ella: sigue usando la copia de arriba, o un
+init container que lo copie con el dueño adecuado.
+
 - `docker exec <container> php …` también la encuentra cuando el contenedor se ejecuta como root (lo
   normal). Con `--user`, define tú `ENVELOCK_IDENTITY_PATH` para esos procesos, o arráncalos a través de
   `envelock-entrypoint`.
@@ -148,10 +162,19 @@ fichero `0400`), y apunta PHP a la copia. La carpeta se crea dentro de:
   `php -d opcache.enable=0 -S …`. Para un servidor web con OPcache, configúralo como en
   [HOSTING.md](HOSTING.md) §3.3.
 
+**Ajustes de PHP en la imagen** (desde la versión siguiente a la 1.2.0), en
+`conf.d/40-envelock-defaults.ini`: `enable_dl = Off` y `ffi.enable = 0` (un paquete `--no-ffi`, que
+`recommend` activa, se niega a cargar mientras `dl()` o FFI puedan leer la memoria, y PHP sin `php.ini`
+deja `enable_dl` activado), y `opcache.enable = 0` con `opcache.enable_cli = 0` (OPcache guardaría
+opcodes descifrados; PHP 8.5 y posteriores lo cargan siempre). Para usar OPcache con el código en claro
+de la misma aplicación, añade un ini posterior con `opcache.enable = 1`, `envelock.allow_opcache = 1` y
+el árbol protegido en `opcache.blacklist_filename` ([HOSTING.md](HOSTING.md)).
+
 ## 6. Tu propia imagen (PHP-FPM, Apache)
 
-La imagen del proyecto es una imagen CLI. Para producción detrás de un servidor web, crea tu propia
-imagen sobre la oficial `php:8.x-fpm` o `php:8.x-apache` y añade allí el loader, con PIE o con el loader
+Para PHP-FPM, el proyecto publica imágenes `-fpm` (§2) desde la versión siguiente a la 1.2.0. Para
+Apache, o para añadir tus propias extensiones, crea tu propia imagen sobre la oficial `php:8.x-fpm` o
+`php:8.x-apache` y añade allí el loader, con PIE o con el loader
 precompilado de la versión: [HOSTING.md](HOSTING.md) §4.2 tiene los dos Dockerfiles (desde PHP 8.6
 las etiquetas oficiales `fpm` y `apache` son thread-safe, así que el loader precompilado no
 thread-safe no encaja en ellas: consulta ese mismo apartado). El fichero de identidad entra igual (un

@@ -2,6 +2,96 @@
 
 [English](../../CHANGELOG.md) · **Español** (traducción; si hay diferencias, prevalece el original en inglés)
 
+## Sin publicar
+
+**Ficheros protegidos más rápidos en CPU sin instrucciones SHA: BLAKE3.** La clave de las cachés de
+verificación es ahora BLAKE3 donde la CPU no tiene instrucciones SHA (`envelock.cache_digest=auto`).
+Esa clave es una huella del fichero entero que se calcula para cada fichero protegido en cada
+petición. `blake3` lo fuerza, y `sha256` y `blake2b` siguen funcionando. Medido en un Core i3-9100, un
+fichero de 20 KB se resume en 8 µs, frente a 25 µs con BLAKE2b (1.2.0) y 41–59 µs con SHA-256. Con
+instrucciones SHA, `auto` sigue usando SHA-256, como antes. El código es la implementación oficial de
+BLAKE3 en C (1.8.8), sin modificar, en `extension/third_party/blake3/`. Se compila sin su ruta AVX-512
+y el módulo no exporta ninguno de sus símbolos. phpinfo() muestra la huella en uso.
+
+**Sin doble huella en la primera petición de un worker.** Con el manifiesto de tiempo de ejecución
+activado (lo que hace pack por defecto), un worker sin instrucciones SHA calculaba dos huellas de cada
+fichero la primera vez que lo cargaba: la de la caché y la SHA-256, que es la que lista el manifiesto
+firmado (la 1.2.0 documentaba ese coste). `pack` escribe ahora `envelock-manifest-blake3.bin`, el
+BLAKE3 de cada fichero empaquetado, antes del manifiesto, que lo lista como un fichero más. El loader
+solo lo usa si sus bytes coinciden con esa entrada firmada, y entonces siembra su camino rápido con la
+huella que ya calcula. Los loaders anteriores solo ven un fichero listado más. Los paquetes hechos con
+la 1.2.0 siguen funcionando, con la doble huella de antes. Borrar el fichero nuevo hace fallar la
+comprobación del manifiesto, igual que con cualquier fichero listado.
+
+**El cifrador necesita el paquete `blake3`** (los bindings oficiales, CC0-1.0 o Apache-2.0) para
+escribir ese índice. `requirements.txt` y `requirements.lock` fijan la 1.0.10, la última versión que
+admite Python 3.10, y el asistente lo incluye. `pack --no-manifest` no lo necesita.
+
+**Opciones nuevas de pack (los valores por defecto no cambian).** `--allow-asset PATRÓN` incluye un
+recurso revisado que su nombre (`.pem`, `.sqlite`, `credentials.json`...) o un contenido con aspecto
+de credencial rechazarían, la forma acotada de `--allow-secret-assets`; el PHP y los ficheros o el
+material de claves de Envelock se rechazan diga lo que diga. `--skip-symlinks` deja fuera los enlaces
+y las uniones con un aviso en vez de negarse a empaquetar.
+
+**Lista de depuradores permitidos, una a una.** `envelock.allow_debugger_modules` (vacía por defecto)
+tolera las extensiones que nombra, p. ej. un APM como `ddtrace`, mientras cualquier otro depurador o
+perfilador sigue haciendo que los ficheros protegidos se rechacen; `envelock.allow_debuggers=1` era
+todo o nada.
+
+**La hora de confianza puede ser obligatoria.** `envelock.trusted_time_required = 1` (desactivada por
+defecto) rechaza los ficheros protegidos con licencia cuando la hora de confianza no se pudo leer al
+arrancar, en vez de funcionar con el reloj local.
+
+**Identidad desde un secreto de Kubernetes donde está montado.** `envelock.identity_follow_symlinks = 1`
+(desactivada por defecto) acepta una ruta de identidad hecha de enlaces simbólicos, si el fichero al
+que lleva es de root y tiene modo 0400/0600; sin ella, una identidad enlazada se sigue rechazando.
+
+**Imágenes de contenedor.** Nuevas imágenes `-php8.x-fpm` (PHP-FPM; la de PHP 8.6 lleva el loader
+thread-safe, porque su imagen FPM oficial es thread-safe). Todas fijan ahora `enable_dl = Off`,
+`ffi.enable = 0` y `opcache.enable = 0`: un paquete hecho con `recommend` (`--no-ffi`) no cargaba en
+ellas, porque PHP sin php.ini deja `enable_dl` activado.
+
+**Bytecode ligado a la versión menor de PHP, si se pide.** `pack --bytecode --bytecode-compat minor`
+liga las imágenes a la versión menor de PHP (8.3) en lugar de a la compilación exacta (8.3.6), así
+que una actualización de parche en el servidor ya no obliga a volver a empaquetar; thread safety,
+depuración, compilador y arquitectura deben seguir coincidiendo. El valor por defecto sigue siendo
+`exact`. Los loaders anteriores rechazan estas imágenes.
+
+**Licencias, formato 2.** `licence issue` admite `--domain` e `--ip` varias veces (el nombre del
+servidor debe ser uno de los dominios y una de sus direcciones una de las IP, IPv6 incluida) y
+`--project` (la licencia solo vincula los ficheros de ese proyecto); `envelock.licence` admite
+varios ficheros. Solo esas licencias usan el nuevo formato 2, que los loaders anteriores
+rechazan; cualquier otra licencia se escribe exactamente igual que antes. El loader comprueba
+ahora los vínculos de máquina, dominio e IP en Windows (MachineGuid y MAC de hardware) y el de
+máquina en macOS (UUID de hardware), que antes rechazaba.
+
+**Ofuscador.** Los predicados de `--obfuscate-flow` son identidades de bits sobre
+`func_num_args()` con constantes aleatorias, distintas en cada función, y quedan en el código
+compilado (los anteriores eran constantes que el compilador eliminaba); las transiciones de
+`--obfuscate-flatten` se calculan con una congruencia propia de cada función, así que ninguna
+rama nombra a su sucesora. Ambos son reproducibles por fichero. Medido en código con muchas
+llamadas: unos 15 ns más por llamada a función, y el bucle de despacho un 20 % más lento.
+
+**Correcciones.**
+- `envelock.allow_bytecode=auto` se leía como booleano, es decir como 0, y rechazaba el bytecode en
+  todos los hosts. Ahora significa el modo automático, como el valor por defecto (vacío): permitido
+  donde el fichero de identidad confía en un solo desarrollador, rechazado donde confía en varios.
+  `0`/`off` lo rechazan en todas partes, con un mensaje que nombra la directiva.
+- La línea de comandos crea ahora por defecto la clave de recuperación del owner, como siempre hizo el
+  asistente. `--no-recovery` la omite, `--with-recovery` se sigue aceptando, y el comando explica
+  cómo llevar la clave a un fichero que se guarde sin conexión (`owner split-recovery`).
+- Las *Opciones recomendadas* del asistente activan el modo bytecode cuando `recommend` lo sugiere y el
+  proyecto ya indica un php de la compilación del servidor, un loader de empaquetado con el emisor y la
+  ruta de despliegue (antes nunca lo hacían; esas tres cosas siguen siendo solo del usuario).
+- Documentación que contradecía al código:
+  - `--sealed` rechaza el PHP plano esté donde esté mientras hay un paquete sellado activo, no solo
+    bajo su carpeta (MANUAL, ASSISTANT, la etiqueta del asistente);
+  - el mensaje de error que citaba el MANUAL no existía;
+  - la hora de confianza funciona también en macOS (HOSTING decía solo Linux);
+  - Linux ARM64 se compila y se prueba en la CI (HOSTING decía que no estaba probado);
+  - `regen-reports` describe la matriz de la CI como PHP 8.2–8.6;
+  - el código del asistente decía Python 3.9+ (hace falta 3.10+).
+
 ## 1.2.0 — 2026-11-30 (PHP 8.6, proyectos y claves en un almacén, ficheros protegidos más rápidos, auditoría interna)
 
 **PHP 8.6.** Soportado, incluido el modo bytecode: una capa nueva `extension/opcache/php86` es el
@@ -1543,7 +1633,7 @@ Una auditoría independiente en tres partes (loader en C, encoder en Python, GUI
 - **El manifiesto de ejecución queda ahora vinculado a la versión cargada (medio, corregido):** `--enforce-manifest` verificaba la firma del manifiesto y que existían todos los ficheros listados, pero no comprobaba que el manifiesto perteneciera a *este* paquete. Se podría haber colado un manifiesto con firma de confianza de otra versión (p. ej. más antigua) que casualmente listara un subconjunto de los ficheros presentes, para ocultar un fichero borrado. El loader rechaza ahora un manifiesto cuyo proyecto o versión difiera del fichero que se está cargando. Test de regresión + comprobado por mutación.
 - **Bucle de vaciado de la GUI a prueba de excepciones (medio, corregido):** si un callback de finalización lanzaba una excepción, el bucle de vaciado de estados podía dejar de reprogramarse y la ventana se quedaba atascada en "trabajando". Ahora cada elemento se despacha en su propio `try/except` y el bucle siempre se reprograma.
 - **`inspect` de un descriptor de owner/desarrollador mal formado (bajo, corregido):** un descriptor al que le falta `signing_public` o lo tiene en formato no hexadecimal da ahora un error limpio en lugar de un `KeyError`/traceback de bajo nivel.
-- **Documentado** que `--sealed` es defensa en profundidad: rechaza `eval()` y el PHP plano bajo la carpeta del paquete, pero un include de PHP plano desde una ruta *fuera* del árbol (una subida, o `data://`/`php://input` cuando `allow_url_include` está activado) no se distingue de un include legítimo de `vendor/` — combínalo con `--no-ffi` y mantén `allow_url_include` desactivado.
+- **Documentado** que `--sealed` es defensa en profundidad: rechaza `eval()` y el PHP plano bajo la carpeta del paquete (desde ENV-2026-28, el PHP plano de cualquier sitio mientras el paquete sellado está activo), pero un include de PHP plano desde una ruta *fuera* del árbol (una subida, o `data://`/`php://input` cuando `allow_url_include` está activado) no se distingue de un include legítimo de `vendor/` — combínalo con `--no-ffi` y mantén `allow_url_include` desactivado.
 - Corregidos los recuentos de tests desactualizados de `VERIFICACION.md` y `BUILDING.md`.
 
 ### Bóveda de literales (1 de noviembre)

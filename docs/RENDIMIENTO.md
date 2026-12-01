@@ -16,7 +16,7 @@ requires). Microseconds per protected file:
 |---|---|---|
 | Plain PHP (unprotected) | ~4 | compile + execute |
 | Protected, **cold** (first request a worker serves) | ~130–180 | Ed25519 signature verify **+** X25519 key agreement **+** AES-GCM decrypt **+** compile |
-| Protected, **warm** (later requests, same worker) | ~10 | AES-GCM decrypt **+** cache digest (SHA-256 or BLAKE2b) **+** compile |
+| Protected, **warm** (later requests, same worker) | ~10 | AES-GCM decrypt **+** cache digest (SHA-256 or BLAKE3) **+** compile |
 | Bytecode mode vs source mode (1.2.0) | faster on warm requests (−17 % on 19 KB files); a slower first request per worker on CPUs without SHA instructions | deserialize instead of compile |
 
 Primitive costs on this hardware: Ed25519 verify ≈ 155 µs, X25519 ≈ 32 µs, AES-256-GCM is hardware
@@ -26,7 +26,7 @@ Two facts decide everything:
 
 1. **The expensive part is asymmetric crypto, and it is paid once per worker, not once per request.**
    The loader keeps two per-worker caches (module globals, destroyed at worker shutdown, never
-   cleared between requests): the cache digest (SHA-256, or BLAKE2b on CPUs without SHA
+   cleared between requests): the cache digest (SHA-256, or BLAKE3 on CPUs without SHA
    instructions; `envelock.cache_digest`, below) of every container whose Ed25519 signature was
    already verified, and the content key of every package (so the X25519 key agreement runs **once per
    package**, not per file). Nothing decrypted is cached — only the verification result and the
@@ -276,12 +276,15 @@ A warm worker no longer verifies a signature, but it still has to recognise the 
 WHOLE container on every request (ciphertext included, since anyone holding the content key could
 forge a ciphertext for a given GCM tag) and looks the digest up in the per-worker cache. That digest
 was the largest per-request cost of a warm file, and it grows with the file: bytecode images, larger
-than their source, paid the most. It is now SHA-256 where the CPU computes it in hardware (SHA
-extensions: every AMD Zen, Intel since Ice Lake and Goldmont, ARMv8) and BLAKE2b elsewhere, about 1.8x
-faster in software (measured with OpenSSL on a Core i3-9100: SHA-256 about 470 MB/s, BLAKE2b about
-820 MB/s). Either is a collision-resistant digest of every byte; signatures and the manifest's digests
-are unchanged. `envelock.cache_digest` (default `auto`; `sha256` or `blake2b` force one) is read at
-startup, and phpinfo() shows the one in use.
+than their source, paid the most. It is SHA-256 where the CPU computes it in hardware (SHA
+extensions: every AMD Zen, Intel since Ice Lake and Goldmont, ARMv8) and, elsewhere, BLAKE3 since the
+version after 1.2.0 (BLAKE2b in 1.2.0). Measured on a Core i3-9100, best of 5 runs: a 20 KB file takes
+8 µs with BLAKE3, 25 µs with BLAKE2b and 41–59 µs with SHA-256 (200 KB: 64, 224 and 414 µs). Each is
+a collision-resistant digest of every byte; signatures and the manifest's digests are unchanged.
+`envelock.cache_digest` (default `auto`; `sha256`, `blake3` or `blake2b` force one) is read at
+startup, and phpinfo() shows the one in use. BLAKE3 is the official C implementation, vendored
+unmodified in `extension/third_party/blake3/` (without its AVX-512 path, which the release toolchain
+cannot build and no machine here can test).
 
 ### 1.1.2 against 1.2.0, measured on the published loaders
 

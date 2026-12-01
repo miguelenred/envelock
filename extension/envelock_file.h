@@ -18,6 +18,14 @@ const char *envelock_identity_file_check(FILE *file);
  * local, ACL-controlled file (anti-SMB-theft). */
 FILE *envelock_identity_open(const char *path);
 
+/* envelock.identity_follow_symlinks: open the file a symlinked path resolves to (a Kubernetes secret
+ * is "name -> ..data/name", ..data a symlink to the current version's folder), with no symlink left
+ * to follow after resolving. Its check additionally requires the file to be owned by root: whoever
+ * can plant a symlink somewhere on the path cannot make a root-owned 0400/0600 file, so following
+ * links gives them nothing. Windows: the same as envelock_identity_open and its check. */
+FILE *envelock_identity_open_resolved(const char *path);
+const char *envelock_identity_file_check_resolved(FILE *file);
+
 /* Opens a non-secret, signature-verified file (e.g. the runtime manifest) for reading. Unlike
  * envelock_identity_open it accepts UNC and extended-length paths on Windows: a protected app may
  * legitimately be hosted on a share, and the manifest's integrity comes from its Ed25519 signature

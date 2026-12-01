@@ -1,5 +1,6 @@
 name: Release build (PIE loaders, tested and attested)
-# Builds the 21 PIE loaders of a release (Linux x86-64, Windows x64, macOS arm64) and the macOS assistant
+# Builds the 55 PIE loaders of a release (Linux glibc x86-64 NTS and ZTS and ARM64 NTS, Linux musl x86-64 and
+# ARM64 NTS, Windows x64, macOS arm64 and x86-64 NTS and ZTS) and the macOS assistant
 # from its source on GitHub's runners, tests each one against its
 # PHP, packs the PIE assets and ATTESTS every binary and every asset: a signed record of the workflow,
 # commit and run that produced the file, checkable by anyone with
@@ -27,10 +28,18 @@ jobs:
             php: '8.2.36'
             sha256: df50a00d2b453096608bf2bd98a9fab9a3df8678a77b93011b65c3cfe9a018fa
             zts: ''
+          - variant: 8.2-zts
+            php: '8.2.36'
+            sha256: df50a00d2b453096608bf2bd98a9fab9a3df8678a77b93011b65c3cfe9a018fa
+            zts: '--enable-zts'
           - variant: 8.3-nts
             php: '8.3.37'
             sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
             zts: ''
+          - variant: 8.3-zts
+            php: '8.3.37'
+            sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
+            zts: '--enable-zts'
           - variant: 8.4-nts
             php: '8.4.28'
             sha256: 0c8ec360e5dd8154f270b2fd50cd44ecc824e6ee39c85f911312b80d4daecd72
@@ -43,11 +52,56 @@ jobs:
             php: '8.5.13'
             sha256: 607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f
             zts: ''
+          - variant: 8.5-zts
+            php: '8.5.13'
+            sha256: 607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f
+            zts: '--enable-zts'
           - variant: 8.6-nts
             php: '8.6.0'
             sha256: 5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
             zts: ''
-    runs-on: ubuntu-24.04
+          - variant: 8.6-zts
+            php: '8.6.0'
+            sha256: 5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
+            zts: '--enable-zts'
+          # Linux ARM64 (AWS Graviton, Ampere, Raspberry Pi 4/5): the same AlmaLinux 8.10 image (its pinned
+          # digest is a multi-architecture index) on GitHub's ARM runner.
+          - variant: 8.2-nts
+            php: '8.2.36'
+            sha256: df50a00d2b453096608bf2bd98a9fab9a3df8678a77b93011b65c3cfe9a018fa
+            zts: ''
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            openssl_target: linux-aarch64
+          - variant: 8.3-nts
+            php: '8.3.37'
+            sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
+            zts: ''
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            openssl_target: linux-aarch64
+          - variant: 8.4-nts
+            php: '8.4.28'
+            sha256: 0c8ec360e5dd8154f270b2fd50cd44ecc824e6ee39c85f911312b80d4daecd72
+            zts: ''
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            openssl_target: linux-aarch64
+          - variant: 8.5-nts
+            php: '8.5.13'
+            sha256: 607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f
+            zts: ''
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            openssl_target: linux-aarch64
+          - variant: 8.6-nts
+            php: '8.6.0'
+            sha256: 5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
+            zts: ''
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            openssl_target: linux-aarch64
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
     container: almalinux:8.10@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
     timeout-minutes: 120
     steps:
@@ -72,7 +126,7 @@ jobs:
           echo "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a  openssl.tar.gz" | sha256sum -c -
           tar -xzf openssl.tar.gz
           cd openssl-3.5.9
-          ./Configure linux-x86_64 no-shared no-module no-engine no-autoload-config no-tests no-docs -fPIC \
+          ./Configure ${{ matrix.openssl_target || 'linux-x86_64' }} no-shared no-module no-engine no-autoload-config no-tests no-docs -fPIC \
             --prefix=/opt/envelock-openssl --openssldir=/etc/envelock-openssl --libdir=lib > /dev/null
           make -j4 build_libs > /dev/null
           make install_dev > /dev/null
@@ -93,7 +147,7 @@ jobs:
         run: >-
           PHP=/opt/php/bin/php PHPIZE=/opt/php/bin/phpize PHP_CONFIG=/opt/php/bin/php-config
           ENVELOCK_OPENSSL_STATIC=/opt/envelock-openssl ENVELOCK_MAX_GLIBC=2.28 ENVELOCK_JOBS=4
-          bash scripts/build-unix.sh "out/linux-x86_64/php-${{ matrix.variant }}/envelock.so"
+          bash scripts/build-unix.sh "out/linux-${{ matrix.arch || 'x86_64' }}/php-${{ matrix.variant }}/envelock.so"
       - name: tests/test_native.py against the built loader (throwaway identity)
         run: |
           python3.12 -m venv /tmp/venv
@@ -103,12 +157,67 @@ jobs:
           /tmp/venv/bin/python encoder/envelock.py init-recipient --no-encrypt --label ci-release --out /tmp/keys/recipient.json
           export PATH="/opt/php/bin:$PATH" PKG_CONFIG_PATH=/opt/envelock-openssl/lib/pkgconfig \
             PKG_CONFIG="pkg-config --static" LDFLAGS="-Wl,--exclude-libs,ALL" ENVELOCK_REQUIRE_NATIVE=1 \
-            ENVELOCK_TEST_EXTENSION="$PWD/out/linux-x86_64/php-${{ matrix.variant }}/envelock.so" \
+            ENVELOCK_TEST_EXTENSION="$PWD/out/linux-${{ matrix.arch || 'x86_64' }}/php-${{ matrix.variant }}/envelock.so" \
             ENVELOCK_TEST_OWNER=/tmp/keys/owner.json ENVELOCK_TEST_RECIPIENT=/tmp/keys/recipient.json
           /tmp/venv/bin/python -m pytest -q -p no:cacheprovider tests/test_native.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: loader-linux-${{ matrix.variant }}
+          name: loader-linux-${{ matrix.arch || 'x86_64' }}-${{ matrix.variant }}
+          path: out/
+          if-no-files-found: error
+
+  linux-musl:
+    # Alpine (musl) loaders, x86-64 and ARM64, NTS. GitHub's JavaScript actions cannot run inside a musl
+    # container, so the build runs in one through `docker run` (scripts/ci-build-musl.sh: OpenSSL 3.5.9
+    # and PHP from their tarballs, SHA-256 checked, OpenSSL linked in, tests/test_native.py), and the
+    # host steps check it out and upload the result.
+    strategy:
+      fail-fast: false
+      matrix:
+        minor: ['8.2', '8.3', '8.4', '8.5', '8.6']
+        arch: [x86_64, aarch64]
+        include:
+          - minor: '8.2'
+            php: '8.2.36'
+            sha256: df50a00d2b453096608bf2bd98a9fab9a3df8678a77b93011b65c3cfe9a018fa
+          - minor: '8.3'
+            php: '8.3.37'
+            sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
+          - minor: '8.4'
+            php: '8.4.28'
+            sha256: 0c8ec360e5dd8154f270b2fd50cd44ecc824e6ee39c85f911312b80d4daecd72
+          - minor: '8.5'
+            php: '8.5.13'
+            sha256: 607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f
+          - minor: '8.6'
+            php: '8.6.0'
+            sha256: 5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
+          - arch: x86_64
+            runner: ubuntu-24.04
+            openssl_target: linux-x86_64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            openssl_target: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and test inside Alpine 3.22
+        env:
+          MINOR: ${{ matrix.minor }}
+          PHP: ${{ matrix.php }}
+          SHA: ${{ matrix.sha256 }}
+          ARCH: ${{ matrix.arch }}
+          OT: ${{ matrix.openssl_target }}
+        run: >-
+          docker run --rm -v "$PWD:/src" -w /src -e MINOR -e PHP -e SHA -e ARCH -e OT
+          alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+          sh scripts/ci-build-musl.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: loader-linux-musl-${{ matrix.arch }}-${{ matrix.minor }}
           path: out/
           if-no-files-found: error
 
@@ -163,28 +272,43 @@ jobs:
           if-no-files-found: error
 
   macos:
-    # Apple silicon loaders, built like the Linux ones: OpenSSL 3.5.9 and PHP from their tarballs
-    # (SHA-256 checked), OpenSSL linked in, then tests/test_native.py against each loader.
+    # macOS loaders, Apple silicon (macos-15) and Intel (macos-15-intel), NTS and ZTS, built like the
+    # Linux ones: OpenSSL 3.5.9 and PHP from their tarballs (SHA-256 checked), OpenSSL linked in, then
+    # tests/test_native.py against each loader. Each include line below adds its fields to every
+    # combination it matches (the PHP version's tarball, the architecture's runner and OpenSSL target).
     strategy:
       fail-fast: false
       matrix:
+        minor: ['8.2', '8.3', '8.4', '8.5', '8.6']
+        arch: [arm64, x86_64]
+        ts: [nts, zts]
         include:
-          - variant: 8.2-nts
+          - minor: '8.2'
             php: '8.2.36'
             sha256: df50a00d2b453096608bf2bd98a9fab9a3df8678a77b93011b65c3cfe9a018fa
-          - variant: 8.3-nts
+          - minor: '8.3'
             php: '8.3.37'
             sha256: 0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb
-          - variant: 8.4-nts
+          - minor: '8.4'
             php: '8.4.28'
             sha256: 0c8ec360e5dd8154f270b2fd50cd44ecc824e6ee39c85f911312b80d4daecd72
-          - variant: 8.5-nts
+          - minor: '8.5'
             php: '8.5.13'
             sha256: 607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f
-          - variant: 8.6-nts
+          - minor: '8.6'
             php: '8.6.0'
             sha256: 5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
-    runs-on: macos-15
+          - arch: arm64
+            runner: macos-15
+            openssl_target: darwin64-arm64-cc
+          - arch: x86_64
+            runner: macos-15-intel
+            openssl_target: darwin64-x86_64-cc
+          - ts: nts
+            zts_flag: ''
+          - ts: zts
+            zts_flag: '--enable-zts'
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
@@ -209,11 +333,11 @@ jobs:
           echo "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a  openssl.tar.gz" | shasum -a 256 -c -
           tar -xzf openssl.tar.gz
           cd openssl-3.5.9
-          ./Configure darwin64-arm64-cc no-shared no-module no-engine no-autoload-config no-tests no-docs -fPIC \
+          ./Configure ${{ matrix.openssl_target }} no-shared no-module no-engine no-autoload-config no-tests no-docs -fPIC \
             --prefix=/opt/envelock-openssl --openssldir=/etc/envelock-openssl --libdir=lib > /dev/null
           make -j4 build_libs > /dev/null
           make install_dev > /dev/null
-      - name: PHP ${{ matrix.php }} from the php.net tarball
+      - name: PHP ${{ matrix.php }} ${{ matrix.ts }} from the php.net tarball
         working-directory: ${{ runner.temp }}
         run: |
           curl -fsSL -o php.tar.xz "https://www.php.net/distributions/php-${{ matrix.php }}.tar.xz"
@@ -223,7 +347,7 @@ jobs:
           PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig" ./configure --prefix=/opt/php \
             --disable-all --enable-cli --disable-cgi --enable-fpm --disable-phpdbg --enable-opcache \
             --disable-opcache-jit --enable-tokenizer --enable-ctype --enable-posix --enable-pcntl \
-            --enable-filter --with-openssl > /dev/null
+            --enable-filter --with-openssl ${{ matrix.zts_flag }} > /dev/null
           make -j4 > /dev/null
           make install > /dev/null
           /opt/php/bin/php -v
@@ -231,7 +355,7 @@ jobs:
         run: >-
           PHP=/opt/php/bin/php PHPIZE=/opt/php/bin/phpize PHP_CONFIG=/opt/php/bin/php-config
           ENVELOCK_OPENSSL_STATIC=/opt/envelock-openssl ENVELOCK_JOBS=4
-          bash scripts/build-unix.sh "out/macos-arm64/php-${{ matrix.variant }}/envelock.so"
+          bash scripts/build-unix.sh "out/macos-${{ matrix.arch }}/php-${{ matrix.minor }}-${{ matrix.ts }}/envelock.so"
       - name: tests/test_native.py against the built loader (throwaway identity)
         run: |
           python -m venv "$RUNNER_TEMP/venv"
@@ -240,12 +364,12 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" encoder/envelock.py init-owner --no-encrypt --out "$RUNNER_TEMP/keys/owner.json"
           "$RUNNER_TEMP/venv/bin/python" encoder/envelock.py init-recipient --no-encrypt --label ci-release --out "$RUNNER_TEMP/keys/recipient.json"
           export PATH="/opt/php/bin:$PATH" ENVELOCK_REQUIRE_NATIVE=1 \
-            ENVELOCK_TEST_EXTENSION="$PWD/out/macos-arm64/php-${{ matrix.variant }}/envelock.so" \
+            ENVELOCK_TEST_EXTENSION="$PWD/out/macos-${{ matrix.arch }}/php-${{ matrix.minor }}-${{ matrix.ts }}/envelock.so" \
             ENVELOCK_TEST_OWNER="$RUNNER_TEMP/keys/owner.json" ENVELOCK_TEST_RECIPIENT="$RUNNER_TEMP/keys/recipient.json"
           "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests/test_native.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: loader-macos-${{ matrix.variant }}
+          name: loader-macos-${{ matrix.arch }}-${{ matrix.minor }}-${{ matrix.ts }}
           path: out/
           if-no-files-found: error
 
@@ -281,7 +405,7 @@ jobs:
           if-no-files-found: error
 
   package:
-    needs: [linux, windows, macos, assistant-macos]
+    needs: [linux, linux-musl, windows, macos, assistant-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -317,7 +441,7 @@ jobs:
           cd stage/prebuilt
           find loader -type f | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
-          [ "$(wc -l < SHA256SUMS)" -eq 21 ] || { echo "expected 21 loaders (6 Linux, 10 Windows, 5 macOS)"; exit 1; }
+          [ "$(wc -l < SHA256SUMS)" -eq 55 ] || { echo "expected 55 loaders (15 Linux glibc, 10 Linux musl, 10 Windows, 20 macOS)"; exit 1; }
           while read -r _ file; do
             grep -aqF "$version / offline" "$file" || { echo "$file does not carry version $version"; exit 1; }
           done < SHA256SUMS

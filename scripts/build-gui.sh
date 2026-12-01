@@ -2,8 +2,8 @@
 # Build the Envelock assistant into one self-contained window executable for the CURRENT OS.
 # PyInstaller does not cross-compile: run this on Linux for the Linux build and on macOS for the
 # macOS build. The Windows .exe is built on Windows, or here under Wine with a Windows Python
-# (see docs/BUILDING.md). cryptography comes from prebuilt/python-wheels (offline) when this
-# system has a folder there, otherwise from PyPI checked against requirements.lock; PyInstaller
+# (see docs/BUILDING.md). cryptography and blake3 come from prebuilt/python-wheels (offline) when
+# this system has a folder there, otherwise from PyPI checked against requirements.lock; PyInstaller
 # (a build tool, not shipped in the repo) is pinned.
 #
 # Usage: bash scripts/build-gui.sh [python]
@@ -40,7 +40,8 @@ for wheel in (root / "prebuilt/python-wheels" / folder).iterdir():
     if sums.get(f"python-wheels/{folder}/{wheel.name}") != hashlib.sha256(wheel.read_bytes()).hexdigest():
         sys.exit(f"{wheel}: not listed in prebuilt/SHA256SUMS or hash differs; refusing to install")
 PY
-  "$py" -m pip install --quiet --no-index --find-links "$root/prebuilt/python-wheels/$wheels" cryptography==50.0.2
+  "$py" -m pip install --quiet --no-index --find-links "$root/prebuilt/python-wheels/$wheels" \
+    cryptography==50.0.2 blake3==1.0.10
 else
   "$py" -m pip install --quiet --require-hashes -r "$root/requirements.lock"
 fi

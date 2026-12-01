@@ -47,6 +47,19 @@ def test_private_keys_encrypted_by_default(cli, tmp_path, argv):
     assert a.read_config(out, kind, cli.password)["kind"] == kind
 
 
+@pytest.mark.parametrize("argv", [["init-owner"], ["keygen", "owner"]])
+def test_owner_has_a_recovery_key_by_default(cli, tmp_path, argv):
+    """Like the assistant, the command line now creates the recovery key unless told not to, and
+    says how to keep it offline. --with-recovery (the old opt-in) is still accepted."""
+    for extra, expected in (((), True), (("--with-recovery",), True), (("--no-recovery",), False)):
+        out = tmp_path / f"owner{len(extra)}{expected}.json"
+        result = cli(*argv, "--out", out, *extra)
+        assert result.returncode == 0, result.stderr
+        owner = a.read_config(out, "envelock-owner", cli.password)
+        assert ("recovery_private" in owner) is expected, (extra, sorted(owner))
+        assert ("split-recovery" in result.stderr) is expected, result.stderr
+
+
 def test_no_encrypt_is_explicit_and_warns(cli, tmp_path):
     out = tmp_path / "plain.json"
     result = cli("keygen", "owner", "--out", out, "--no-encrypt", use_password=False)

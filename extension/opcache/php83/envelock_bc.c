@@ -43,13 +43,14 @@
  * wild read/write (SIGSEGV/SIGBUS/SIGFPE/SIGILL on POSIX, the matching structured exceptions on
  * Windows) into a clean rejection (return NULL), which the loader reports as "the image does not match
  * this PHP build". The bytecode layer is NTS-only (ENV-2026-03), so a process-global signal handler
- * here is safe: no other thread shares it. */
+ * here is safe: no other thread shares it. Under ZTS the guard is per thread (below). */
 #ifdef PHP_WIN32
 # include <malloc.h>                     /* _resetstkoflw */
 #else
 # include <signal.h>
 # include <setjmp.h>
 # define ENVELOCK_BC_ALTSTACK_SIZE (64 * 1024)
+# ifndef ZTS
 static sigjmp_buf envelock_bc_fault_jmp;
 static volatile sig_atomic_t envelock_bc_fault_armed;
 /* An alternate signal stack, so the handler still runs when the fault IS a main-stack overflow
@@ -66,10 +67,118 @@ static void envelock_bc_fault_handler(int sig)
     signal(sig, SIG_DFL);
     raise(sig);
 }
+# else
+/* ZTS (ENV-2026-03 lifted): a signal disposition is per PROCESS, so installing and restoring the
+ * handlers around each image, as the NTS build does, would race between threads (one thread's
+ * restore removes another's guard mid-load). Here they are installed ONCE, on the first load, and
+ * stay; each thread has its own guard -- armed flag, jump buffer and alternate stack -- reached
+ * through one initial-exec TLS pointer (a plain load, async-signal-safe, unlike a dynamic TLS
+ * access). A fault in a thread that is not inside a load goes to the handler that was there before
+ * Envelock's, as if Envelock had not been installed. MSHUTDOWN puts those handlers back. */
+#  include <pthread.h>
+#  include <stdlib.h>
+typedef struct _envelock_bc_guard {
+    sigjmp_buf jmp;
+    volatile sig_atomic_t armed;
+    char altstack[ENVELOCK_BC_ALTSTACK_SIZE];
+} envelock_bc_guard_t;
+static TSRM_TLS envelock_bc_guard_t *envelock_bc_guard TSRM_TLS_MODEL_ATTR;
+static const int envelock_bc_signals[4] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL};
+static struct sigaction envelock_bc_previous[4];
+static pthread_once_t envelock_bc_signals_once = PTHREAD_ONCE_INIT;
+static int envelock_bc_signals_installed = 0;
+static pthread_key_t envelock_bc_guard_key;
+
+static void envelock_bc_fault_handler(int sig, siginfo_t *info, void *context)
+{
+    envelock_bc_guard_t *guard = envelock_bc_guard;
+    int i;
+    if (guard != NULL && guard->armed) {
+        guard->armed = 0;
+        siglongjmp(guard->jmp, 1);
+    }
+    for (i = 0; i < 4 && envelock_bc_signals[i] != sig; i++) {
+    }
+    if (i < 4) {
+        const struct sigaction *previous = &envelock_bc_previous[i];
+        if ((previous->sa_flags & SA_SIGINFO) && previous->sa_sigaction != NULL) {
+            previous->sa_sigaction(sig, info, context);
+            return;
+        }
+        if (!(previous->sa_flags & SA_SIGINFO) && previous->sa_handler == SIG_IGN) {
+            return;
+        }
+        if (!(previous->sa_flags & SA_SIGINFO) && previous->sa_handler != SIG_DFL) {
+            previous->sa_handler(sig);
+            return;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void envelock_bc_guard_free(void *guard)
+{
+    free(guard);
+}
+
+static void envelock_bc_install_signals(void)
+{
+    struct sigaction sa;
+    int i;
+    if (pthread_key_create(&envelock_bc_guard_key, envelock_bc_guard_free) != 0) {
+        return;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = envelock_bc_fault_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+    for (i = 0; i < 4; i++) {
+        sigaction(envelock_bc_signals[i], &sa, &envelock_bc_previous[i]);
+    }
+    envelock_bc_signals_installed = 1;
+}
+
+/* This thread's guard, created (and the process handlers installed) on its first load. NULL only if
+ * the handlers could not be installed or the memory not allocated: the load is then refused. */
+static envelock_bc_guard_t *envelock_bc_thread_guard(void)
+{
+    if (envelock_bc_guard == NULL) {
+        envelock_bc_guard_t *guard;
+        pthread_once(&envelock_bc_signals_once, envelock_bc_install_signals);
+        if (!envelock_bc_signals_installed) {
+            return NULL;
+        }
+        guard = calloc(1, sizeof(*guard));
+        if (guard == NULL) {
+            return NULL;
+        }
+        pthread_setspecific(envelock_bc_guard_key, guard);   /* freed when the thread ends */
+        envelock_bc_guard = guard;
+    }
+    return envelock_bc_guard;
+}
+
+static void envelock_bc_uninstall_signals(void)
+{
+    int i;
+    if (!envelock_bc_signals_installed) {
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        sigaction(envelock_bc_signals[i], &envelock_bc_previous[i], NULL);
+    }
+    /* No destructor may run into this module once it is unloaded; each live thread's guard is left
+     * to the process exit (64 KB each). */
+    pthread_key_delete(envelock_bc_guard_key);
+    envelock_bc_signals_installed = 0;
+}
+# endif
 #endif
 
 #include "zend_compile.h"
 #include "zend_stream.h"
+#include "SAPI.h"            /* sapi_module: the ZTS emitter runs only in the CLI */
 #include "zend_system_id.h"
 #include "zend_extensions.h"
 #include "zend_observer.h"
@@ -105,6 +214,7 @@ extern unsigned int zend_adler32(unsigned int checksum, unsigned char *buf, uint
 #define ENVELOCK_BC_OFF_MAGIC          4
 #define ENVELOCK_BC_OFF_SYSTEM_ID      12
 #define ENVELOCK_BC_SYSTEM_ID_SIZE     32
+#define ENVELOCK_BC_OFF_COMPAT         44   /* 0 exact build, 1 minor version; 45..47 zero */
 #define ENVELOCK_BC_OFF_MEM_SIZE       48
 #define ENVELOCK_BC_OFF_STR_SIZE       56
 #define ENVELOCK_BC_OFF_SCRIPT_OFFSET  64
@@ -144,18 +254,25 @@ extern unsigned int zend_adler32(unsigned int checksum, unsigned char *buf, uint
 #define ENVELOCK_BC_STAGE_DESERIALIZE 0
 #define ENVELOCK_BC_STAGE_INSTALL     1
 
-void envelock_bc_startup(void)
+/* Pinned configuration: the persistence code sees "no SHM, no second-level file cache,
+ * keep comments, always checksum". These are not INI entries on purpose — an Envelock image
+ * must deserialize identically whatever the host has configured for OPcache. Set at MINIT and again
+ * by every load and emit: under ZTS the shim globals are per thread, and a thread other than the
+ * one that ran MINIT starts with them zeroed. */
+static void envelock_bc_pin_directives(void)
 {
-    memset(&envelock_ag, 0, sizeof(envelock_ag));
-    memset(&envelock_sag, 0, sizeof(envelock_sag));
-    /* Pinned configuration: the persistence code sees "no SHM, no second-level file cache,
-     * keep comments, always checksum". These are not INI entries on purpose — an Envelock image
-     * must deserialize identically whatever the host has configured for OPcache. */
     ZCG(accel_directives).save_comments = 1;
     ZCG(accel_directives).file_cache = NULL;
     ZCG(accel_directives).file_cache_consistency_checks = 1;
     ZCG(accel_directives).validate_timestamps = 0;
     ZCG(accel_directives).ignore_dups = 0;
+}
+
+void envelock_bc_startup(void)
+{
+    memset(&envelock_ag, 0, sizeof(envelock_ag));
+    memset(&envelock_sag, 0, sizeof(envelock_sag));
+    envelock_bc_pin_directives();
     /* The translation table is NOT created here: a non-persistent zend_hash_init() allocates it on
      * the current request heap, and MINIT/MSHUTDOWN run outside any request. Upstream OPcache brackets each
      * persist with init/destroy for exactly this reason, and envelock_bc_emit_file does the same.
@@ -165,6 +282,9 @@ void envelock_bc_startup(void)
 void envelock_bc_shutdown(void)
 {
     envelock_arena_destroy();
+#if defined(ZTS) && !defined(PHP_WIN32)
+    envelock_bc_uninstall_signals();
+#endif
 }
 
 /* ------------------------------------------------------------------ engine state (BC-1)
@@ -238,15 +358,26 @@ static void envelock_bc_restore_state(const envelock_bc_engine_state *state)
  * development (-dev) engine also gets its zend_system_id, which carries its build date. */
 #define ENVELOCK_BC_IDENTITY_TAG "envelock-bytecode-identity/1"
 
-static char envelock_bc_identity_hex[ENVELOCK_BC_SYSTEM_ID_SIZE];
-static bool envelock_bc_identity_ready;
+/* Per thread under ZTS (each computes the same value; a shared lazy flag could be seen set before
+ * the bytes it guards). [0] exact build, [1] the same with the version cut to MAJOR.MINOR. */
+ZEND_TLS char envelock_bc_identity_hex[2][ENVELOCK_BC_SYSTEM_ID_SIZE];
+ZEND_TLS bool envelock_bc_identity_ready[2];
 
-static const char *envelock_bc_identity(void)
+/* The identity an image is bound to. minor = 0: the exact PHP build (the default). minor = 1
+ * (pack --bytecode-compat minor): every fact of the exact identity -- Zend extension build id, data
+ * layout, VM kind and opcode range, op_array extension slots -- but the PHP version cut to MAJOR.MINOR,
+ * under a tag of its own, so an image packed with 8.3.6 also loads on 8.3.36. Between patch releases
+ * of one minor the opcodes and the structures an image holds are the same (8.3.6 -> 8.3.36: identical
+ * zend_vm_opcodes.h, zend_compile.h, zend_ast.h); the deserializer validates the image whatever its
+ * mode. A -dev engine keeps its build date in both. */
+static const char *envelock_bc_identity_for(int minor)
 {
-    if (!envelock_bc_identity_ready) {
+    minor = minor ? 1 : 0;
+    if (!envelock_bc_identity_ready[minor]) {
         static const char hex[] = "0123456789abcdef";
         PHP_MD5_CTX context;
         unsigned char digest[16];
+        char cut[32];
         const char *version = PHP_VERSION;
         zval *runtime = zend_get_constant_str("PHP_VERSION", sizeof("PHP_VERSION") - 1);
         uint32_t facts[] = {
@@ -264,8 +395,25 @@ static const char *envelock_bc_identity(void)
         if (runtime != NULL && Z_TYPE_P(runtime) == IS_STRING) {
             version = Z_STRVAL_P(runtime);
         }
+        if (minor) {
+            /* "8.3.36" -> "8.3": up to the second dot (a version without one stays whole). */
+            const char *dot = strchr(version, '.');
+            size_t keep = strlen(version);
+            if (dot != NULL && (dot = strchr(dot + 1, '.')) != NULL) {
+                keep = (size_t) (dot - version);
+            }
+            if (keep >= sizeof(cut)) {
+                keep = sizeof(cut) - 1;
+            }
+            memcpy(cut, version, keep);
+            cut[keep] = '\0';
+            version = cut;
+        }
         PHP_MD5Init(&context);
         PHP_MD5Update(&context, ENVELOCK_BC_IDENTITY_TAG, sizeof(ENVELOCK_BC_IDENTITY_TAG));
+        if (minor) {
+            PHP_MD5Update(&context, "/minor", sizeof("/minor"));
+        }
         PHP_MD5Update(&context, version, strlen(version) + 1);
         PHP_MD5Update(&context, ZEND_EXTENSION_BUILD_ID, sizeof(ZEND_EXTENSION_BUILD_ID));
         PHP_MD5Update(&context, facts, sizeof(facts));
@@ -274,12 +422,25 @@ static const char *envelock_bc_identity(void)
         }
         PHP_MD5Final(digest, &context);
         for (i = 0; i < sizeof(digest); i++) {
-            envelock_bc_identity_hex[2 * i] = hex[digest[i] >> 4];
-            envelock_bc_identity_hex[2 * i + 1] = hex[digest[i] & 0x0f];
+            envelock_bc_identity_hex[minor][2 * i] = hex[digest[i] >> 4];
+            envelock_bc_identity_hex[minor][2 * i + 1] = hex[digest[i] & 0x0f];
         }
-        envelock_bc_identity_ready = true;
+        envelock_bc_identity_ready[minor] = true;
     }
-    return envelock_bc_identity_hex;
+    return envelock_bc_identity_hex[minor];
+}
+
+static const char *envelock_bc_identity(void)
+{
+    return envelock_bc_identity_for(0);
+}
+
+/* What the next emits are bound to (envelock_bc_emit_set_compat); per thread, like the rest. */
+ZEND_TLS int envelock_bc_emit_minor = 0;
+
+void envelock_bc_emit_set_compat(int minor)
+{
+    envelock_bc_emit_minor = minor ? 1 : 0;
 }
 
 /* For the test-only diagnostics in envelock_bcpoc.c. */
@@ -314,10 +475,13 @@ size_t envelock_bc_serialize(envelock_persistent_script *script, unsigned char *
 
     memcpy(image, ENVELOCK_BC_TAG, ENVELOCK_BC_TAG_SIZE);
     memcpy(image + ENVELOCK_BC_OFF_MAGIC, info.magic, 8);
-    /* The Envelock identity, not the SAPI-dependent zend_system_id the copy filled in (BC-16). */
-    memcpy(image + ENVELOCK_BC_OFF_SYSTEM_ID, envelock_bc_identity(), ENVELOCK_BC_SYSTEM_ID_SIZE);
+    /* The Envelock identity, not the SAPI-dependent zend_system_id the copy filled in (BC-16), and
+     * the byte after it saying which one: 0 exact build, 1 minor version (--bytecode-compat minor). */
+    memcpy(image + ENVELOCK_BC_OFF_SYSTEM_ID, envelock_bc_identity_for(envelock_bc_emit_minor),
+           ENVELOCK_BC_SYSTEM_ID_SIZE);
     memset(image + ENVELOCK_BC_OFF_SYSTEM_ID + ENVELOCK_BC_SYSTEM_ID_SIZE, 0,
            ENVELOCK_BC_OFF_MEM_SIZE - ENVELOCK_BC_OFF_SYSTEM_ID - ENVELOCK_BC_SYSTEM_ID_SIZE);
+    image[ENVELOCK_BC_OFF_COMPAT] = (unsigned char) envelock_bc_emit_minor;
     ENVELOCK_BC_PUT64(image + ENVELOCK_BC_OFF_MEM_SIZE, (uint64_t) info.mem_size);
     ENVELOCK_BC_PUT64(image + ENVELOCK_BC_OFF_STR_SIZE, (uint64_t) info.str_size);
     ENVELOCK_BC_PUT64(image + ENVELOCK_BC_OFF_SCRIPT_OFFSET, (uint64_t) info.script_offset);
@@ -358,8 +522,16 @@ envelock_persistent_script *envelock_bc_unserialize(unsigned char *image, size_t
         return NULL;
     }
     /* Version binding, before anything is dereferenced: a bytecode image is only valid for the
-     * exact PHP build (and data layout) that produced it, whatever the SAPI (see the identity). */
-    if (memcmp(image + ENVELOCK_BC_OFF_SYSTEM_ID, envelock_bc_identity(), ENVELOCK_BC_SYSTEM_ID_SIZE) != 0) {
+     * exact PHP build (and data layout) that produced it, whatever the SAPI (see the identity) -- or,
+     * when its compat byte says so, for any build of that PHP minor with the same build id and
+     * layout. Any other byte in the reserved word refuses the image (an older loader, which knows
+     * neither, refuses a minor image too: its identity differs). */
+    if (image[ENVELOCK_BC_OFF_COMPAT] > 1 || image[ENVELOCK_BC_OFF_COMPAT + 1] != 0 ||
+        image[ENVELOCK_BC_OFF_COMPAT + 2] != 0 || image[ENVELOCK_BC_OFF_COMPAT + 3] != 0) {
+        return NULL;
+    }
+    if (memcmp(image + ENVELOCK_BC_OFF_SYSTEM_ID, envelock_bc_identity_for(image[ENVELOCK_BC_OFF_COMPAT]),
+               ENVELOCK_BC_SYSTEM_ID_SIZE) != 0) {
         return NULL;
     }
     mem_size = ENVELOCK_BC_GET64(image + ENVELOCK_BC_OFF_MEM_SIZE);
@@ -548,14 +720,15 @@ bool envelock_bc_test_legacy_call_ops = false;
 # define ENVELOCK_ZERO_PREV_CC
 # define ENVELOCK_ZERO_MM_CC ZEND_FILE_LINE_CC ZEND_FILE_LINE_EMPTY_CC
 #endif
-static zend_mm_heap *envelock_zero_heap = NULL;
-static bool envelock_zero_wrapping = false;   /* the heap already had custom handlers (USE_ZEND_ALLOC=0) */
-static void *(*envelock_zero_prev_malloc)(size_t ENVELOCK_ZERO_DC);
-static void (*envelock_zero_prev_free)(void * ENVELOCK_ZERO_DC);
-static void *(*envelock_zero_prev_realloc)(void *, size_t ENVELOCK_ZERO_DC);
+/* Pack side only (the emitter, never built under ZTS); thread-local all the same. */
+ZEND_TLS zend_mm_heap *envelock_zero_heap = NULL;
+ZEND_TLS bool envelock_zero_wrapping = false;   /* the heap already had custom handlers (USE_ZEND_ALLOC=0) */
+ZEND_TLS void *(*envelock_zero_prev_malloc)(size_t ENVELOCK_ZERO_DC);
+ZEND_TLS void (*envelock_zero_prev_free)(void * ENVELOCK_ZERO_DC);
+ZEND_TLS void *(*envelock_zero_prev_realloc)(void *, size_t ENVELOCK_ZERO_DC);
 #if PHP_VERSION_ID >= 80400
-static size_t (*envelock_zero_prev_gc)(void);
-static void (*envelock_zero_prev_shutdown)(bool, bool);
+ZEND_TLS size_t (*envelock_zero_prev_gc)(void);
+ZEND_TLS void (*envelock_zero_prev_shutdown)(bool, bool);
 #endif
 
 /* The size of every block handed out in the window, so that growing one with erealloc can zero the new
@@ -565,9 +738,9 @@ static void (*envelock_zero_prev_shutdown)(bool, bool);
  * window is unknown and its tail is left as it is. Plain malloc: this table must not go through the
  * handlers it serves. Freed at the end of the window. */
 typedef struct _envelock_zero_slot { void *ptr; size_t size; } envelock_zero_slot;
-static envelock_zero_slot *envelock_zero_slots = NULL;
-static size_t envelock_zero_capacity = 0;   /* a power of two, or 0 when not tracking */
-static size_t envelock_zero_used = 0;
+ZEND_TLS envelock_zero_slot *envelock_zero_slots = NULL;
+ZEND_TLS size_t envelock_zero_capacity = 0;   /* a power of two, or 0 when not tracking */
+ZEND_TLS size_t envelock_zero_used = 0;
 
 static size_t envelock_zero_hash(const void *ptr)
 {
@@ -754,6 +927,16 @@ int envelock_bc_emit_file(zend_file_handle *file_handle, unsigned char **image_o
     *image_out = NULL;
     *image_length = 0;
 
+#ifdef ZTS
+    /* While it compiles, the emitter swaps zend_execute_ex and zend_execute_internal, which are
+     * process-wide: every thread of a threaded server runs through them. So under ZTS it runs only in
+     * the command-line PHP, whose one thread is the only one (what pack runs). A thread-safe build
+     * still needs it: a ZTS loader accepts only images compiled by a ZTS PHP of the same build. */
+    if (sapi_module.name == NULL || strcmp(sapi_module.name, "cli") != 0) {
+        *error = "the bytecode emitter of a thread-safe PHP runs only in its command-line PHP";
+        return FAILURE;
+    }
+#endif
     if (file_handle->type == ZEND_HANDLE_FILENAME &&
         zend_stream_open_function(file_handle) != SUCCESS) {
         *error = "cannot open the file";
@@ -1147,6 +1330,7 @@ zend_op_array *envelock_bc_load_image_ex(unsigned char *image, size_t length, si
         return NULL;
     }
     envelock_bc_save_state(&state);
+    envelock_bc_pin_directives();
 #ifdef PHP_WIN32
     {
         volatile unsigned long code = 0;
@@ -1163,6 +1347,47 @@ zend_op_array *envelock_bc_load_image_ex(unsigned char *image, size_t length, si
         }
     }
 #else
+# ifdef ZTS
+    {
+        /* As below, with this thread's own guard; the handlers themselves are installed once for the
+         * process (envelock_bc_thread_guard). Only the alternate stack, which is per thread, is set
+         * and restored around the outermost load. */
+        envelock_bc_guard_t *guard = envelock_bc_thread_guard();
+        if (guard == NULL) {
+            envelock_bc_restore_state(&state);
+            return NULL;
+        }
+        {
+            int nested = guard->armed;
+            sigjmp_buf outer_jmp;
+            stack_t ss, old_ss;
+
+            memset(&old_ss, 0, sizeof(old_ss));
+            if (nested) {
+                memcpy(&outer_jmp, &guard->jmp, sizeof(sigjmp_buf));
+            } else {
+                ss.ss_sp = guard->altstack;
+                ss.ss_size = sizeof(guard->altstack);
+                ss.ss_flags = 0;
+                sigaltstack(&ss, &old_ss);
+            }
+            if (sigsetjmp(guard->jmp, 1) == 0) {
+                guard->armed = 1;
+                result = envelock_bc_guarded(image, length, &stage, &bailed);
+            } else {
+                result = NULL;          /* a wild read/write (or stack overflow) faulted: reject */
+                faulted = 1;
+            }
+            if (nested) {
+                memcpy(&guard->jmp, &outer_jmp, sizeof(sigjmp_buf));
+                guard->armed = 1;
+            } else {
+                guard->armed = 0;
+                sigaltstack(&old_ss, NULL);
+            }
+        }
+    }
+# else
     {
         /* A load can nest (an autoloader run by the install step includes another bytecode file):
          * the inner one keeps the outer's handlers and alternate stack and swaps in its own jump
@@ -1211,6 +1436,7 @@ zend_op_array *envelock_bc_load_image_ex(unsigned char *image, size_t length, si
             sigaltstack(&old_ss, NULL);
         }
     }
+# endif
 #endif
     if (bailed) {
         /* The guard is down and EG(bailout) is the caller's again (zend_end_try restored it). */

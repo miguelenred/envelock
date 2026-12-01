@@ -20,8 +20,10 @@ HARDEN = "envelock_bc_harden.h"
 
 # The shared header: every helper a layer calls must exist there.
 HEADER_REQUIRED = [
-    "static const char *envelock_fc_base;",
-    "static size_t envelock_fc_size;",
+    # Per thread under ZTS (ZEND_TLS is `static` in a non-thread-safe build): the bounds every
+    # deserializer check reads must never be another thread's (2026-12-01).
+    "ZEND_TLS const char *envelock_fc_base;",
+    "ZEND_TLS size_t envelock_fc_size;",
     "#define ENVELOCK_BOUND_COUNT(p, count)",
     "#define ENVELOCK_FC_EXTENT(p, bytes)",
     # Fuzzing, Nov 2026 (UBSan): offsets must be aligned, an initialized table must have data, and a
@@ -254,7 +256,12 @@ BC_REQUIRED = [
     ("static void envelock_bc_compile_execute_ex(zend_execute_data *execute_data)", 1),   # C-05
     ("zend_execute_ex = envelock_bc_compile_execute_ex;", 1),        # C-05: no DO_UCALL in the image
     ("zend_execute_ex = orig_execute_ex;", 1),
-    ("envelock_bc_identity()", 3),
+    ("envelock_bc_identity()", 1),                                   # the identity copy (BC-16)
+    # --bytecode-compat (2026-12-01): the emitter writes the identity of its mode, the reader compares
+    # with the identity of the mode the image declares and refuses any other mode or reserved byte.
+    ("envelock_bc_identity_for(envelock_bc_emit_minor)", 1),
+    ("envelock_bc_identity_for(image[ENVELOCK_BC_OFF_COMPAT])", 1),
+    ("image[ENVELOCK_BC_OFF_COMPAT] > 1 || image[ENVELOCK_BC_OFF_COMPAT + 1] != 0", 1),
     ("mem_size > UINT32_MAX", 1),                                    # BC-18
     ("(uint64_t) script->size > UINT32_MAX", 1),
     ("script_offset > mem_size - sizeof(envelock_persistent_script)", 1),   # BC-15

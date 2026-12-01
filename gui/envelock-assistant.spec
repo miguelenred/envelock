@@ -17,24 +17,28 @@ root = os.path.abspath(os.getcwd())
 # imports of those three files.
 hidden = [
     "argparse", "base64", "calendar", "contextlib", "ctypes", "ctypes.util", "ctypes.wintypes", "fnmatch",
-    "getpass", "glob", "hashlib", "hmac", "http.server", "importlib.util", "io", "json", "os", "re", "secrets", "shlex",
+    "getpass", "glob", "hashlib", "hmac", "http.server", "importlib.util", "io", "ipaddress", "json", "os", "re", "secrets", "shlex",
     "shutil", "signal", "socket", "sqlite3", "ssl", "stat", "struct", "subprocess", "tempfile", "threading", "time",
     "types", "unicodedata", "urllib.parse", "urllib.request", "uuid", "zipfile",
 ]
 crypto_datas, crypto_binaries, crypto_hidden = collect_all("cryptography")
+# The encoder's other third-party package: pack writes the runtime manifest's fast index with BLAKE3
+# (encoder.blake3_hasher). Imported inside a function of a file that travels as data, so PyInstaller
+# would not find it on its own; collected whole, like cryptography (it is a compiled module).
+blake3_datas, blake3_binaries, blake3_hidden = collect_all("blake3")
 
 a = Analysis(
     [os.path.join(root, "gui", "envelock_gui.py")],
     pathex=[root],
-    binaries=crypto_binaries,
+    binaries=crypto_binaries + blake3_binaries,
     datas=[
         (os.path.join(root, "encoder", "envelock.py"), "encoder"),
         (os.path.join(root, "encoder", "virtualize.php"), "encoder"),
         (os.path.join(root, "third_party", "php-parser"), "third_party/php-parser"),
         (os.path.join(root, "gui", "actions.py"), "gui"),
         (os.path.join(root, "gui", "_e2e.py"), "gui"),
-    ] + crypto_datas,
-    hiddenimports=hidden + crypto_hidden,
+    ] + crypto_datas + blake3_datas,
+    hiddenimports=hidden + crypto_hidden + blake3_hidden + ["blake3"],
     excludes=["pytest", "numpy", "PIL"],
     noarchive=False,
 )

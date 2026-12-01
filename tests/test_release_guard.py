@@ -791,8 +791,12 @@ def test_loader_version_is_defined_once_and_is_the_newest_release():
     source = (ROOT / "extension" / "envelock.c").read_text(encoding="utf-8")
     assert "    PHP_MINFO(envelock),\n    PHP_ENVELOCK_VERSION,\n" in source       # the module entry
     assert 'php_info_print_table_row(2, "Envelock", PHP_ENVELOCK_VERSION " / offline");' in source
+    # Vendored upstream code (extension/third_party/: BLAKE3's own BLAKE3_VERSION_STRING) carries its
+    # own version, not the loader's.
+    vendored = ROOT / "extension" / "third_party"
     literals = [(path.relative_to(ROOT).as_posix(), literal)
                 for path in sorted((ROOT / "extension").rglob("*")) if path.suffix in (".c", ".h")
+                and vendored not in path.parents
                 for literal in re.findall(r'"[^"\n]*\b[0-9]+\.[0-9]+\.[0-9]+\b[^"\n]*"',
                                           path.read_text(encoding="utf-8", errors="replace"))]
     assert literals == [("extension/php_envelock.h", f'"{version}"')], literals

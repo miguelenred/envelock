@@ -51,23 +51,22 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 cp "$root"/extension/envelock*.c "$root"/extension/envelock*.h "$root"/extension/php_envelock.h "$scratch/"
 cp -R "$root"/extension/opcache "$scratch/opcache"
+cp -R "$root"/extension/third_party "$scratch/third_party"     # BLAKE3, see envelock_blake3.h
 cd "$scratch"
 # Per-version bytecode layer (objective O1), mirroring config.m4/config.w32: detect the PHP minor
 # from the devel pack and compile the matching opcache/php<MM>/ layer if it exists; otherwise a
 # source-only loader (FLAG_BYTECODE refused at run time). ENVELOCK_BCPOC=1 adds the pack/test-only
 # bc_emit/bc_run functions (NEVER build a server DLL with it).
 mm="$(awk '/define PHP_MAJOR_VERSION/{maj=$3} /define PHP_MINOR_VERSION/{min=$3} END{print "php" maj min}' "$PHPDEV/include/main/php_version.h")"
-core="envelock.c envelock_crypto.c envelock_file.c envelock_secret.c envelock_integrity.c envelock_licence.c envelock_clock.c envelock_trusted_time.c envelock_vm.c"
+core="envelock.c envelock_crypto.c envelock_file.c envelock_secret.c envelock_integrity.c envelock_licence.c envelock_clock.c envelock_trusted_time.c envelock_vm.c envelock_blake3.c envelock_blake3_dispatch.c envelock_blake3_portable.c envelock_blake3_sse2.c envelock_blake3_sse41.c envelock_blake3_avx2.c envelock_blake3_neon.c"
 # Per-version bytecode layer (objective O1): compile the matching opcache/php<MM>/ layer when it
 # exists (now Windows-portable too), otherwise a source-only loader (FLAG_BYTECODE refused at run
 # time). ENVELOCK_BCPOC=1 adds the pack/test-only bc_emit/bc_run functions (NEVER ship a server DLL
 # with it).
 have_bc=0; bc_src=""; bc_inc=""
-# ENV-2026-03: the bytecode layer is not thread-safe, so a TS (thread-safe) DLL is built source-only.
-# A ZTS build that included the layer would hit the #error in envelock_accel_shim.h.
-if [ "$1" = ts ]; then
-  echo "note: thread-safe (ts) build is source-only; the bytecode layer is not ZTS-safe (ENV-2026-03)" >&2
-elif [ -f "$scratch/opcache/$mm/envelock_bc.c" ]; then
+# ENV-2026-03, lifted for loading: the layer's state is thread-local under ZTS, so a TS DLL gets it
+# too (this script builds server loaders only; the emitter, which stays NTS-only, is never in them).
+if [ -f "$scratch/opcache/$mm/envelock_bc.c" ]; then
   have_bc=1
   bc_src="envelock_bcpoc.c opcache/$mm/envelock_arena.c opcache/$mm/envelock_bc.c opcache/$mm/envelock_persist.c opcache/$mm/envelock_file_cache.c opcache/$mm/envelock_script.c"
   bc_inc="/I opcache/$mm"
@@ -106,7 +105,7 @@ run "cl.exe /nologo /c /I . $bc_inc /I $dev/include /I $dev/include/main /I $dev
   $core $bc_src"
 [ -f envelock.obj ] && [ -f envelock_crypto.obj ] && [ -f envelock_vm.obj ] || fail "Compilation failed"
 run "link.exe /nologo /dll /out:php_envelock.dll *.obj \
-  $dev/lib/$phplib libcrypto.lib advapi32.lib kernel32.lib /guard:cf /DYNAMICBASE /NXCOMPAT \
+  $dev/lib/$phplib libcrypto.lib advapi32.lib iphlpapi.lib kernel32.lib /guard:cf /DYNAMICBASE /NXCOMPAT \
   /HIGHENTROPYVA /CETCOMPAT /RELEASE /OPT:REF /OPT:ICF"
 [ -f php_envelock.dll ] || fail "Link failed"
 mkdir -p "$(dirname "$output")"

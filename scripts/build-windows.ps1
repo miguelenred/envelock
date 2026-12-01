@@ -81,6 +81,8 @@ try {
     Copy-Item (Join-Path $root 'extension/*.h') $source
     Copy-Item (Join-Path $root 'extension/config.w32') $source
     Copy-Item (Join-Path $root 'extension/opcache') $source -Recurse
+    # BLAKE3, the official C implementation the envelock_blake3*.c units compile (envelock_blake3.h).
+    Copy-Item (Join-Path $root 'extension/third_party') $source -Recurse
     # The module is generic: it embeds no keys, so there is no build-time key step.
     $env:BUILD_DIRECTORY = $build
     $env:RUN_TESTS = 'false'

@@ -95,9 +95,9 @@ if ! exported="$(nm "${nm_args[@]}" "$binary")"; then
   echo "SECURITY: nm could not list the symbols of $binary; refusing to ship it unchecked" >&2
   exit 1
 fi
-if printf '%s\n' "$exported" | awk '{print $NF}' | grep -Eq 'envelock_|bc_emit|bc_run'; then
+if printf '%s\n' "$exported" | awk '{print $NF}' | grep -Eq 'envelock_|bc_emit|bc_run|blake3'; then
   echo "SECURITY: the static PHP exports envelock_* internals in its dynamic symbol table:" >&2
-  printf '%s\n' "$exported" | awk '{print $NF}' | grep -E 'envelock_|bc_emit|bc_run' >&2
+  printf '%s\n' "$exported" | awk '{print $NF}' | grep -E 'envelock_|bc_emit|bc_run|blake3' >&2
   exit 1
 fi
 

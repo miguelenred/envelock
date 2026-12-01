@@ -2,6 +2,91 @@
 
 **English** · [Español](docs/es/CHANGELOG.md)
 
+## Unreleased
+
+**Protected files are faster on CPUs without SHA instructions: BLAKE3.** The verification caches' key
+is now BLAKE3 where the CPU has no SHA instructions (`envelock.cache_digest=auto`). That key is a digest
+of the whole file, computed for every protected file on every request. `blake3` forces it, and
+`sha256` and `blake2b` still work. Measured on a Core i3-9100, a 20 KB file is digested in 8 µs,
+against 25 µs with BLAKE2b (1.2.0) and 41–59 µs with SHA-256. With SHA instructions, `auto` keeps
+SHA-256 as before. The code is the official BLAKE3 C implementation (1.8.8), unmodified, in
+`extension/third_party/blake3/`. It is built without its AVX-512 path, and the module exports none of
+its symbols. phpinfo() shows the digest in use.
+
+**No double digest on a worker's first request.** With the runtime manifest on (pack's default), a
+worker without SHA instructions used to hash each file twice the first time it loaded it: with the
+cache digest, and with SHA-256, the digest the signed manifest lists (1.2.0 documented that cost).
+`pack` now writes `envelock-manifest-blake3.bin`, the BLAKE3 of every packaged file, before the
+manifest, which lists it like any other file. The loader uses it only when its bytes match that
+signed entry, and then seeds its fast path with the digest it computes anyway. Older loaders just see
+one more listed file. Packages made by 1.2.0 still run, with the old double digest. Deleting the new
+file fails manifest enforcement, as for any listed file.
+
+**The encoder needs the `blake3` package** (the official bindings, CC0-1.0 or Apache-2.0) to write
+that index. `requirements.txt` and `requirements.lock` pin 1.0.10, the last version that supports
+Python 3.10, and the assistant bundles it. `pack --no-manifest` does not need it.
+
+**New pack options (defaults unchanged).** `--allow-asset PATTERN` ships a reviewed asset that its
+name (`.pem`, `.sqlite`, `credentials.json`...) or credential-looking content would refuse, the narrow
+form of `--allow-secret-assets`; PHP and Envelock key files or key material are refused whatever it
+says. `--skip-symlinks` leaves links and junctions out with a warning instead of refusing to pack.
+
+**Per-extension debugger allowlist.** `envelock.allow_debugger_modules` (empty by default) tolerates the
+extensions it names, e.g. an APM such as `ddtrace`, while every other debugger or profiler still makes
+protected files refuse; `envelock.allow_debuggers=1` was all or nothing.
+
+**Trusted time can be made mandatory.** `envelock.trusted_time_required = 1` (off by default) refuses
+protected files under a license when the trusted time could not be read at start-up, instead of
+running on the local clock.
+
+**Identity from a Kubernetes secret where it is mounted.** `envelock.identity_follow_symlinks = 1`
+(off by default) accepts an identity path made of symlinks, when the file it leads to is owned by
+root and 0400/0600; without it a symlinked identity is still refused.
+
+**Container images.** New `-php8.x-fpm` images (PHP-FPM; PHP 8.6's carries the thread-safe
+loader, as its official FPM image is thread-safe). Every image now sets `enable_dl = Off`,
+`ffi.enable = 0` and `opcache.enable = 0`: a package made with `recommend` (`--no-ffi`) did not load
+in them, because PHP without a php.ini leaves `enable_dl` on.
+
+**Bytecode bound to the PHP minor version, on request.** `pack --bytecode --bytecode-compat minor`
+binds the images to the PHP minor version (8.3) instead of the exact build (8.3.6), so a patch
+update on the server no longer means repacking; thread safety, debug, compiler and architecture
+must still match. The default stays `exact`. Older loaders refuse these images.
+
+**Licences, format 2.** `licence issue` takes `--domain` and `--ip` several times (the server's
+name must be one of the domains, one of its addresses one of the IPs, IPv6 included) and
+`--project` (the licence binds that project's files only); `envelock.licence` takes several
+files. Only such licences use the new format 2, which older loaders refuse; every other
+licence is written exactly as before. The loader now checks machine, domain and IP bindings on
+Windows (MachineGuid and hardware MACs) and machine bindings on macOS (hardware UUID), which
+it refused before.
+
+**Obfuscator.** `--obfuscate-flow` predicates are bit identities over `func_num_args()` with
+random constants, varied per function and kept in the compiled code (the earlier ones were
+constants the compiler removed); `--obfuscate-flatten` transitions are computed by a per-function
+congruence, so no arm names its successor. Both are reproducible per file. Measured on call-heavy
+code: about 15 ns more per function call, and the dispatch loop about 20 % slower.
+
+**Fixes.**
+- `envelock.allow_bytecode=auto` was read as a boolean, i.e. as 0, and refused bytecode on every host.
+  It now means the automatic mode, like the default (empty): allowed where the identity file trusts a
+  single developer, refused where it trusts several. `0`/`off` refuse everywhere, with a message that
+  names the directive.
+- The command line now creates the owner's recovery key by default, as the assistant always did.
+  `--no-recovery` leaves it out, `--with-recovery` is still accepted, and the command says how to
+  move the key to a file kept offline (`owner split-recovery`).
+- The assistant's *Recommended options* turn bytecode mode on when `recommend` suggests it and the
+  project already names a php of the server's build, a pack-time loader with the emitter and the
+  deploy root (it never did before; those three are still only the user's to set).
+- Documentation that contradicted the code:
+  - `--sealed` refuses plain PHP wherever it lives while a sealed package is active, not only under its
+    folder (MANUAL, ASSISTANT, the assistant's label);
+  - the error message the MANUAL quoted for it did not exist;
+  - trusted time works on macOS too (HOSTING said Linux only);
+  - Linux ARM64 is built and tested in CI (HOSTING said not tested);
+  - `regen-reports` describes the CI matrix as PHP 8.2–8.6;
+  - the assistant's source said Python 3.9+ (3.10+ is required).
+
 ## 1.2.0 — 2026-11-30 (PHP 8.6, projects and keys in a store, faster protected files, internal audit)
 
 **PHP 8.6.** Supported, including bytecode mode: a new `extension/opcache/php86` layer is php85's
@@ -1370,7 +1455,7 @@ An independent three-part audit (C loader, Python encoder, GUI/scripts/tests/doc
 - **Runtime manifest now bound to the loaded release (medium, fixed):** `--enforce-manifest` verified the manifest's signature and that every listed file existed, but did not check that the manifest belonged to *this* package. A trusted-signed manifest from another (e.g. older) release that happened to list a subset of the present files could have been swapped in to hide a deleted file. The loader now rejects a manifest whose project or release differs from the file being loaded. Regression test + mutation-checked.
 - **GUI drain loop made exception-proof (medium, fixed):** if a completion callback raised, the status-drain loop could stop rescheduling and leave the window stuck "working". Each item is now dispatched in its own `try/except` and the loop always reschedules.
 - **`inspect` of a malformed owner/developer descriptor (low, fixed):** a descriptor missing or with a non-hex `signing_public` now gives a clean error instead of a `KeyError`/low-level traceback.
-- **Documented** that `--sealed` is defense in depth: it refuses `eval()` and plain PHP under the package folder, but an include of plain PHP from a path *outside* the tree (an upload, or `data://`/`php://input` when `allow_url_include` is on) is indistinguishable from a legitimate `vendor/` include — combine it with `--no-ffi` and keep `allow_url_include` off.
+- **Documented** that `--sealed` is defense in depth: it refuses `eval()` and plain PHP under the package folder (since ENV-2026-28, plain PHP from anywhere while the sealed package is active), but an include of plain PHP from a path *outside* the tree (an upload, or `data://`/`php://input` when `allow_url_include` is on) is indistinguishable from a legitimate `vendor/` include — combine it with `--no-ffi` and keep `allow_url_include` off.
 - Corrected stale test counts in `VERIFICACION.md` and `BUILDING.md`.
 
 ### String-literal vault (November 1)

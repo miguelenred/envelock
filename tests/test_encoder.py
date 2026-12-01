@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import os
@@ -962,6 +963,117 @@ def test_licence_resolver_matches_cli(tmp_path):
     assert a.verify_licence(mine, [owner["signing_public"]])["machine"] == m
 
 
+
+def test_licence_format_1_is_kept_when_nothing_new_is_asked(tmp_path):
+    """Decision 2026-12-01: a licence that uses none of format 2's additions stays format 1, byte for
+    byte what the earlier encoder wrote, so it keeps loading on every published loader."""
+    owner = a.make_owner()
+    request = a.resolve_licence_request(expires="2999-12-31", machine="aa" * 32,
+                                        domains=["example.com"], ips=["bb" * 32])
+    assert request["format"] == 1
+    blob = a.issue_licence_request(owner, request)
+    assert len(blob) == a.LICENCE_SIZE and blob[8] == 1
+    assert blob == a.issue_licence(owner, expires=request["expires"], machine=bytes.fromhex("aa" * 32),
+                                   domain=a.domain_hash("example.com"), ip=bytes.fromhex("bb" * 32))
+
+
+def test_licence_format_2_round_trip(tmp_path):
+    """Several domains, listed addresses (IPv4 and IPv6) and a project make format 2; it parses back
+    to the same lists and verifies under the owner key; the size follows the entries."""
+    owner = a.make_owner()
+    project = str(uuid.uuid4())
+    request = a.resolve_licence_request(days=10, domains=["a.example", "B.Example", "a.example"],
+                                        ips=["203.0.113.5", "2001:DB8:0:0::5"], project=project)
+    assert request["format"] == 2
+    assert any("format 2" in w for w in request["warnings"])
+    blob = a.issue_licence_request(owner, request)
+    assert blob[8] == 2 and len(blob) == a.LICENCE_V2_HEAD + 32 * (2 + 2) + 64
+    info = a.verify_licence(blob, [owner["signing_public"]])
+    assert info["domains"] == [a.domain_hash("a.example"), a.domain_hash("b.example")]
+    assert info["ips"] == [a.ip_address_hash("203.0.113.5"), a.ip_address_hash("2001:db8::5")]
+    assert info["project"] == uuid.UUID(project).bytes
+    assert info["fields"] == (a.LICENCE_FIELD_EXPIRY | a.LICENCE_FIELD_DOMAIN | a.LICENCE_FIELD_IP
+                              | a.LICENCE_FIELD_PROJECT)
+    tampered = bytearray(blob)
+    tampered[70] ^= 1
+    with pytest.raises(ValueError, match="signature"):
+        a.verify_licence(bytes(tampered), [owner["signing_public"]])
+    # A project alone is format 2 too.
+    assert a.resolve_licence_request(project=project)["format"] == 2
+
+
+def test_licence_format_2_refusals():
+    """What format 2 refuses: a 64-hex IP hash (format 1's whole-set value) among listed addresses,
+    more than 16 entries, a malformed or nil project, addresses a server never matches."""
+    with pytest.raises(ValueError, match="not a 64-hex hash"):
+        a.resolve_licence_request(ips=["203.0.113.5", "bb" * 32])
+    with pytest.raises(ValueError, match="at most 16"):
+        a.resolve_licence_request(domains=[f"d{i}.example" for i in range(17)])
+    with pytest.raises(ValueError, match="at most 16"):
+        a.resolve_licence_request(ips=[f"203.0.113.{i}" for i in range(1, 18)])
+    with pytest.raises(ValueError, match="UUID"):
+        a.resolve_licence_request(project="not-a-uuid")
+    with pytest.raises(ValueError, match="all-zero UUID"):
+        a.resolve_licence_request(project=str(uuid.UUID(int=0)))
+    for empty in ("", "  "):
+        with pytest.raises(ValueError, match="is empty"):
+            a.resolve_licence_request(ips=[empty])
+        with pytest.raises(ValueError, match="is empty"):
+            a.resolve_licence_request(project=empty)
+    with pytest.raises(ValueError):
+        a.issue_licence(a.make_owner(), ip=b"\x01" * 32, project=b"\x02" * 16)
+
+
+def test_canonical_ip_address():
+    """The text a format 2 licence hashes is the loader's (envelock_ip_text): dotted quad, RFC 5952
+    IPv6; addresses a server never matches are refused with a reason."""
+    c = a.canonical_ip_address
+    assert c(" 203.0.113.5 ") == "203.0.113.5"
+    assert c("2001:DB8:0:0:0:0:0:1") == "2001:db8::1"
+    assert c("1:0:0:2:0:0:0:3") == "1:0:0:2::3"
+    assert c("1:0:0:2:0:0:3:4") == "1::2:0:0:3:4"
+    assert c("2001:db8:0:1:1:1:1:1") == "2001:db8:0:1:1:1:1:1"
+    assert c("1:2:3:4:5:6:0:0") == "1:2:3:4:5:6::"
+    for bad in ("127.0.0.1", "127.9.9.9", "0.0.0.0", "::1", "::", "fe80::1", "febf::1", "fe80::1%eth0",
+                "::ffff:192.0.2.1", "::192.0.2.1", "example.com", "203.0.113", "2001:db8::/64"):
+        with pytest.raises(ValueError):
+            c(bad)
+    assert a.ip_address_hash("2001:db8::1") == hashlib.sha256(b"envelock-ip-2\n2001:db8::1").digest()
+
+
+def test_host_addresses_are_listable():
+    """Every address host_addresses() reports can be listed in a licence (the loader writes it the
+    same way), and the IPv4 ones are what format 1's whole-set hash covers."""
+    for address in a.host_addresses():
+        assert a.canonical_ip_address(address) == address
+    assert a.host_ipv4_addresses() == sorted(x for x in a.host_addresses() if ":" not in x)
+
+
+def test_cli_licence_format_2(tmp_path):
+    """`licence issue` with repeated --domain/--ip and --project writes format 2; `licence inspect`
+    shows the lists and the project."""
+    run = _cli(tmp_path)
+    owner_path = tmp_path / "o.json"
+    assert run("keygen", "owner", "--out", owner_path, "--no-encrypt").returncode == 0
+    lic = tmp_path / "v2.bin"
+    project = str(uuid.uuid4())
+    r = run("licence", "issue", "--owner", owner_path, "--out", lic, "--days", "30",
+            "--domain", "a.example", "--domain", "b.example", "--ip", "203.0.113.5",
+            "--ip", "2001:db8::5", "--project", project)
+    assert r.returncode == 0, r.stderr
+    assert "format 2" in r.stdout and "WARNING" in r.stderr
+    r = run("licence", "inspect", lic)
+    assert r.returncode == 0, r.stderr
+    shown = json.loads(r.stdout[:r.stdout.rindex("}") + 1])
+    assert shown["format"] == 2 and shown["project"] == project
+    assert shown["domain"] == [a.domain_hash("a.example").hex(), a.domain_hash("b.example").hex()]
+    assert shown["ip"] == [a.ip_address_hash("203.0.113.5").hex(), a.ip_address_hash("2001:db8::5").hex()]
+    r = run("licence", "issue", "--owner", owner_path, "--out", tmp_path / "bad.bin",
+            "--ip", "203.0.113.5", "--ip", "cc" * 32)
+    assert r.returncode != 0 and "Traceback" not in r.stderr
+    assert not (tmp_path / "bad.bin").exists()
+
+
 def test_cli_pack_advises_when_no_hardening_flags(tmp_path):
     """ENV-AUD-15: a bare pack (base protection only) prints an advisory to stderr; enabling any
     hardening layer silences it. Defaults are unchanged (no breakage of existing workflows)."""
@@ -1265,6 +1377,138 @@ def test_cli_pack_writes_runtime_manifest_by_default(tmp_path):
     assert not (tmp_path / "nom" / "envelock-manifest.bin").exists(), "--no-manifest should write no manifest"
     got2 = run("inspect", tmp_path / "nom" / "i.php")
     assert got2.returncode == 0 and '"enforce_manifest": false' in got2.stdout, got2.stdout
+
+
+def _fast_index_package(tmp_path, **options):
+    src = tmp_path / "src"
+    (src / "lib").mkdir(parents=True)
+    (src / "index.php").write_text("<?php require __DIR__.'/lib/a.php';")
+    (src / "lib" / "a.php").write_text("<?php function f() { return 1; }")
+    (src / "site.css").write_text("body{}")
+    owner, recipient = a.make_owner(), a.make_recipient("srv")
+    out = tmp_path / "out"
+    a.pack_tree(src, out, [a.recipient_public(recipient)], owner, str(uuid.uuid4()), assets=["*.css"],
+                **options)
+    return out, owner
+
+
+def test_pack_writes_the_runtime_manifests_fast_index(tmp_path):
+    """With the runtime manifest, pack writes its fast index: the BLAKE3 of every other packaged file
+    (not of itself or the manifests), in the loader's layout, and the signed manifest lists the
+    index with its SHA-256 -- that entry is what lets the loader trust it. `verify` accepts it."""
+    import hashlib
+    import struct
+    blake3 = a.blake3_hasher()
+    out, owner = _fast_index_package(tmp_path, enforce_manifest=True, manifest=True)
+    raw = (out / a.MANIFEST_FAST_NAME).read_bytes()
+    assert raw[:8] == b"ENVLKMB3" and raw[8:12] == bytes([1, 3, 0, 0])
+    count = struct.unpack(">I", raw[12:16])[0]
+    assert len(raw) == 16 + 32 * count
+    listed = [raw[16 + 32 * i:48 + 32 * i] for i in range(count)]
+    others = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()
+                    and p.name not in (a.MANIFEST_FAST_NAME, a.MANIFEST_BIN_NAME, "envelock-manifest"))
+    assert others == ["envelock-package.json", "index.php", "lib/a.php", "site.css"]
+    assert listed == [blake3((out / name).read_bytes()).digest() for name in others]
+    manifest = (out / a.MANIFEST_BIN_NAME).read_bytes()
+    entry = struct.pack(">H", len(a.MANIFEST_FAST_NAME)) + a.MANIFEST_FAST_NAME.encode() + hashlib.sha256(raw).digest()
+    assert entry in manifest[:-64]
+    assert a.verify_package(out, owner["signing_public"])["ok"]
+
+
+def test_pack_without_runtime_manifest_writes_no_fast_index_and_needs_no_blake3(tmp_path, monkeypatch):
+    """--no-manifest writes neither file, and needs no blake3 package; with the manifest a missing
+    blake3 package stops pack before any work, saying what to install."""
+    def unavailable():
+        raise ValueError("pack needs the 'blake3' package (test)")
+    monkeypatch.setattr(a, "blake3_hasher", unavailable)
+    out, _owner = _fast_index_package(tmp_path, enforce_manifest=False)
+    assert not (out / a.MANIFEST_FAST_NAME).exists() and not (out / a.MANIFEST_BIN_NAME).exists()
+    with pytest.raises(ValueError, match="blake3"):
+        _fast_index_package(tmp_path / "again", enforce_manifest=True)
+    assert not (tmp_path / "again" / "out").exists()
+
+
+def test_blake3_hasher_names_the_missing_package(monkeypatch):
+    """The message for a missing blake3 package says how to install it and how to pack without it."""
+    import builtins
+    real_import = builtins.__import__
+
+    def no_blake3(name, *args, **kwargs):
+        if name == "blake3":
+            raise ImportError("No module named 'blake3'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_blake3)
+    with pytest.raises(ValueError) as error:
+        a.blake3_hasher()
+    assert "requirements.lock" in str(error.value) and "--no-manifest" in str(error.value)
+
+
+def _pack_assets(tmp_path, files, **options):
+    src = tmp_path / ("src-" + uuid.uuid4().hex[:8])
+    src.mkdir()
+    (src / "index.php").write_text("<?php echo 1;")
+    for name, data in files.items():
+        (src / name).write_bytes(data)
+    out = tmp_path / ("out-" + uuid.uuid4().hex[:8])
+    return a.pack_tree(src, out, [a.recipient_public(a.make_recipient("srv"))], a.make_owner(),
+                       str(uuid.uuid4()), **options), out
+
+
+def test_allow_asset_lifts_name_and_credential_refusals_for_the_named_files_only(tmp_path):
+    """--allow-asset PATTERN: a reviewed asset refused by its name (a database, a certificate) or by
+    credential-looking content ships; an asset it does not name is still refused."""
+    files = {"data.sqlite": b"SQLite format 3\x00", "settings.ini": b"db_password = hunter2\n"}
+    for name in files:
+        with pytest.raises(ValueError, match="--allow-asset"):
+            _pack_assets(tmp_path, {name: files[name]}, assets=[name])
+    info, out = _pack_assets(tmp_path, files, assets=list(files), allow_assets=list(files))
+    assert (out / "data.sqlite").read_bytes() == files["data.sqlite"]
+    assert (out / "settings.ini").read_bytes() == files["settings.ini"]
+    with pytest.raises(ValueError, match="Potentially private asset: other.sqlite"):
+        _pack_assets(tmp_path, {"other.sqlite": b"x", "data.sqlite": b"y"}, assets=["*.sqlite"],
+                     allow_assets=["data.sqlite"])
+
+
+def test_allow_asset_never_lets_php_or_envelock_keys_out(tmp_path):
+    """What --allow-asset cannot lift: PHP (by extension or by content) and Envelock's own keys (by
+    name or by content) never ship in clear, however they are named."""
+    for name, data in (("legacy.php3", b"x"), ("identity-prod.bin", b"x"), ("owner.json", b"{}"),
+                       ("notes.txt", b"<?php echo 1;"), ("k.txt", b"-----BEGIN " + b"PRIVATE KEY-----")):
+        with pytest.raises(ValueError):
+            _pack_assets(tmp_path, {name: data}, assets=[name], allow_assets=[name])
+
+
+def test_skip_symlinks_leaves_links_out_with_a_warning(tmp_path, capsys):
+    """A symbolic link is refused (the default), or with --skip-symlinks left out and reported."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "index.php").write_text("<?php echo 1;")
+    (tmp_path / "outside.php").write_text("<?php echo 'outside';")
+    try:
+        os.symlink(tmp_path / "outside.php", src / "link.php")
+    except (OSError, NotImplementedError):
+        pytest.skip("this system cannot create symbolic links here")
+    args = ([a.recipient_public(a.make_recipient("srv"))], a.make_owner(), str(uuid.uuid4()))
+    with pytest.raises(ValueError, match="--skip-symlinks"):
+        a.pack_tree(src, tmp_path / "refused", *args)
+    info = a.pack_tree(src, tmp_path / "out", *args, skip_symlinks=True)
+    assert info["links_skipped"] == ["link.php"]
+    assert not (tmp_path / "out" / "link.php").exists() and (tmp_path / "out" / "index.php").exists()
+    assert "link.php" in capsys.readouterr().err
+    package_json = (tmp_path / "out" / "envelock-package.json").read_text()
+    assert "links_skipped" not in package_json            # caller-only, never inside the package
+
+
+def test_fast_index_name_is_reserved(tmp_path):
+    """A source file named like the fast index cannot slip into a package in its place."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "index.php").write_text("<?php echo 1;")
+    (src / a.MANIFEST_FAST_NAME).write_bytes(b"ENVLKMB3")
+    with pytest.raises(ValueError, match="Reserved name"):
+        a.pack_tree(src, tmp_path / "out", [a.recipient_public(a.make_recipient("srv"))], a.make_owner(),
+                    str(uuid.uuid4()), assets=["*.bin"], enforce_manifest=True)
 
 
 def test_cli_recipient_public_accepts_public_or_private_rejects_encrypted(tmp_path):
@@ -1830,7 +2074,7 @@ def test_recommend_explains_every_option_and_says_when_it_is_unsure(tmp_path):
     for flag in ("--no-ffi", "--no-prepend", "--include-protection", "--bytecode", "--obfuscate-methods"):
         assert flag in clean_rec["verify"], flag
     assert "only part of an application" in clean_rec["verify"]["--include-protection"]
-    assert "NTS" in clean_rec["verify"]["--bytecode"]
+    assert "thread safety" in clean_rec["verify"]["--bytecode"] and "--bytecode-compat minor" in clean_rec["verify"]["--bytecode"]
     # The doubt about stripping comments names the generic risk, never a package.
     app_rec = a.recommend_options(app, ext)
     assert "@var/@param docblocks" in app_rec["verify"]["--strip-comments"]

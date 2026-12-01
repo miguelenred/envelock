@@ -1,4 +1,5 @@
 #include "envelock_crypto.h"
+#include "envelock_blake3.h"
 #include <stdint.h>
 #include <limits.h>
 #include <string.h>
@@ -28,9 +29,10 @@ static EVP_CIPHER *envelock_aes_gcm = NULL;
 static EVP_KDF *envelock_hkdf = NULL;
 static EVP_MD *envelock_sha256_md = NULL;
 static EVP_MD *envelock_blake2b_md = NULL;
-/* The cache digest (see envelock_cache_digest): 1 = SHA-256, 2 = BLAKE2b-512 truncated to 256 bits.
- * Chosen once at MINIT, before any thread runs, then only read. */
-static int envelock_cache_alg = 1;
+/* The cache digest (see envelock_cache_digest): 1 = SHA-256, 2 = BLAKE2b-512 truncated to 256 bits,
+ * 3 = BLAKE3-256 (the ENVELOCK_CACHE_* ids). Chosen once at MINIT, before any thread runs, then only
+ * read. */
+static int envelock_cache_alg = ENVELOCK_CACHE_SHA256;
 
 int envelock_crypto_init(void)
 {
@@ -52,7 +54,7 @@ void envelock_crypto_shutdown(void)
     envelock_hkdf = NULL;
     envelock_sha256_md = NULL;
     envelock_blake2b_md = NULL;
-    envelock_cache_alg = 1;
+    envelock_cache_alg = ENVELOCK_CACHE_SHA256;
 }
 
 /* Does this CPU compute SHA-256 in hardware? x86: the SHA extensions (CPUID leaf 7, EBX bit 29:
@@ -77,22 +79,48 @@ static int envelock_cpu_has_sha(void)
 #endif
 }
 
-/* mode: 0 = automatic (SHA-256 where the CPU has SHA instructions, else BLAKE2b), 1 = SHA-256,
- * 2 = BLAKE2b. BLAKE2b is used only if OpenSSL provides it. Call after envelock_crypto_init(). */
+/* mode: 0 = automatic, else an ENVELOCK_CACHE_* id forcing that digest. Automatic is SHA-256 where
+ * the CPU has SHA instructions (the hardware is then as fast, and the runtime manifest's own SHA-256
+ * entries already key its fast path) and BLAKE3 elsewhere -- except where OpenSSL is restricted to
+ * FIPS algorithms (FIPS default properties, or no default provider: BLAKE2b, which only the default
+ * provider has, did not load), where it stays SHA-256 as before. BLAKE2b is used only if OpenSSL
+ * provides it. Call after envelock_crypto_init(), before any thread runs. */
 void envelock_cache_digest_select(int mode)
 {
-    int want = mode == 1 ? 1 : mode == 2 ? 2 : (envelock_cpu_has_sha() ? 1 : 2);
-    envelock_cache_alg = (want == 2 && envelock_blake2b_md) ? 2 : 1;
+    int restricted = !envelock_blake2b_md || EVP_default_properties_is_fips_enabled(NULL);
+    int want = mode == ENVELOCK_CACHE_SHA256 || mode == ENVELOCK_CACHE_BLAKE2B || mode == ENVELOCK_CACHE_BLAKE3
+                   ? mode
+                   : (envelock_cpu_has_sha() || restricted ? ENVELOCK_CACHE_SHA256 : ENVELOCK_CACHE_BLAKE3);
+    if (want == ENVELOCK_CACHE_BLAKE2B && !envelock_blake2b_md) want = ENVELOCK_CACHE_SHA256;
+    envelock_cache_alg = want;
+    if (want == ENVELOCK_CACHE_BLAKE3) {
+        /* BLAKE3 picks its SIMD unit (CPUID) on first use and records it in a global; take that first
+         * use here, in MINIT, so threads of a ZTS server only ever read it. */
+        unsigned char ignored[32];
+        blake3_hasher hasher;
+        blake3_hasher_init(&hasher);
+        blake3_hasher_update(&hasher, "", 0);
+        blake3_hasher_finalize(&hasher, ignored, sizeof(ignored));
+    }
+}
+
+int envelock_cache_digest_id(void)
+{
+    return envelock_cache_alg;
 }
 
 const char *envelock_cache_digest_name(void)
 {
-    return envelock_cache_alg == 2 ? "BLAKE2b-256 (BLAKE2b-512, truncated)" : "SHA-256";
+    switch (envelock_cache_alg) {
+    case ENVELOCK_CACHE_BLAKE2B: return "BLAKE2b-256 (BLAKE2b-512, truncated)";
+    case ENVELOCK_CACHE_BLAKE3: return "BLAKE3-256";
+    default: return "SHA-256";
+    }
 }
 
 int envelock_cache_digest_is_sha256(void)
 {
-    return envelock_cache_alg != 2;
+    return envelock_cache_alg == ENVELOCK_CACHE_SHA256;
 }
 
 /* The key of the per-worker "already verified" caches: a collision-resistant digest of the WHOLE
@@ -102,15 +130,24 @@ int envelock_cache_digest_is_sha256(void)
  * signature). It is the largest per-request cost of a warm protected file -- measured on a CPU
  * without SHA instructions (Core i3-9100), SHA-256 ran at about 470 MB/s and BLAKE2b-512 at about
  * 820 MB/s, and a 20 KB file's request cost fell by about 30 us, a bytecode image's by over 100 us,
- * with a cheaper digest. So SHA-256 where the hardware computes it, BLAKE2b (RFC 7693, the same
- * 128-bit collision resistance once truncated to 256 bits) where it does not. Not a signature
- * input: the Ed25519 verification and the manifest digests are unchanged. */
+ * with a cheaper digest. So SHA-256 where the hardware computes it and, where it does not, BLAKE3
+ * (256-bit output, 128-bit collision resistance like SHA-256): a 20 KB file in 8 us against 25 us
+ * for BLAKE2b and 41-59 us for SHA-256 on that CPU (measured 2026-12-01). BLAKE2b (RFC 7693,
+ * truncated to 256 bits) stays available by name. Not a signature input: the Ed25519 verification
+ * and the manifest's SHA-256 digests are unchanged. */
 int envelock_cache_digest(const unsigned char *data, size_t length, unsigned char out[32])
 {
     unsigned char wide[64];
     unsigned int n = 0;
     if (!data || !out) return 0;
-    if (envelock_cache_alg != 2) return envelock_sha256(data, length, out);
+    if (envelock_cache_alg == ENVELOCK_CACHE_BLAKE3) {
+        blake3_hasher hasher;      /* public bytes (a container or a manifest): nothing to cleanse */
+        blake3_hasher_init(&hasher);
+        blake3_hasher_update(&hasher, data, length);
+        blake3_hasher_finalize(&hasher, out, 32);
+        return 1;
+    }
+    if (envelock_cache_alg != ENVELOCK_CACHE_BLAKE2B) return envelock_sha256(data, length, out);
     if (EVP_Digest(data, length, wide, &n, envelock_blake2b_md, NULL) != 1 || n != 64) return 0;
     memcpy(out, wide, 32);
     return 1;
@@ -175,11 +212,36 @@ done:
     return ok;
 }
 
-/* shared = X25519(private, peer_public). 32 bytes. */
-static int x25519_shared(const unsigned char priv[32], const unsigned char peer[32],
-    unsigned char out[32])
+/* The recipient's X25519 key object, built from its private AND its known public half. Built from
+ * the private half alone (EVP_PKEY_new_raw_private_key), OpenSSL derives the public half: a scalar
+ * multiplication, about 30 us on a Core i3-9100, paid once per package and worker. Given both, it
+ * takes 0.9 us (measured 2026-12-01). The derivation uses only the private half, so a public half
+ * that did not match could not change the shared secret; it matches anyway (the identity's key pair
+ * is checked when the identity file is loaded: envelock_check_keypair). Falls back to the private
+ * half alone if the provider refuses the pair. */
+static EVP_PKEY *x25519_private_key(const unsigned char priv[32], const unsigned char pub[32])
 {
-    EVP_PKEY *p = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, priv, 32);
+    EVP_PKEY *key = NULL;
+    EVP_PKEY_CTX *ctx = pub ? EVP_PKEY_CTX_new_from_name(NULL, "X25519", NULL) : NULL;
+    OSSL_PARAM params[3];
+    params[0] = OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PRIV_KEY, (void *)priv, 32);
+    params[1] = OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, (void *)pub, 32);
+    params[2] = OSSL_PARAM_construct_end();
+    if (!ctx || EVP_PKEY_fromdata_init(ctx) != 1 ||
+        EVP_PKEY_fromdata(ctx, &key, EVP_PKEY_KEYPAIR, params) != 1) {
+        EVP_PKEY_free(key);
+        key = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, priv, 32);
+    }
+    EVP_PKEY_CTX_free(ctx);
+    return key;
+}
+
+/* shared = X25519(private, peer_public). 32 bytes. own_public: the private key's own public half
+ * (x25519_private_key), or NULL. */
+static int x25519_shared(const unsigned char priv[32], const unsigned char own_public[32],
+    const unsigned char peer[32], unsigned char out[32])
+{
+    EVP_PKEY *p = x25519_private_key(priv, own_public);
     EVP_PKEY *q = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, peer, 32);
     EVP_PKEY_CTX *ctx = p ? EVP_PKEY_CTX_new(p, NULL) : NULL;
     size_t n = 32;
@@ -379,7 +441,7 @@ static int open_blob(const unsigned char *blob, size_t length,
     memcpy(info + 33, h.release, 16);
     memcpy(info + 49, entry + 32, 32);                 /* ephemeral_pub */
     memcpy(info + 81, entry, 32);                      /* recipient_pub */
-    if (!x25519_shared(x25519_private, entry + 32, shared)) goto done;
+    if (!x25519_shared(x25519_private, x25519_public, entry + 32, shared)) goto done;
     if (!hkdf_sha256(shared, 32, info, sizeof(info), wrap_key)) goto done;
     if (!decrypt_gcm(wrap_key, entry + 64, info, (int)sizeof(info),
                      entry + 76, 32, entry + 76 + 32, content_key)) goto done;

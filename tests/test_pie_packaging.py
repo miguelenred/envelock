@@ -86,11 +86,11 @@ def test_packages_every_prebuilt_loader(tmp_path):
     assert b"\r" not in (out / "SHA256SUMS").read_bytes()
 
 
-def _fake_elf(build_id):
+def _fake_elf(build_id, machine=62):
     import struct
     head = bytearray(64)
     head[0:4], head[4] = b"\x7fELF", 2
-    head[18:20] = struct.pack("<H", 62)                     # x86-64
+    head[18:20] = struct.pack("<H", machine)                # 62 = x86-64, 183 = AArch64
     return bytes(head) + b"\0module\0" + build_id + b"\0"
 
 
@@ -206,3 +206,46 @@ def test_an_x86_64_mach_o_is_refused_for_the_arm64_folder(tmp_path):
     (fake / "SHA256SUMS").write_text(f"{hashlib.sha256(data).hexdigest()}  {rel}\n")
     result = _run("--version", "1.2.0", "--prebuilt", fake, "--out", tmp_path / "out")
     assert result.returncode != 0 and "not an arm64 Mach-O" in result.stderr
+
+
+def test_new_platform_asset_names_are_pies():
+    """Linux arm64 and musl, macOS Intel and ZTS: PIE's spelling (php/pie src/Platform: aarch64 is
+    "arm64", the libc is glibc|musl|bsdlibc, the thread safety -nts|-zts)."""
+    assert pie.linux_asset("1.3.0", "8.4", "nts", "arm64", "glibc") == "php_envelock-1.3.0_php8.4-arm64-linux-glibc-nts"
+    assert pie.linux_asset("1.3.0", "8.4", "nts", "x86_64", "musl") == "php_envelock-1.3.0_php8.4-x86_64-linux-musl-nts"
+    assert pie.macos_asset("1.3.0", "8.4", "zts", "x86_64") == "php_envelock-1.3.0_php8.4-x86_64-darwin-bsdlibc-zts"
+
+
+@pytest.mark.parametrize("rel, data, asset", [
+    ("loader/linux-aarch64/php-8.4-nts/envelock.so", _fake_elf(b"API20240924,NTS", 183),
+     "php_envelock-1.3.0_php8.4-arm64-linux-glibc-nts.zip"),
+    ("loader/linux-x86_64-musl/php-8.3-zts/envelock.so", _fake_elf(b"API20230831,TS"),
+     "php_envelock-1.3.0_php8.3-x86_64-linux-musl-zts.zip"),
+    ("loader/linux-aarch64-musl/php-8.5-nts/envelock.so", _fake_elf(b"API20250925,NTS", 183),
+     "php_envelock-1.3.0_php8.5-arm64-linux-musl-nts.zip"),
+    ("loader/macos-x86_64/php-8.6-zts/envelock.so", _fake_macho(b"API20261112,TS", cpu=0x01000007),
+     "php_envelock-1.3.0_php8.6-x86_64-darwin-bsdlibc-zts.zip"),
+])
+def test_new_platform_loaders_are_packaged(tmp_path, rel, data, asset):
+    fake = tmp_path / "prebuilt"
+    (fake / rel).parent.mkdir(parents=True)
+    (fake / rel).write_bytes(data)
+    (fake / "SHA256SUMS").write_text(f"{hashlib.sha256(data).hexdigest()}  {rel}\n")
+    result = _run("--version", "1.3.0", "--prebuilt", fake, "--out", tmp_path / "out")
+    assert result.returncode == 0, result.stderr
+    with zipfile.ZipFile(tmp_path / "out" / asset) as z:
+        assert z.read("envelock.so") == data
+
+
+@pytest.mark.parametrize("rel, data, problem", [
+    ("loader/linux-aarch64/php-8.4-nts/envelock.so", _fake_elf(b"API20240924,NTS"), "not an AArch64 ELF"),
+    ("loader/linux-x86_64-musl/php-8.4-nts/envelock.so", _fake_elf(b"API20240924,NTS", 183), "not an x86-64 ELF"),
+    ("loader/macos-x86_64/php-8.4-nts/envelock.so", _fake_macho(b"API20240924,NTS"), "not an x86_64 Mach-O"),
+])
+def test_a_binary_of_another_architecture_is_refused(tmp_path, rel, data, problem):
+    fake = tmp_path / "prebuilt"
+    (fake / rel).parent.mkdir(parents=True)
+    (fake / rel).write_bytes(data)
+    (fake / "SHA256SUMS").write_text(f"{hashlib.sha256(data).hexdigest()}  {rel}\n")
+    result = _run("--version", "1.3.0", "--prebuilt", fake, "--out", tmp_path / "out")
+    assert result.returncode != 0 and problem in result.stderr, result.stderr

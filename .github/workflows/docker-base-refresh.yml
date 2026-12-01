@@ -1,0 +1,79 @@
+name: Container base images (weekly refresh)
+# The images in docker.yml are built on official php:* images pinned by digest, so a security fix in
+# Debian or PHP's own image reaches them only when the digests are bumped. Once a week this reads the
+# current digest of every pinned tag and, when any changed, opens a pull request that updates them
+# (one file, docker.yml). Nothing is rebuilt or pushed here: a maintainer reviews the pull request,
+# merges it, and then runs docker.yml by hand for the newest release (workflow_dispatch), which
+# rebuilds, tests and attests the images on the new bases.
+#
+# Needs the repository setting "Allow GitHub Actions to create and approve pull requests"
+# (Settings > Actions > General); without it the job fails at the last step and says so.
+on:
+  schedule:
+    - cron: '17 5 * * 1'          # Mondays, 05:17 UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read the current digest of every pinned base image
+        id: scan
+        run: |
+          set -euo pipefail
+          changed=0
+          : > "$RUNNER_TEMP/changes.txt"
+          # Every "image: php:<tag>@sha256:<digest>" line of docker.yml.
+          grep -oE 'image: php:[^@ ]+@sha256:[0-9a-f]{64}' .github/workflows/docker.yml | sort -u |
+          while read -r _ ref; do
+            tag="${ref%@*}"
+            old="${ref#*@}"
+            new="$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)"
+            if ! [[ "$new" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "cannot read the digest of $tag" >&2; exit 1
+            fi
+            if [ "$new" != "$old" ]; then
+              sed -i "s#${tag}@${old}#${tag}@${new}#" .github/workflows/docker.yml
+              echo "- \`${tag}\`: \`${old}\` -> \`${new}\`" >> "$RUNNER_TEMP/changes.txt"
+            fi
+          done
+          if [ -s "$RUNNER_TEMP/changes.txt" ]; then changed=1; fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/changes.txt"
+      - name: Open a pull request with the new digests
+        if: steps.scan.outputs.changed == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          branch="docker-base-refresh-$(date -u +%Y%m%d)"
+          bot="github-actions[bot]"
+          git config user.name "$bot"
+          git config user.email "41898282+${bot}@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add .github/workflows/docker.yml
+          git commit -m "Docker: refresh the pinned base image digests"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$branch"
+          {
+            echo "The official PHP base images moved (security and bug fixes). New digests:"
+            echo
+            cat "$RUNNER_TEMP/changes.txt"
+            echo
+            echo "After merging, run the Docker workflow by hand for the newest release to rebuild,"
+            echo "test and attest the images on these bases."
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --repo "$REPO" --head "$branch" --title "Docker: refresh the pinned base image digests" \
+            --body-file "$RUNNER_TEMP/body.md" || {
+              echo "Could not open the pull request: enable 'Allow GitHub Actions to create and approve pull requests' (Settings > Actions > General)." >&2
+              exit 1
+            }

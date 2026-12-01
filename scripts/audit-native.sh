@@ -11,6 +11,7 @@ clang --analyze -Xanalyzer -analyzer-output=text "$root/extension/envelock_crypt
   $(pkg-config --cflags libcrypto) > "$work/clang-crypto.txt" 2>&1
 clang -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined \
   -I"$work" -I"$root/extension" "$root/tests/fuzz_crypto.c" "$root/extension/envelock_crypto.c" \
+  "$root/extension/envelock_blake3.c" "$root/extension/envelock_blake3_dispatch.c" "$root/extension/envelock_blake3_portable.c" "$root/extension/envelock_blake3_sse2.c" "$root/extension/envelock_blake3_sse41.c" "$root/extension/envelock_blake3_avx2.c" "$root/extension/envelock_blake3_neon.c" \
   $(pkg-config --cflags --libs libcrypto) -o "$work/fuzz-crypto"
 mkdir "$work/corpus"
 python3 - "$root" "$work" <<'PY'

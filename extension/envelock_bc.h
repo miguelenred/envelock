@@ -24,7 +24,9 @@
  *    0    4   tag "EVB1"
  *    4    8   magic "ENVELBC1"
  *   12   32   bytecode identity of the PHP build that produced the image (ASCII hex)
- *   44    4   padding, always 0
+ *   44    1   compat: 0 = bound to the exact PHP build, 1 = to its minor version (pack
+ *                --bytecode-compat minor; identity computed with the version cut to MAJOR.MINOR)
+ *   45    3   padding, always 0
  *   48    8   u64be mem_size      size of the serialized program
  *   56    8   u64be str_size      reserved, always 0
  *   64    8   u64be script_offset offset of the script record inside the program
@@ -54,6 +56,9 @@ void envelock_bc_shutdown(void);
  * Returns SUCCESS and sets *image_out and *image_length, or FAILURE and *error. */
 int envelock_bc_emit_file(zend_file_handle *file_handle, unsigned char **image_out,
                           size_t *image_length, const char **error);
+/* What the following emits bind their images to: 0 the exact PHP build (the default), 1 its minor
+ * version (see the compat byte above). Per thread. */
+void envelock_bc_emit_set_compat(int minor);
 
 #if defined(ENVELOCK_BCRUN)
 /* TEST ONLY (C-05): when true, envelock_bc_emit_file compiles like the emitters before C-05 (DO_UCALL

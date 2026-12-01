@@ -558,8 +558,11 @@ def test_promoted_property_and_first_class_callable(tmp_path):
 
 @needs_php
 def test_obfuscate_flow_inserts_dead_branch_and_preserves_behaviour(tmp_path):
-    """--obfuscate-flow inserts an always-false opaque-predicate branch at each named function/
-    method body, keeps behaviour and line numbers, and skips functions that use goto."""
+    """--obfuscate-flow inserts an opaque-predicate branch that never runs its dead statement at each
+    named function/method body, keeps behaviour and line numbers, and skips functions that use goto.
+    The predicates are bit identities over func_num_args() (a run-time value the compiler cannot fold),
+    drawn per function from several templates (decision 2026-12-01), and reproducible per file."""
+    import re
     source = (b"<?php\n"
               b"function f($x){ return $x + 1; }\n"
               b"class C { private function g(){ return 2; } function h(){ return $this->g() + f(3); } }\n"
@@ -567,10 +570,31 @@ def test_obfuscate_flow_inserts_dead_branch_and_preserves_behaviour(tmp_path):
               b"echo f(3), '|', (new C)->h(), '|', withgoto();")
     original, changed = transform(tmp_path, source, obfuscate_flow=True)
     out = changed.read_bytes()
-    assert out.count(b"throw new \\Exception()") == 3        # f, C::g, C::h; the goto function is skipped
+    assert out.count(b"throw new \\") == 3                  # f, C::g, C::h; the goto function is skipped
+    assert out.count(b"if(") == 3 and source.count(b"if(") == 0
+    predicates = re.findall(rb"if\((.*?)\)\{(?:\}else\{)?throw", out)
+    assert len(predicates) == 3 and all(b"\\func_num_args()" in p for p in predicates), predicates
     assert b"function withgoto(){ $i = 0" in out             # left untouched (uses goto)
     assert run_php(original) == run_php(changed)             # behaviour identical
     assert out.count(b"\n") == source.count(b"\n")           # line numbers preserved (no newlines added)
+    again = a.transform_sources({"x.php": source}, PHP, obfuscate_flow=True)[0]["x.php"]
+    assert again == out                                      # reproducible for the same file
+
+
+@needs_php
+def test_obfuscate_flow_predicates_hold_for_every_argument_count(tmp_path):
+    """Each template is an identity: with any number of arguments (and so any x), the dead statement
+    never runs. Checked by calling functions with 0..40 extra arguments, over a file with enough
+    functions to draw every template in both polarities."""
+    funcs = b"".join(b"function p%d(...$a){ return count($a); }\n" % i for i in range(60))
+    calls = b"$s = 0; for ($n = 0; $n <= 40; $n++) { $args = array_fill(0, $n, 1);"
+    calls += b"".join(b" $s += p%d(...$args);" % i for i in range(60)) + b" } echo $s;\n"
+    source = b"<?php\n" + funcs + calls
+    original, changed = transform(tmp_path, source, obfuscate_flow=True)
+    out = changed.read_bytes()
+    assert out.count(b"throw new \\") == 60
+    assert len(set(re.findall(rb"if\((.*?)\)\{", out))) > 20   # varied, not one repeated pattern
+    assert run_php(original) == run_php(changed)
 
 
 # --- Control-flow flattening (pack --obfuscate-flatten, O6) -----------------------------------------
@@ -633,7 +657,7 @@ def test_obfuscate_flatten_refuses_functions_that_observe_the_frame(tmp_path):
         assert stats["skipped"].get(reason, 0) >= 1, (reason, stats)
     # plain() and the inner function inner_fz() are flattened; nested() keeps its declaration.
     assert stats["flattened"] == 2, stats
-    assert b"function nested($a) { function inner_fz() { $__envlk_st=0;" in out
+    assert b"function nested($a) { function inner_fz() { $__envlk_st=(" in out
     assert b"function gen($n) { for ($i = 0; $i < $n; $i++) { yield $i; } }" in out
     assert b"function cmp($a) { $b = 1; return compact('a', 'b'); }" in out
     assert b"return $$name; }" in out
@@ -747,10 +771,12 @@ def test_obfuscate_flatten_function_that_falls_off_the_end_terminates(tmp_path):
 
 
 @needs_php
-def test_obfuscate_flatten_state_labels_are_a_random_permutation(tmp_path):
-    """The dispatch-loop state labels are a random permutation of 0..n-1, never the statement order
-    0,1,2,... (which would unflatten trivially): every pack is a valid routing and the order varies
-    across packs, while behaviour never changes. This is what makes the flattening worth applying."""
+def test_obfuscate_flatten_transitions_are_computed(tmp_path):
+    """Decision 2026-12-01: no case names its successor. The labels are successive values of a
+    per-function congruence and every case moves on with the same `$state = ($state * A + B) & M`, so
+    the statement order is not readable from the transitions; following the congruence from the entry
+    value visits the cases in statement order. Labels are distinct and not in sorted order, the result
+    is reproducible for the same file and differs for another, and behaviour never changes."""
     import re
     source = (b"<?php\n"
               b"function steps($x) {\n"
@@ -765,20 +791,27 @@ def test_obfuscate_flatten_state_labels_are_a_random_permutation(tmp_path):
     original = tmp_path / "original.php"
     original.write_bytes(source)
     want = run_php(original)
-    orders = set()
-    for _ in range(12):
-        out, stats = a._flatten_pass({"x.php": source}, PHP)
-        assert stats["flattened"] == 1, stats
-        body = out["x.php"]
-        labels = [int(m) for m in re.findall(rb"case (\d+):", body)]
-        assert sorted(labels) == list(range(len(labels))), labels   # a valid permutation of 0..n-1
-        assert len(labels) >= 6                                      # one case per statement
-        orders.add(tuple(labels))
-        changed = tmp_path / "changed.php"
-        changed.write_bytes(body)
-        assert run_php(changed) == want                             # behaviour never changes
-    assert len(orders) > 1                                           # the order is randomised, not fixed
-    assert any(list(o) != sorted(o) for o in orders)                # and not merely the sorted order
+    out, stats = a._flatten_pass({"x.php": source}, PHP)
+    assert stats["flattened"] == 1, stats
+    body = out["x.php"]
+    labels = [int(m) for m in re.findall(rb"case (\d+):", body)]
+    assert len(labels) == 6 and len(set(labels)) == 6 and labels != sorted(labels), labels
+    assert not re.search(rb"\$__envlk_st=\d+;", body)               # no constant successor anywhere
+    steps = set(re.findall(rb"\$__envlk_st=\(\$__envlk_st\*(\d+)\+(\d+)\)&(\d+);break;", body))
+    assert len(steps) == 1, steps                                    # one transition, shared by every case
+    mul, add, mask = (int(v) for v in next(iter(steps)))
+    assert mask == 2 ** 31 - 1 and mul % 4 == 1 and add % 2 == 1     # a full-period generator
+    x, y = (int(v) for v in re.search(rb"\$__envlk_st=\((\d+)\^(\d+)\);", body).groups())
+    walk = [x ^ y]
+    for _ in range(5):
+        walk.append((walk[-1] * mul + add) & mask)
+    assert walk == labels                                            # the congruence orders the cases
+    changed = tmp_path / "changed.php"
+    changed.write_bytes(body)
+    assert run_php(changed) == want                                  # behaviour never changes
+    assert a._flatten_pass({"x.php": source}, PHP)[0]["x.php"] == body           # reproducible
+    other = a._flatten_pass({"x.php": source + b"// another file\n"}, PHP)[0]["x.php"]
+    assert re.findall(rb"case (\d+):", other) != re.findall(rb"case (\d+):", body)
 
 
 def _run_with_vault_stub(tmp_path, source):

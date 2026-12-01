@@ -16,7 +16,7 @@ loader). Microsegundos por fichero protegido:
 |---|---|---|
 | PHP en claro (sin proteger) | ~4 | compilar + ejecutar |
 | Protegido, **en frío** (primera petición que sirve un worker) | ~130–180 | verificación de la firma Ed25519 **+** acuerdo de claves X25519 **+** descifrado AES-GCM **+** compilar |
-| Protegido, **en caliente** (peticiones posteriores, mismo worker) | ~10 | descifrado AES-GCM **+** resumen de caché (SHA-256 o BLAKE2b) **+** compilar |
+| Protegido, **en caliente** (peticiones posteriores, mismo worker) | ~10 | descifrado AES-GCM **+** resumen de caché (SHA-256 o BLAKE3) **+** compilar |
 | Modo bytecode frente a modo código fuente (1.2.0) | más rápido en caliente (−17 % con ficheros de 19 KB); primera petición de cada worker más lenta en CPU sin instrucciones SHA | deserializar en vez de compilar |
 
 Costes de las primitivas en este hardware: verificación Ed25519 ≈ 155 µs, X25519 ≈ 32 µs, AES-256-GCM va
@@ -26,7 +26,7 @@ Dos hechos lo deciden todo:
 
 1. **La parte cara es la criptografía asimétrica, y se paga una vez por worker, no una vez por petición.**
    El loader mantiene dos cachés por worker (globales del módulo, destruidas al terminar el worker, nunca
-   vaciadas entre peticiones): el resumen de caché (SHA-256, o BLAKE2b en CPU sin instrucciones SHA;
+   vaciadas entre peticiones): el resumen de caché (SHA-256, o BLAKE3 en CPU sin instrucciones SHA;
    `envelock.cache_digest`, abajo) de cada contenedor cuya firma Ed25519 ya se verificó, y la clave
    de contenido de cada paquete (así el acuerdo de claves X25519 se ejecuta **una vez por paquete**, no por
    fichero). No se guarda en caché nada descifrado — solo el resultado de la verificación y la clave
@@ -289,12 +289,16 @@ Un worker en caliente ya no verifica ninguna firma, pero tiene que reconocer el 
 resumen del contenedor ENTERO en cada petición (texto cifrado incluido, porque quien tenga la clave de
 contenido podría falsificar un texto cifrado para un tag GCM dado) y lo busca en la caché del worker. Ese
 resumen era el mayor coste por petición de un fichero en caliente, y crece con el fichero: las imágenes de
-bytecode, más grandes que su fuente, eran las que más pagaban. Ahora es SHA-256 donde la CPU lo calcula
-por hardware (extensiones SHA: todos los AMD Zen, Intel desde Ice Lake y Goldmont, ARMv8) y BLAKE2b en
-los demás, unas 1.8 veces más rápido por software (medido con OpenSSL en un Core i3-9100: SHA-256 unos
-470 MB/s, BLAKE2b unos 820 MB/s). Los dos son resúmenes resistentes a colisiones de todos los bytes; las
-firmas y los resúmenes del manifiesto no cambian. `envelock.cache_digest` (por defecto `auto`; `sha256` o
-`blake2b` fuerzan uno) se lee al arrancar, y phpinfo() muestra el que se usa.
+bytecode, más grandes que su fuente, eran las que más pagaban. Es SHA-256 donde la CPU lo calcula por
+hardware (extensiones SHA: todos los AMD Zen, Intel desde Ice Lake y Goldmont, ARMv8) y, en las demás,
+BLAKE3 desde la versión siguiente a la 1.2.0 (BLAKE2b en la 1.2.0). Medido en un Core i3-9100, la mejor
+de 5 pasadas: un fichero de 20 KB tarda 8 µs con BLAKE3, 25 µs con BLAKE2b y 41–59 µs con SHA-256
+(200 KB: 64, 224 y 414 µs). Todos son resúmenes resistentes a colisiones de todos los bytes; las firmas y
+los resúmenes del manifiesto no cambian. `envelock.cache_digest` (por defecto `auto`; `sha256`, `blake3`
+o `blake2b` fuerzan uno) se lee al arrancar, y phpinfo() muestra el que se usa. BLAKE3 es la
+implementación oficial en C, incluida sin modificar en `extension/third_party/blake3/` (sin su ruta
+AVX-512, que la cadena de compilación de las releases no puede compilar y que ninguna máquina de aquí
+puede probar).
 
 ### 1.1.2 frente a 1.2.0, medido con los loaders publicados
 

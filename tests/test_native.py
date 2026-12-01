@@ -83,10 +83,7 @@ def native(tmp_path_factory):
         root = tmp_path_factory.mktemp("native")
         ext = root / "extension"
         ext.mkdir()
-        for name in EXTENSION_SOURCES:
-            shutil.copyfile(ROOT / "extension" / name, ext / name)
-        # O1 bytecode layer: vendored per PHP version, config.m4 selects the matching directory.
-        shutil.copytree(ROOT / "extension" / "opcache", ext / "opcache")
+        copy_extension_tree(ext)
         log = ""
         # The round-trip tests need both bytecode PoC functions (emit + run). They are now gated by
         # explicit configure flags, not an environment variable (ENV-2026-02): --enable-envelock-bcrun-unsafe
@@ -133,7 +130,27 @@ EXTENSION_SOURCES = ["config.m4", "php_envelock.h", "envelock.c", "envelock_cryp
                      "envelock_licence.c", "envelock_licence.h",
                      "envelock_clock.c", "envelock_clock.h",
                      "envelock_trusted_time.c", "envelock_trusted_time.h",
-                     "envelock_vm.c"]
+                     "envelock_vm.c", "envelock_blake3.h", "envelock_blake3.c",
+                     "envelock_blake3_dispatch.c", "envelock_blake3_portable.c",
+                     "envelock_blake3_sse2.c", "envelock_blake3_sse41.c", "envelock_blake3_avx2.c",
+                     "envelock_blake3_neon.c"]
+
+
+# The units that compile the vendored BLAKE3 (envelock_blake3.h), needed wherever envelock_crypto.c
+# is linked on its own.
+BLAKE3_UNITS = ["envelock_blake3.c", "envelock_blake3_dispatch.c", "envelock_blake3_portable.c",
+                "envelock_blake3_sse2.c", "envelock_blake3_sse41.c", "envelock_blake3_avx2.c",
+                "envelock_blake3_neon.c"]
+
+
+def copy_extension_tree(ext):
+    """What phpize builds from, into `ext`: EXTENSION_SOURCES, the per-version bytecode layer
+    (config.m4 selects the matching opcache/ directory) and the vendored BLAKE3 the
+    envelock_blake3*.c units compile (envelock_blake3.h). One helper for every build here."""
+    for name in EXTENSION_SOURCES:
+        shutil.copyfile(ROOT / "extension" / name, ext / name)
+    shutil.copytree(ROOT / "extension" / "opcache", ext / "opcache")
+    shutil.copytree(ROOT / "extension" / "third_party", ext / "third_party")
 
 
 def php(native, *arguments, extra_ini=(), identity=None, timeout=None):
@@ -997,9 +1014,11 @@ def core(tmp_path_factory):
         flags = shlex.split(
             subprocess.check_output(["pkg-config", "--cflags", "--libs", "libcrypto"], text=True)
         )
+        # envelock_crypto.c keys its caches with BLAKE3: its units come along (envelock_blake3.h).
+        blake3 = [str(ROOT / "extension" / name) for name in BLAKE3_UNITS]
         subprocess.run(
             ["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-O2",
-             str(ROOT / "extension/envelock_crypto.c"), "-o", str(path), *flags],
+             str(ROOT / "extension/envelock_crypto.c"), *blake3, "-o", str(path), *flags],
             check=True,
         )
         lib = str(path)
@@ -1405,6 +1424,12 @@ def test_php_refuses_debugging_extensions(native, tmp_path, module):
     assert result.returncode != 0 and f"Envelock: {module} is loaded" in result.stderr, result.stdout
     assert run(str(plain)).stdout == "plain"                              # plain PHP unaffected
     assert run("-d", "envelock.allow_debuggers=1", str(out / "index.php")).stdout == "app"
+    # The narrow allowlist: naming THIS module lets the package run; naming another one, or a word
+    # that merely contains it, does not.
+    assert run("-d", f"envelock.allow_debugger_modules=xdebug, {module}", str(out / "index.php")).stdout == "app"
+    for other in ("xdebug", f"{module}x", f"x{module}"):
+        refused = run("-d", f"envelock.allow_debugger_modules={other}", str(out / "index.php"))
+        assert refused.returncode != 0 and "allow_debugger_modules" in refused.stderr, (other, refused.stdout)
 
 
 def test_php_refuses_phpdbg(native, tmp_path):
@@ -2436,6 +2461,156 @@ def test_bytecode_refuses_a_tampered_image(native, tmp_path, byte):
     assert run.stdout.strip() == "bool(false)"
 
 
+def _emit_both(native, tmp_path):
+    """The same source emitted bound to the exact build and bound to the minor version."""
+    source = tmp_path / "app.php"
+    source.write_text(BYTECODE_SOURCE)
+    exact, minor = tmp_path / "exact.bin", tmp_path / "minor.bin"
+    emit = php(native, "-r",
+               "$e = envelock_bc_emit($argv[1]); $m = envelock_bc_emit($argv[1], true);"
+               "if ($e === false || $m === false) { exit(3); }"
+               "file_put_contents($argv[2], $e); file_put_contents($argv[3], $m);",
+               str(source), str(exact), str(minor))
+    assert emit.returncode == 0, emit.stderr[-2000:]
+    return bytearray(exact.read_bytes()), bytearray(minor.read_bytes())
+
+
+def test_bytecode_minor_compat_header_and_binding(native, tmp_path):
+    """--bytecode-compat minor (decision 2026-12-01): header byte 44 says what the image is bound to
+    (0 exact build, 1 minor version) and the identity before it is computed for that mode. Both run;
+    flipping the byte without the matching identity, any other value, or anything in 45..47 is
+    refused before a byte of the program is read."""
+    if _bytecode_available(native) != "yes":
+        pytest.skip("no bytecode layer for this PHP version")
+    exact, minor = _emit_both(native, tmp_path)
+    assert exact[44:48] == b"\x00\x00\x00\x00"
+    assert minor[44:48] == b"\x01\x00\x00\x00"
+    assert exact[12:44] != minor[12:44], "the minor identity must differ from the exact one"
+    assert exact[48:] == minor[48:], "only the binding differs; the program is the same"
+
+    plain = subprocess.run(["php", "-n", "-r", "require $argv[1];" + BYTECODE_ASSERTIONS,
+                            str(tmp_path / "app.php")],
+                           capture_output=True, text=True, check=False, env=php_environment())
+    assert plain.returncode == 0, plain.stderr[-2000:]
+
+    def run(blob, name):
+        path = tmp_path / name
+        path.write_bytes(bytes(blob))
+        return php(native, "-r", "$b = file_get_contents($argv[1]);"
+                   "if (!envelock_bc_run($b)) { echo 'REFUSED'; exit(0); }" + BYTECODE_ASSERTIONS, str(path))
+
+    for blob, name in ((exact, "exact"), (minor, "minor")):
+        result = run(blob, name + ".run")
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert result.stdout == plain.stdout, name
+
+    def tampered(blob, offset, value):
+        copy = bytearray(blob)
+        copy[offset] = value
+        return copy
+
+    for blob, label in ((tampered(exact, 44, 1), "exact image marked minor"),
+                        (tampered(minor, 44, 0), "minor image marked exact"),
+                        (tampered(minor, 44, 2), "unknown compat mode"),
+                        (tampered(exact, 45, 1), "reserved byte 45"),
+                        (tampered(minor, 47, 1), "reserved byte 47")):
+        result = run(blob, "tampered.run")
+        assert result.returncode == 0, (label, result.stderr[-2000:])
+        assert result.stdout == "REFUSED", label
+
+
+def test_bytecode_minor_compat_package_runs(native, tmp_path):
+    """pack --bytecode --bytecode-compat minor: the package runs like the exact one, records the
+    mode in envelock-package.json, and the option is refused without --bytecode or with an unknown
+    value (nothing is packed)."""
+    if _bytecode_available(native) != "yes":
+        pytest.skip("no bytecode layer for this PHP version")
+    output, deploy = bytecode_pack(native, tmp_path, "minorpkg", bytecode_compat="minor")
+    info = json.loads((output / "envelock-package.json").read_text())
+    assert info["bytecode"] is True and info["bytecode_compat"] == "minor"
+    deploy.mkdir(parents=True, exist_ok=True)
+    for file in BYTECODE_APP:
+        shutil.copyfile(output / file, deploy / file)
+    result = php(native, str(deploy / "use.php"))
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout == BYTECODE_EXPECTED
+
+    exact_out, _ = bytecode_pack(native, tmp_path, "exactpkg")
+    assert json.loads((exact_out / "envelock-package.json").read_text())["bytecode_compat"] == "exact"
+
+    source = tmp_path / "plain-src"
+    source.mkdir()
+    (source / "a.php").write_text("<?php echo 1;\n")
+    for kwargs, message in (({"bytecode_compat": "minor"}, "only applies with --bytecode"),
+                            ({"bytecode": True, "bytecode_compat": "patch",
+                              "deploy_root": tmp_path / "d"}, "must be exact or minor")):
+        out = tmp_path / ("refused-" + str(len(message)))
+        with pytest.raises(ValueError, match=message):
+            a.pack_tree(source, out, [a.recipient_public(native[3])], native[2], str(uuid.uuid4()),
+                        **kwargs)
+        assert not out.exists() or not any(out.iterdir())
+
+
+def _build_loader_for(prefix, workdir, flags):
+    """The extension built against the PHP in `prefix` (its own phpize and php-config)."""
+    ext = workdir / "extension"
+    ext.mkdir(parents=True)
+    copy_extension_tree(ext)
+    env = {k: v for k, v in os.environ.items() if k != "ENVELOCK_BCPOC"}
+    env["PATH"] = f"{prefix}/bin:" + env.get("PATH", "")
+    log = ""
+    for command in [[f"{prefix}/bin/phpize"],
+                    ["./configure", "--enable-envelock", f"--with-php-config={prefix}/bin/php-config", *flags],
+                    ["make", "-j2"]]:
+        result = subprocess.run(command, cwd=ext, text=True, capture_output=True, check=False, env=env)
+        log += result.stdout + result.stderr
+        if result.returncode:
+            pytest.fail("Native build failed:\n" + log[-12000:])
+    return ext / "modules" / "envelock.so"
+
+
+def test_bytecode_minor_compat_survives_a_patch_update(native, tmp_path):
+    """The point of --bytecode-compat minor: a package packed with one patch release (8.3.6) runs on
+    a later one of the same minor (8.3.36) with the same build options, where an exact-bound package
+    is refused. ENVELOCK_TEST_PHP_PATCH_PAIR="<older prefix>:<newer prefix>" (two PHP installs of
+    one minor, e.g. /opt/php/8.3.6-nts:/opt/php/8.3-nts); skipped without it."""
+    pair = os.getenv("ENVELOCK_TEST_PHP_PATCH_PAIR")
+    if not pair:
+        pytest.skip("ENVELOCK_TEST_PHP_PATCH_PAIR not set")
+    old_prefix, new_prefix = pair.split(":")
+    versions = [subprocess.run([f"{p}/bin/php", "-n", "-r", "echo PHP_VERSION;"], capture_output=True,
+                               text=True, check=True).stdout for p in (old_prefix, new_prefix)]
+    assert versions[0] != versions[1] and versions[0].split(".")[:2] == versions[1].split(".")[:2], versions
+    packer = _build_loader_for(old_prefix, tmp_path / "old", ["--enable-envelock-bcemit"])
+    server = _build_loader_for(new_prefix, tmp_path / "new", [])
+
+    def pack(name, compat):
+        source, output, deploy = (tmp_path / (name + "-src"), tmp_path / (name + "-out"),
+                                  tmp_path / "deploy")
+        source.mkdir()
+        for file, text in BYTECODE_APP.items():
+            (source / file).write_text(text)
+        if deploy.exists():                  # the previous package's copy: pack refuses to overwrite
+            shutil.rmtree(deploy)
+        a.pack_tree(source, output, [a.recipient_public(native[3])], native[2], str(uuid.uuid4()),
+                    bytecode=True, bytecode_php=f"{old_prefix}/bin/php", bytecode_loader=str(packer),
+                    deploy_root=deploy, bytecode_compat=compat)
+        deploy.mkdir(exist_ok=True)
+        for file in BYTECODE_APP:
+            shutil.copyfile(output / file, deploy / file)
+        return subprocess.run([f"{new_prefix}/bin/php", "-n", "-d", f"extension={server}",
+                               "-d", f"envelock.identity={native[4]}", "-d", "display_errors=stderr",
+                               str(deploy / "use.php")],
+                              capture_output=True, text=True, check=False, env=php_environment())
+
+    minor = pack("minor", "minor")
+    assert minor.returncode == 0, minor.stderr[-2000:]
+    assert minor.stdout == BYTECODE_EXPECTED
+    exact = pack("exact", "exact")
+    assert exact.returncode != 0 and exact.stdout != BYTECODE_EXPECTED
+    assert "does not match this PHP build" in exact.stdout + exact.stderr
+
+
 def test_bytecode_loader_requires_empty_interned_region(native, tmp_path):
     """ENV-2026-04: a shippable image carries NO interned strings — the serializer counts every
     interned string into str_size, and the loader requires str_size == 0. That invariant is what makes
@@ -2648,6 +2823,30 @@ def test_bytecode_auto_off_on_a_multi_developer_host(native, tmp_path):
     assert allowed.returncode == 0 and allowed.stdout == BYTECODE_EXPECTED
 
 
+def test_bytecode_allow_directive_accepts_auto(native, tmp_path):
+    """envelock.allow_bytecode=auto is the documented automatic mode, the same as leaving it empty.
+    It used to be read as a boolean, i.e. as 0, refusing bytecode on every host. Off refuses
+    everywhere with its own message (not the multi-developer one)."""
+    if _bytecode_available(native) != "yes":
+        pytest.skip("no bytecode layer for this PHP version")
+    output, deploy = bytecode_pack(native, tmp_path, "autodir")
+    deploy.mkdir(parents=True, exist_ok=True)
+    for file in BYTECODE_APP:
+        shutil.copyfile(output / file, deploy / file)
+    for value in ("auto", "AUTO", ""):
+        single = php(native, str(deploy / "use.php"), extra_ini=("-d", f"envelock.allow_bytecode={value}"))
+        assert single.returncode == 0 and single.stdout == BYTECODE_EXPECTED, (value, single.stderr)
+    owner_b = a.make_owner()
+    multi = tmp_path / "two-developers.bin"
+    write_identity(multi, [a.make_identity(native[3], native[2]), a.make_identity(native[3], owner_b)])
+    auto_multi = php(native, str(deploy / "use.php"), identity=multi,
+                     extra_ini=("-d", "envelock.allow_bytecode=auto"))
+    assert auto_multi.returncode != 0 and "trusts more than one developer" in auto_multi.stderr
+    for value in ("0", "off"):
+        off = php(native, str(deploy / "use.php"), extra_ini=("-d", f"envelock.allow_bytecode={value}"))
+        assert off.returncode != 0 and "envelock.allow_bytecode is off" in off.stderr, (value, off.stderr)
+
+
 def test_bytecode_package_ships_no_php_source(native, tmp_path):
     """No PHP text in the package: neither syntax nor the program's own identifiers."""
     if _bytecode_available(native) != "yes":
@@ -2817,16 +3016,33 @@ def test_bytecode_emits_in_batches(native, tmp_path, monkeypatch):
     assert result.stdout.strip().strip(",") == "0,35,63", result.stdout
 
 
-def test_bytecode_layer_refuses_to_build_under_zts():
-    """ENV-2026-03: the bytecode layer keeps per-process state (page arena, ZCG/ZCSG shim globals)
-    without thread-local storage, so it is not thread-safe. Every per-version opcache shim header
-    carries a hard #error under ZTS as the compile-time backstop; config.m4 and the build scripts also
-    drop the layer for a thread-safe engine so a ZTS build still succeeds (source-only)."""
-    shim_dirs = sorted((ROOT / "extension" / "opcache").glob("php*"))
-    assert shim_dirs, "no per-version bytecode layers found"
-    for d in shim_dirs:
-        header = (d / "envelock_accel_shim.h").read_text()
-        assert "#ifdef ZTS" in header and "ENV-2026-03" in header and "# error" in header, d.name
+def test_bytecode_layer_state_is_thread_local_under_zts():
+    """ENV-2026-03, lifted: a thread-safe loader runs bytecode packages. That holds only while every
+    piece of state the layer keeps is per thread under ZTS -- the shim globals, the walk's bounds and
+    bookkeeping (the BC-5 checks: shared, one thread's load would move another's bounds), the arena,
+    the build identity -- the fault guard is per thread with its handlers installed once, and the
+    emitter (which swaps process-global engine hooks) runs only in the single-threaded CLI. Pin it in
+    every per-version layer, so a regenerated layer cannot quietly bring a shared global back."""
+    harden = (ROOT / "extension" / "opcache" / "envelock_bc_harden.h").read_text(encoding="utf-8")
+    for name in ("envelock_fc_base", "envelock_fc_size", "envelock_fc_class", "envelock_fc_tables",
+                 "envelock_fc_owner", "envelock_fc_live", "envelock_fc_enum_root"):
+        assert re.search(r"^ZEND_TLS [^;]*\b" + name + r"\b", harden, re.M), name
+    assert not re.search(r"^static (?!inline|zend_always_inline|void|bool envelock_fc_[a-z_]+\(|const char \*envelock_fc_[a-z_]+\()"
+                         r"[^(]*;", harden, re.M), "a plain static variable in envelock_bc_harden.h"
+    layers = sorted((ROOT / "extension" / "opcache").glob("php*"))
+    assert layers, "no per-version bytecode layers found"
+    for d in layers:
+        header = (d / "envelock_accel_shim.h").read_text(encoding="utf-8")
+        assert "extern ZEND_EXT_TLS envelock_accel_globals envelock_ag;" in header, d.name
+        assert "extern ZEND_EXT_TLS envelock_accel_shared_globals envelock_sag;" in header, d.name
+        assert "# error" not in header.split("ENV-2026-03", 1)[1][:600], d.name
+        arena = (d / "envelock_arena.c").read_text(encoding="utf-8")
+        assert "ZEND_EXT_TLS envelock_accel_globals envelock_ag;" in arena
+        assert "ZEND_TLS char *arena_base" in arena and "ZEND_TLS size_t arena_capacity" in arena
+        bc = (d / "envelock_bc.c").read_text(encoding="utf-8")
+        assert "envelock_bc_thread_guard" in bc and "TSRM_TLS_MODEL_ATTR" in bc, d.name
+        assert 'strcmp(sapi_module.name, "cli") != 0' in bc, d.name
+        assert "ZEND_TLS char envelock_bc_identity_hex" in bc and "ZEND_TLS zend_mm_heap *envelock_zero_heap" in bc
 
 
 def _build_loader_variant(tmp_path, subdir, configure_flags):
@@ -2837,9 +3053,7 @@ def _build_loader_variant(tmp_path, subdir, configure_flags):
         pytest.skip("native PHP build unavailable")
     ext = tmp_path / subdir
     ext.mkdir()
-    for name in EXTENSION_SOURCES:
-        shutil.copyfile(ROOT / "extension" / name, ext / name)
-    shutil.copytree(ROOT / "extension" / "opcache", ext / "opcache")
+    copy_extension_tree(ext)
     # The env var is deliberately NOT how the PoC is enabled any more (ENV-2026-02); clear it so an
     # inherited value cannot change what this variant builds.
     build_env = {k: v for k, v in os.environ.items() if k != "ENVELOCK_BCPOC"}
@@ -2869,20 +3083,14 @@ def test_server_loader_exposes_no_bytecode_emit_or_run_surface(tmp_path):
     never by an inherited ENVELOCK_BCPOC environment variable, and -fvisibility=hidden (which hides them
     from nm -D) must not be mistaken for them being absent. A server loader (no bc flags) exposes
     NEITHER; the pack-side build (--enable-envelock-bcemit) exposes the emitter but NOT the runner (the
-    RCE surface); only the test build (--enable-envelock-bcrun-unsafe) exposes the runner.
-    On a thread-safe (ZTS) PHP the bytecode layer is left out of every build (ENV-2026-03: it is not
-    thread-safe), so there the pack-side build exposes neither: --bytecode packs need an NTS PHP."""
+    RCE surface); only the test build (--enable-envelock-bcrun-unsafe) exposes the runner. The same on
+    a thread-safe PHP, whose layer is per-thread since ENV-2026-03 was lifted."""
     server = _build_loader_variant(tmp_path, "srv", [])
     assert not _exposes(server, "envelock_bc_emit"), "server loader must not expose the emitter"
     assert not _exposes(server, "envelock_bc_run"), "server loader must not expose the runner"
 
     packer = _build_loader_variant(tmp_path, "packer", ["--enable-envelock-bcemit"])
-    zts = subprocess.run(["php", "-n", "-r", "echo PHP_ZTS ? '1' : '0';"],
-                         text=True, capture_output=True, check=True).stdout.strip() == "1"
-    if zts:
-        assert not _exposes(packer, "envelock_bc_emit"), "ZTS: the bytecode layer must be left out"
-    else:
-        assert _exposes(packer, "envelock_bc_emit"), "pack build must expose the emitter"
+    assert _exposes(packer, "envelock_bc_emit"), "pack build must expose the emitter"
     assert not _exposes(packer, "envelock_bc_run"), "pack build must NOT expose the RCE runner"
 
 
@@ -2891,9 +3099,7 @@ def build_unstripped_extension(tmp_path):
     skip_without_posix_build_tools("build an unstripped module")
     ext = tmp_path / "unstripped"
     ext.mkdir()
-    for name in EXTENSION_SOURCES:
-        shutil.copyfile(ROOT / "extension" / name, ext / name)
-    shutil.copytree(ROOT / "extension" / "opcache", ext / "opcache")
+    copy_extension_tree(ext)
     log = ""
     # This helper's callers exercise the pack/test-only envelock_bc_emit/run, gated by explicit
     # configure flags (ENV-2026-02); a server loader is built with neither.
@@ -2919,12 +3125,6 @@ def test_bytecode_emitter_destroys_its_translation_table_inside_the_request(tmp_
     that was broken — the table must be destroyed by the emitter, inside the request."""
     if shutil.which("gdb") is None:
         pytest.skip("gdb is needed to read the call stack")
-    # A thread-safe PHP builds no bytecode layer (ENV-2026-03), so there is no emitter to follow; this
-    # test ran there only once gdb happened to be installed, and failed for that reason alone.
-    zts = subprocess.run(["php", "-n", "-r", "echo PHP_ZTS ? 1 : 0;"], capture_output=True, text=True,
-                         check=False, env=php_environment()).stdout.strip() == "1"
-    if zts:
-        pytest.skip("no bytecode layer on a thread-safe PHP")
     module = build_unstripped_extension(tmp_path)
     source = tmp_path / "app.php"
     source.write_text(BYTECODE_APP["app.php"])
@@ -4186,11 +4386,9 @@ def test_o8_machine_fingerprint_agrees_between_encoder_and_loader(native):
     mismatch — so the pair is compared directly, on this host, instead of being assumed."""
     got = php(native, "-r", "echo envelock_machine_fingerprint();")
     assert got.returncode == 0, got.stderr
-    if PHP_WINDOWS:
-        # Machine binding is not implemented by the Windows loader: it reports no identity, so a
-        # machine-bound licence is refused there (fail closed; see the refusal test below).
-        assert got.stdout == "", got.stdout
-        return
+    if PHP_WINDOWS and sys.platform != "win32":
+        # A Windows loader under Wine reads Wine's registry and adapters, the encoder here Linux's.
+        pytest.skip("the Windows loader runs under Wine; compared on Windows itself")
     try:
         expected = a.machine_fingerprint().hex()
     except ValueError:
@@ -4298,10 +4496,10 @@ def test_o8_licence_bound_to_another_machine_is_refused(native, tmp_path):
     result = _licence_php(native, out,
                           a.issue_licence(native[2], machine=b"\x11" * 32))
     assert result.returncode != 0
-    # Windows and macOS loaders: no machine identity at all (the fingerprint reads Linux-only
-    # sources), so every machine-bound licence is refused for want of an identity, not a mismatch.
-    expected = "reports no machine identity" if (PHP_WINDOWS or PHP_MACOS) else "different machine"
-    assert expected in result.stderr, result.stderr
+    # Every system has a machine identity from the release after 1.2.0 (Linux machine-id and MACs,
+    # Windows MachineGuid and MACs, macOS hardware UUID): a constant that is not this host's is a
+    # mismatch.
+    assert "different machine" in result.stderr, result.stderr
 
 
 def test_o8_licence_bound_to_this_machine_is_accepted(native, tmp_path):
@@ -4406,15 +4604,7 @@ def test_o8_domain_binding_follows_server_name_not_a_spoofed_host_header(native,
     own host name — which would refuse every domain-bound licence on a web server while looking exactly
     like a wrong licence."""
     out = package(native, tmp_path, {"index.php": "<?php echo 'O8-DOMAIN-OK';"})
-    if PHP_WINDOWS:
-        # The Windows loader has no host lookup: a domain-bound licence is refused whatever the server
-        # name or Host header (fail closed), including for the name it actually serves.
-        refused = _serve_with_licence(
-            native, out, a.issue_licence(native[2], domain=a.domain_hash("127.0.0.1")),
-            [("honest", "127.0.0.1"), ("spoof", "app.example.com")])
-        for label, body in refused.items():
-            assert "reports no host name" in body, (label, body)
-        return
+    # (The Windows loader reads SERVER_NAME as well from the release after 1.2.0.)
     # Bound to the host the server actually serves (SERVER_NAME = the bind host). A forged Host header
     # must NOT change the verdict: every request runs.
     served = _serve_with_licence(
@@ -4471,6 +4661,143 @@ def test_o8_constraints_can_be_combined(native, tmp_path):
     if socket.gethostname() != "cli.example":
         assert wrong.returncode != 0
         assert "different domain" in wrong.stderr, wrong.stderr
+
+
+# ---------------------------------------------------------------------------
+# Licence format 2 (decision 2026-12-01): several domains, the host's IP being one of a list
+# (IPv4 or IPv6), licences bound to one project, several licence files.
+# ---------------------------------------------------------------------------
+
+def _licence_files_php(native, out, blobs, name="index.php"):
+    """Run one packaged file with several licence files in envelock.licence (PATH_SEPARATOR list)."""
+    paths = []
+    for index, blob in enumerate(blobs):
+        path = out.parent / f"licence-{index}.bin"
+        path.write_bytes(blob)
+        paths.append(str(path))
+    sep = ";" if PHP_WINDOWS else ":"
+    return php(native, out / name, extra_ini=(f"-denvelock.licence={sep.join(paths)}",))
+
+
+def test_o8_v2_domains_any_one_matches(native, tmp_path):
+    """Format 2 lists several served names; the server's must be one of them. Under the CLI SAPI the
+    loader compares the machine's own name."""
+    if PHP_WINDOWS and sys.platform != "win32":
+        pytest.skip("the Windows loader under Wine reports Wine's computer name")
+    out = package(native, tmp_path, {"index.php": "<?php echo 'V2-DOMAIN-OK';"})
+    own = a.host_domain()
+    good = a.issue_licence(native[2], domains=[a.domain_hash("first.example"), a.domain_hash(own)])
+    assert good[8] == 2
+    result = _licence_php(native, out, good)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "V2-DOMAIN-OK"
+    bad = a.issue_licence(native[2], domains=[a.domain_hash("first.example"),
+                                              a.domain_hash("second.example")])
+    result = _licence_php(native, out, bad)
+    assert result.returncode != 0 and "different domain" in result.stderr, result.stderr
+
+
+def test_o8_v2_ip_one_of_the_hosts_addresses(native, tmp_path):
+    """Format 2 lists addresses; one of the server's (IPv4 or IPv6) must be listed. Each of this
+    host's addresses is accepted ON ITS OWN, which proves the loader and the encoder write and hash
+    every address the same way (IPv6 included, where the host has one)."""
+    if PHP_WINDOWS and sys.platform != "win32":
+        pytest.skip("the Windows loader under Wine lists Wine's addresses")
+    addresses = a.host_addresses()
+    if not addresses:
+        pytest.skip("this host has no address a licence can list")
+    out = package(native, tmp_path, {"index.php": "<?php echo 'V2-IP-OK';"})
+    for address in addresses:
+        blob = a.issue_licence(native[2], ips=[a.ip_address_hash("203.0.113.77"),
+                                               a.ip_address_hash(address)])
+        result = _licence_php(native, out, blob)
+        assert result.returncode == 0, (address, result.stderr)
+        assert result.stdout == "V2-IP-OK"
+    strangers = [a.ip_address_hash(x) for x in ("203.0.113.77", "2001:db8::77", "198.51.100.9")
+                 if x not in addresses]
+    result = _licence_php(native, out, a.issue_licence(native[2], ips=strangers))
+    assert result.returncode != 0 and "different IP addresses" in result.stderr, result.stderr
+
+
+def test_o8_v2_licence_bound_to_a_project_binds_only_that_project(native, tmp_path):
+    """A licence bound to project A refuses A's files when it does not hold (here: bound to another
+    machine), and does not touch project B's files on the same server. One that holds lets A run."""
+    project_a, project_b = str(uuid.uuid4()), str(uuid.uuid4())
+    out_a = package(native, tmp_path, {"index.php": "<?php echo 'A-OK';"}, project=project_a)
+    out_b = package(native, tmp_path, {"index.php": "<?php echo 'B-OK';"}, project=project_b)
+    foreign = a.issue_licence(native[2], machine=b"\x11" * 32, project=uuid.UUID(project_a).bytes)
+    refused = _licence_php(native, out_a, foreign)
+    assert refused.returncode != 0 and "different machine" in refused.stderr, refused.stderr
+    untouched = _licence_php(native, out_b, foreign)
+    assert untouched.returncode == 0, untouched.stderr
+    assert untouched.stdout == "B-OK"
+    holds = a.issue_licence(native[2], expires=int(time.time()) + 3600,
+                            project=uuid.UUID(project_a).bytes)
+    ran = _licence_php(native, out_a, holds)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout == "A-OK"
+
+
+def test_o8_several_licence_files(native, tmp_path):
+    """envelock.licence names several files: one for every project and one per project. Each applies
+    to its files; a licence for every project that does not hold refuses everything, as before; an
+    unusable file (unsigned, damaged) refuses everything (fail closed)."""
+    project_a, project_b = str(uuid.uuid4()), str(uuid.uuid4())
+    out_a = package(native, tmp_path, {"index.php": "<?php echo 'A-OK';"}, project=project_a)
+    out_b = package(native, tmp_path, {"index.php": "<?php echo 'B-OK';"}, project=project_b)
+    everyone = a.issue_licence(native[2], expires=int(time.time()) + 3600)
+    only_a_elsewhere = a.issue_licence(native[2], machine=b"\x11" * 32, project=uuid.UUID(project_a).bytes)
+    result = _licence_files_php(native, out_a, [everyone, only_a_elsewhere])
+    assert result.returncode != 0 and "different machine" in result.stderr, result.stderr
+    result = _licence_files_php(native, out_b, [everyone, only_a_elsewhere])
+    assert result.returncode == 0 and result.stdout == "B-OK", result.stderr
+    # The licence for every project does not hold: both projects are refused.
+    everyone_elsewhere = a.issue_licence(native[2], machine=b"\x11" * 32)
+    result = _licence_files_php(native, out_b, [everyone_elsewhere,
+                                                a.issue_licence(native[2], project=uuid.UUID(project_b).bytes,
+                                                                expires=int(time.time()) + 3600)])
+    assert result.returncode != 0 and "different machine" in result.stderr, result.stderr
+    # A damaged file in the list: everything refused.
+    damaged = bytearray(everyone)
+    damaged[20] ^= 0x01
+    result = _licence_files_php(native, out_b, [bytes(damaged), everyone])
+    assert result.returncode != 0 and "license rejected" in result.stderr, result.stderr
+
+
+def test_o8_v2_malformed_licences_are_refused(native, tmp_path):
+    """Format 2 is parsed strictly and fails closed: a count that does not match the size, an
+    all-zero entry, a field bit without its data (or data without its bit) -- each re-signed so the
+    signature is valid and only the layout is wrong."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(native[2]["signing_private"]))
+    out = package(native, tmp_path, {"index.php": "<?php echo 'X';"})
+    good = a.issue_licence(native[2], domains=[a.domain_hash("a.example"), a.domain_hash("b.example")],
+                           expires=int(time.time()) + 3600)
+    body = bytearray(good[:-64])
+
+    def signed(b):
+        return bytes(b) + sk.sign(bytes(b))
+
+    cases = {}
+    wrong_count = bytearray(body)
+    wrong_count[66] = 3                                    # says three domains, carries two
+    cases["count"] = signed(wrong_count)
+    zero_entry = bytearray(body)
+    zero_entry[68:100] = b"\x00" * 32
+    cases["zero entry"] = signed(zero_entry)
+    no_bit = bytearray(body)
+    no_bit[9] &= ~0x04                                     # domains listed, DOMAIN bit cleared
+    cases["bit"] = signed(no_bit)
+    project_bit = bytearray(body)
+    project_bit[9] |= 0x10                                 # PROJECT bit, all-zero project
+    cases["project bit"] = signed(project_bit)
+    unknown_bit = bytearray(body)
+    unknown_bit[9] |= 0x20
+    cases["unknown bit"] = signed(unknown_bit)
+    for label, blob in cases.items():
+        result = _licence_php(native, out, blob)
+        assert result.returncode != 0, label
+        assert "malformed" in result.stderr or "wrong size" in result.stderr, (label, result.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -4728,6 +5055,22 @@ def test_o8_unreachable_trusted_time_does_not_break_the_site(native, tmp_path):
         "-denvelock.trusted_time_timeout=3"))
     assert result.returncode == 0, result.stderr
     assert result.stdout == "O8-TT-OK"
+
+
+def test_o8_required_trusted_time_fails_closed(native, tmp_path):
+    """envelock.trusted_time_required=1 is the opt-in opposite: with a license in force, an unreadable
+    trusted-time source (or none configured) refuses protected files instead of degrading to the
+    local clock. Without a license there is no expiry to bound, so nothing changes."""
+    out = package(native, tmp_path, {"index.php": "<?php echo 'O8-TT-OK';"})
+    lic = out.parent / "licence-tt-required.bin"
+    lic.write_bytes(a.issue_licence(native[2], expires=int(time.time()) + 3600))
+    required = ("-denvelock.trusted_time_required=1",)
+    for source in (("-denvelock.trusted_time=envelock-no-existe.invalid", "-denvelock.trusted_time_timeout=3"), ()):
+        refused = php(native, out / "index.php", extra_ini=(f"-denvelock.licence={lic}", *source, *required))
+        assert refused.returncode != 0 and "trusted_time_required" in refused.stderr, (source, refused.stdout)
+        assert "O8-TT-OK" not in refused.stdout
+    unlicensed = php(native, out / "index.php", extra_ini=required)
+    assert unlicensed.returncode == 0 and unlicensed.stdout == "O8-TT-OK", unlicensed.stderr
 
 
 def test_o8_trusted_time_is_not_a_userland_function(native):
@@ -6311,6 +6654,168 @@ def test_manifest_fastpath_cannot_reattribute_another_developers_file(native, tm
     assert "include protection" in result.stderr, result.stderr
 
 
+# --- the runtime manifest's fast index (envelock-manifest-blake3.bin) ------------------------------
+# With a BLAKE3 cache digest the loader seeds its fast path from the index pack writes next to the
+# manifest, by the digest it computes anyway, instead of hashing every file again with SHA-256. The
+# index carries no signature: the signed manifest lists it, and the loader uses it only if its bytes
+# match that entry. These tests pin that it is used, that it is trusted only through the manifest,
+# and that everything else (other digests, older packages, the per-request checks) is unchanged.
+CACHE_BLAKE3 = ("-d", "envelock.cache_digest=blake3")
+CACHE_SHA256 = ("-d", "envelock.cache_digest=sha256")
+CACHE_BLAKE2B = ("-d", "envelock.cache_digest=blake2b")
+
+
+def _cache_digest_name(native, extra_ini=()):
+    got = php(native, "-r", "ob_start(); phpinfo(INFO_MODULES); "
+              "preg_match('/Verification cache digest => (.*)/', ob_get_clean(), $m); echo $m[1];",
+              extra_ini=extra_ini)
+    assert got.returncode == 0, got.stderr
+    return got.stdout.strip()
+
+
+def _rewrite_manifest(path, owner, replace):
+    """Re-sign envelock-manifest.bin with `replace` (relative path -> new SHA-256, or None to drop
+    the entry) applied, as a developer who packed it that way would have signed it."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    body = path.read_bytes()[:-64]
+    count, off, entries, kept = int.from_bytes(body[50:54], "big"), 54, b"", 0
+    for _ in range(count):
+        plen = int.from_bytes(body[off:off + 2], "big")
+        rel, digest = body[off + 2:off + 2 + plen], body[off + 2 + plen:off + 34 + plen]
+        off += 34 + plen
+        if rel in replace:
+            digest = replace[rel]
+            if digest is None:
+                continue
+        entries += plen.to_bytes(2, "big") + rel + digest
+        kept += 1
+    body = body[:50] + kept.to_bytes(4, "big") + entries
+    key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(owner["signing_private"]))
+    path.write_bytes(body + key.sign(body))
+
+
+def _swap_in_fast_index(out, old_digest, new_digest):
+    """Replace one BLAKE3 digest in the package's fast index; returns the index's new bytes."""
+    index = out / a.MANIFEST_FAST_NAME
+    raw = index.read_bytes()
+    assert raw.count(old_digest) == 1
+    raw = raw.replace(old_digest, new_digest)
+    index.write_bytes(raw)
+    return raw
+
+
+def _vouched_only_by_the_index(native, tmp_path):
+    """A package whose lib.php has a broken signature (its last byte flipped: the GCM tag still
+    authenticates the content) and whose fast index -- but NOT the manifest's own SHA-256 entry --
+    lists the broken bytes. Only a loader that seeds from the index runs lib.php."""
+    out = package(native, tmp_path, {"index.php": "<?php require __DIR__.'/lib.php'; echo f();",
+                                      "lib.php": "<?php function f(){return 'VOUCHED';}"},
+                  enforce_manifest=True)
+    lib = out / "lib.php"
+    blake3 = a.blake3_hasher()
+    original = lib.read_bytes()
+    broken = bytearray(original)
+    broken[-1] ^= 1                                  # inside the Ed25519 signature
+    lib.write_bytes(bytes(broken))
+    raw = _swap_in_fast_index(out, blake3(original).digest(), blake3(bytes(broken)).digest())
+    _rewrite_manifest(out / a.MANIFEST_BIN_NAME, native[2],
+                      {a.MANIFEST_FAST_NAME.encode(): hashlib.sha256(raw).digest()})
+    return out
+
+
+def test_cache_digest_names_and_auto(native):
+    """Each envelock.cache_digest value selects its digest, and auto picks SHA-256 on a CPU with SHA
+    instructions and BLAKE3 elsewhere (x86 Linux: the sha_ni CPU flag)."""
+    assert _cache_digest_name(native, CACHE_BLAKE3) == "BLAKE3-256"
+    assert _cache_digest_name(native, CACHE_SHA256) == "SHA-256"
+    assert _cache_digest_name(native, CACHE_BLAKE2B).startswith("BLAKE2b-256")
+    cpuinfo = Path("/proc/cpuinfo")
+    if not cpuinfo.is_file() or "flags" not in cpuinfo.read_text(errors="replace"):
+        pytest.skip("no x86 CPU flags to predict auto's choice")
+    has_sha = " sha_ni" in cpuinfo.read_text(errors="replace")
+    assert _cache_digest_name(native) == ("SHA-256" if has_sha else "BLAKE3-256")
+
+
+def test_fast_index_runs_under_every_cache_digest(native, tmp_path):
+    """The same --enforce-manifest package runs identically whatever digest keys the caches: the
+    index changes only how a cold file finds its seed."""
+    out = package(native, tmp_path, {"index.php": "<?php require __DIR__.'/a/lib.php'; echo f(), g();",
+                                      "a/lib.php": "<?php function f(){return 'F';} function g(){return 'G';}"},
+                  enforce_manifest=True)
+    assert (out / a.MANIFEST_FAST_NAME).is_file()
+    for ini in ((), CACHE_BLAKE3, CACHE_SHA256, CACHE_BLAKE2B, (*CACHE_BLAKE3, *FASTPATH_OFF)):
+        result = php(native, out / "index.php", extra_ini=ini)
+        assert result.returncode == 0 and result.stdout == "FG", (ini, result.stdout, result.stderr)
+
+
+def test_fast_index_seeds_by_the_loaders_own_blake3(native, tmp_path):
+    """Proof the index is what seeds a BLAKE3 worker: a container vouched for ONLY by the index runs
+    under the BLAKE3 cache digest (so the loader's BLAKE3 of those bytes equals the encoder's), and
+    is refused by the SHA-256 one, whose seeds are the manifest's own entries, and with the fast
+    path off. The same trust as the SHA-256 fast path: the developer's signed manifest vouches for it."""
+    out = _vouched_only_by_the_index(native, tmp_path)
+    vouched = php(native, out / "index.php", extra_ini=CACHE_BLAKE3)
+    assert vouched.returncode == 0 and vouched.stdout == "VOUCHED", vouched.stderr
+    for ini in (CACHE_SHA256, (*CACHE_BLAKE3, *FASTPATH_OFF)):
+        refused = php(native, out / "index.php", extra_ini=ini)
+        assert refused.returncode != 0 and "VOUCHED" not in refused.stdout, (ini, refused.stdout)
+
+
+def test_fast_index_is_trusted_only_through_the_signed_manifest(native, tmp_path):
+    """The index has no signature of its own: bytes the signed manifest does not list for it are
+    ignored. Here the index vouches for a broken container but the manifest still lists the original
+    index, so the broken file takes its own (failing) signature check. An index altered on an intact
+    package is ignored the same way, and the package still runs on the manifest's SHA-256 entries."""
+    out = package(native, tmp_path, {"index.php": "<?php require __DIR__.'/lib.php'; echo f();",
+                                      "lib.php": "<?php function f(){return 'INTACT';}"},
+                  enforce_manifest=True)
+    lib = out / "lib.php"
+    blake3 = a.blake3_hasher()
+    original = lib.read_bytes()
+    broken = bytearray(original)
+    broken[-1] ^= 1
+    lib.write_bytes(bytes(broken))
+    _swap_in_fast_index(out, blake3(original).digest(), blake3(bytes(broken)).digest())
+    refused = php(native, out / "index.php", extra_ini=CACHE_BLAKE3)
+    assert refused.returncode != 0 and "INTACT" not in refused.stdout, refused.stdout
+    lib.write_bytes(original)                                    # intact files, tampered index
+    intact = php(native, out / "index.php", extra_ini=CACHE_BLAKE3)
+    assert intact.returncode == 0 and intact.stdout == "INTACT", intact.stderr
+
+
+def test_fast_index_is_enforced_like_any_listed_file(native, tmp_path):
+    """The manifest lists the index, so deleting it fails the request closed like any listed file."""
+    out = package(native, tmp_path, {"index.php": "<?php echo 'X';"}, enforce_manifest=True)
+    (out / a.MANIFEST_FAST_NAME).unlink()
+    for ini in (CACHE_BLAKE3, CACHE_SHA256):
+        result = php(native, out / "index.php", extra_ini=ini)
+        assert result.returncode != 0 and "manifest enforcement" in result.stderr, (ini, result.stderr)
+
+
+def test_package_without_fast_index_still_runs(native, tmp_path):
+    """A package packed before the index existed (no index file, not in the manifest) runs under the
+    BLAKE3 cache digest through the manifest's SHA-256 entries, as before."""
+    out = package(native, tmp_path, {"index.php": "<?php require __DIR__.'/lib.php'; echo f();",
+                                      "lib.php": "<?php function f(){return 'OLD';}"},
+                  enforce_manifest=True)
+    _rewrite_manifest(out / a.MANIFEST_BIN_NAME, native[2], {a.MANIFEST_FAST_NAME.encode(): None})
+    (out / a.MANIFEST_FAST_NAME).unlink()
+    for ini in ((), CACHE_BLAKE3, CACHE_SHA256):
+        result = php(native, out / "index.php", extra_ini=ini)
+        assert result.returncode == 0 and result.stdout == "OLD", (ini, result.stderr)
+
+
+def test_loader_exports_no_blake3_symbol(native):
+    """The vendored BLAKE3 marks its API visibility("default"); envelock_blake3.h empties that, so
+    nothing of it is exported for another module to bind to (or to take the place of)."""
+    nm = shutil.which("nm")
+    if nm is None or sys.platform == "darwin":
+        pytest.skip("needs GNU nm on an ELF module")
+    exported = subprocess.run([nm, "-D", "--defined-only", str(native[1])], capture_output=True,
+                              text=True, check=True).stdout
+    assert "blake3" not in exported.lower(), exported
+
+
 def _vm_loop_program():
     """A one-instruction infinite loop: JMP -5 (opcode 0x06, signed 32-bit relative offset)."""
     code = b"\x06" + ((-5) & 0xFFFFFFFF).to_bytes(4, "big")
@@ -6388,6 +6893,33 @@ def test_o8_clock_state_is_never_written_through_a_hardlink(native, tmp_path):
               extra_ini=("-d", f"envelock.licence={licence}", "-d", f"envelock.clock_state={fresh}"))
     assert run.returncode == 0 and run.stdout == "CLK", run.stderr
     assert fresh.is_file() and fresh.stat().st_size > 0    # a normal path is still recorded
+
+
+def test_identity_through_symlinks_only_with_the_directive_and_a_root_owned_file(native, tmp_path):
+    """A Kubernetes secret is a chain of symlinks (identity -> ..data/identity, ..data -> a versioned
+    folder). By default a symlinked identity is refused (ENV-2026-31). With
+    envelock.identity_follow_symlinks=1 it is read, provided the file it leads to is owned by root and
+    0400/0600: a symlink anyone could plant cannot lead to such a file."""
+    if os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        pytest.skip("needs POSIX and root (to make the root-owned secret and a non-root one)")
+    out = package(native, tmp_path, {"index.php": "<?php echo 'K8S';"})
+    version = tmp_path / "secret" / "..2026_12_01_10_00_00.1"
+    version.mkdir(parents=True)
+    real = version / "identity.bin"
+    real.write_bytes(native[4].read_bytes())
+    os.chmod(real, 0o400)
+    os.symlink(version.name, tmp_path / "secret" / "..data")
+    link = tmp_path / "secret" / "identity.bin"
+    os.symlink("..data/identity.bin", link)
+    follow = ("-d", "envelock.identity_follow_symlinks=1")
+    refused = php(native, out / "index.php", identity=link)
+    assert refused.returncode != 0 and "K8S" not in refused.stdout, refused.stdout
+    assert "identity_follow_symlinks" in refused.stderr, refused.stderr
+    allowed = php(native, out / "index.php", identity=link, extra_ini=follow)
+    assert allowed.returncode == 0 and allowed.stdout == "K8S", allowed.stderr
+    os.chown(real, 65534, 65534)                       # not root: refused even through the directive
+    not_root = php(native, out / "index.php", identity=link, extra_ini=follow)
+    assert not_root.returncode != 0 and "owned by root" in not_root.stderr, not_root.stderr
 
 
 def test_identity_with_a_small_order_signing_key_is_refused(native, tmp_path):

@@ -80,8 +80,9 @@ python encoder/envelock.py init-owner --out private/owner.enc.json --with-recove
 
 Se te pedirá una contraseña; con ella se cifra el fichero de la clave en el disco. (Para una
 ejecución desatendida, pon la contraseña en un fichero y apunta `ENVELOCK_PASSWORD_FILE` a él.)
-`--with-recovery` añade una clave de reserva para que puedas rotar la clave de firma más adelante
-sin recompilar nada.
+`--with-recovery` (el valor por defecto, escrito aquí) añade una clave de reserva para que puedas
+rotar la clave de firma más adelante sin recompilar nada; el comando te dice cómo llevarla a un
+fichero que guardes sin conexión.
 
 ---
 

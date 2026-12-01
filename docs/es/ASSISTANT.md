@@ -66,7 +66,7 @@ olvidó); *Ahora no* abre el resto del asistente sin el almacén.
 | Proyectos → *Nuevo proyecto* | `envelock.py project new NAME` |
 | Proyectos → *Importar desde un paquete…* | `envelock.py project import <package folder>` (conserva su UUID y las opciones registradas) |
 | Proyectos → *Guardar* | `envelock.py project set NAME --source … --output … --owner-key … --recipient-key … <options>` |
-| Proyectos → *Opciones recomendadas* | `envelock.py recommend --source <folder>` (se aplican a las casillas, salvo el modo bytecode; revisa y Guarda) |
+| Proyectos → *Opciones recomendadas* | `envelock.py recommend --source <folder>` (se aplican a las casillas; el modo bytecode, solo si el proyecto ya indica su php, el loader con emisor y la ruta de despliegue; revisa y Guarda) |
 | Proyectos → *Cifrar ahora* | `envelock.py project pack NAME` |
 | Almacén → *Nueva clave de firma* / *Nueva clave de servidor* | `envelock.py store add-owner --label L` / `store add-recipient --label L` |
 | Almacén → *Importar fichero de clave…* | `envelock.py store import-key FILE...` (owner, recipient, `.pub.json`, desarrollador; cifrados o no) |
@@ -95,8 +95,10 @@ guardado, para que cada versión siguiente sea un clic:
 3. **Opciones recomendadas**: las casillas y las exclusiones toman lo que `recommend` considera seguro
    para esa carpeta (las opciones que el editor no tiene como casilla, como la ofuscación de nombres o el
    aplanado, se muestran bajo las casillas, con *Quitar estas*). Revísalas y pulsa **Guardar**. El modo
-   bytecode nunca se activa aquí, aunque `recommend` lo sugiera: necesita una ruta de despliegue y un PHP
-   igual al del servidor que solo puedes preparar tú (línea de comandos).
+   bytecode solo se activa aquí cuando `recommend` lo sugiere Y el proyecto ya indica las tres cosas que
+   solo puedes preparar tú: un php de la compilación exacta del servidor, un loader de empaquetado con el
+   emisor y la ruta de despliegue (línea de comandos, `project set`); el mensaje tras aplicar dice qué
+   caso fue.
 4. **Cifrar ahora**: el asistente comprueba PHP cuando una opción lo necesita (y en Windows ofrece
    descargarlo), pide la contraseña de la clave de firma si tiene, cifra y anota la versión en el proyecto
    (*Última versión*, bajo el editor). La carpeta de salida tiene que ser nueva o estar vacía: para la
@@ -146,7 +148,7 @@ Repite *Crear clave de servidor* y *Exportar clave pública* para cada servidor 
 | Protección de includes | opcional; los ficheros protegidos solo se ejecutan como punto de entrada o desde código protegido del mismo proyecto | `--include-protection` |
 | Rechazar auto_prepend/append | opcional | `--no-prepend` |
 | Rechazar FFI/dl() | opcional; se niega a ejecutar mientras FFI o `dl()` estén al alcance (pueden leer el código descifrado de la memoria); solo para apps que no necesitan ninguno de los dos | `--no-ffi` |
-| Árbol sellado | opcional; rechaza cualquier PHP en claro bajo la carpeta del paquete y `eval()` mientras el paquete está activo; solo cuando todos los `.php` del árbol están protegidos y la app no usa `eval()` | `--sealed` |
+| Árbol sellado | opcional; mientras el paquete está activo, rechaza `eval()` y cualquier PHP en claro (esté donde esté; bajo la carpeta del paquete, incluso antes); solo cuando todos los `.php` del árbol están protegidos y la app no usa `eval()` | `--sealed` |
 | Manifiesto firmado en runtime | **activado por defecto** (casilla marcada); escribe un manifiesto binario firmado que el loader comprueba al cargar, negándose a ejecutar si falta algún fichero listado (detección de borrados) y habilitando la ruta rápida del manifiesto, ~5× (en servidores que confían en un único desarrollador). Desmárcala para desactivarlo | por defecto; `--no-manifest` para desactivarlo (forma explícita: `--enforce-manifest`) |
 | Manifiesto firmado para 'Verificar' | opcional; escribe el manifiesto JSON firmado (`envelock-manifest`) que leen la **pestaña Verificar** (§9) y el `verify` de la línea de comandos para comprobar fichero a fichero un paquete desplegado. Desactivado por defecto; es independiente del manifiesto de runtime de arriba | `--manifest` |
 | Excluir | patrones separados por comas, p. ej. `vendor/*, tests/*` | un `--exclude 'vendor/*'` por patrón |
@@ -250,14 +252,16 @@ a ella en el `php.ini` del servidor y emite una por host.
 
 | Recuadro | Qué rellenar | Equivalente en comandos |
 |---|---|---|
-| **Emitir una licencia** | *Clave de firma (owner)* `owner.enc.json`; *Guardar licencia en* `licence.bin`; opcionalmente una caducidad (*Caduca en N días* **o** *…o caduca AAAA-MM-DD*) y/o un vínculo (*Máquina*, *Dominio*, *IP* — cada uno admite `this` para ESTE host, o el valor hex/nombre que haya dado el servidor). Marca *Sobrescribir* para reemplazar un fichero existente | `python encoder/envelock.py licence issue --owner owner.enc.json --out licence.bin` y después `--days 365` **o** `--expires 2027-01-01`, y/o `--machine this`, `--domain app.example.com`, `--ip this` (`--force` para sobrescribir) |
+| **Emitir una licencia** | *Clave de firma (owner)* `owner.enc.json`; *Guardar licencia en* `licence.bin`; opcionalmente una caducidad (*Caduca en N días* **o** *…o caduca AAAA-MM-DD*) y/o un vínculo (*Máquina*, *Dominio*, *IP* — cada uno admite `this` para ESTE host, o el valor hex/nombre que haya dado el servidor; *Dominio* e *IP* admiten varios valores separados por comas, e *IP* también direcciones) y un *UUID del proyecto* opcional (la licencia vincula entonces solo ese proyecto). Marca *Sobrescribir* para reemplazar un fichero existente | `python encoder/envelock.py licence issue --owner owner.enc.json --out licence.bin` y después `--days 365` **o** `--expires 2027-01-01`, y/o `--machine this`, `--domain app.example.com`, `--ip this`, `--ip 203.0.113.5`, `--project <UUID>` (`--force` para sobrescribir) |
 | **Huellas de este equipo** | *Mostrar id de máquina* / *Mostrar id de dominio / IP* — ejecútalo **en el servidor** para obtener los valores con los que vincularle una licencia | `python encoder/envelock.py licence machine-id` · `python encoder/envelock.py licence host-id` |
 | **Inspeccionar una licencia** | *Fichero de licencia* `licence.bin` — muestra sus restricciones (caducidad, máquina/dominio/IP) sin comprobar la firma | `python encoder/envelock.py licence inspect licence.bin` |
 
 La caducidad y el vínculo son opcionales: déjalos vacíos para una licencia que no caduca y funciona en
-cualquier host. Los **loaders de Windows rechazan los vínculos** (no tienen huella de máquina/dominio/IP), y
-`this` como dominio vincula el nombre propio de ESTA máquina — normalmente *no* el `SERVER_NAME` de un
-servidor web; el asistente avisa de ambas cosas cuando emites una. Una huella toda a ceros (que significaría
+cualquier host. Los loaders de Windows hasta la 1.2.0 **rechazan los vínculos** (no tenían huella de
+máquina/dominio/IP), y varios dominios, direcciones listadas o un proyecto dan una licencia de formato 2
+que los loaders hasta la 1.2.0 rechazan ([MANUAL.md](MANUAL.md) §14.1); `this` como dominio vincula el
+nombre propio de ESTA máquina — normalmente *no* el `SERVER_NAME` de un servidor web. El asistente avisa
+de cada cosa cuando emites una. Una huella toda a ceros (que significaría
 en silencio "cualquiera") se rechaza. El loader comprueba la firma y la caducidad en tiempo de ejecución.
 
 ## 8. Pestaña Inspeccionar
