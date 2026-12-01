@@ -164,8 +164,22 @@ typedef union _envelock_align_test {
 #endif
 #define ZEND_ALIGNED_SIZE(size) ZEND_MM_ALIGNED_SIZE_EX(size, ENVELOCK_PLATFORM_ALIGNMENT)
 
-extern ZEND_EXT_TLS envelock_accel_globals envelock_ag;          /* per thread under ZTS */
-extern ZEND_EXT_TLS envelock_accel_shared_globals envelock_sag;
+#ifdef ZTS
+/* Per thread, in a block reached through one TLS pointer: the module's TLS block lives in glibc's
+ * small static TLS area under ZTS (see envelock_licence.c). Allocated by envelock_bc_thread_globals()
+ * before the layer first touches it (startup, each load, each emit). */
+typedef struct _envelock_accel_tls {
+    envelock_accel_globals ag;
+    envelock_accel_shared_globals sag;
+} envelock_accel_tls;
+extern ZEND_EXT_TLS envelock_accel_tls *envelock_accel_thread;
+int envelock_bc_thread_globals(void);   /* 1 when this thread's block exists (allocated if needed) */
+# define envelock_ag  (envelock_accel_thread->ag)
+# define envelock_sag (envelock_accel_thread->sag)
+#else
+extern envelock_accel_globals envelock_ag;
+extern envelock_accel_shared_globals envelock_sag;
+#endif
 
 #define ZCG(v)  (envelock_ag.v)
 #define ZCSG(v) (envelock_sag.v)

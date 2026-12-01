@@ -270,6 +270,11 @@ static void envelock_bc_pin_directives(void)
 
 void envelock_bc_startup(void)
 {
+#ifdef ZTS
+    if (!envelock_bc_thread_globals()) {
+        return;                    /* no memory: every later load/emit refuses (see below) */
+    }
+#endif
     memset(&envelock_ag, 0, sizeof(envelock_ag));
     memset(&envelock_sag, 0, sizeof(envelock_sag));
     envelock_bc_pin_directives();
@@ -396,7 +401,7 @@ static const char *envelock_bc_identity_for(int minor)
             version = Z_STRVAL_P(runtime);
         }
         if (minor) {
-            /* "8.3.36" -> "8.3": up to the second dot (a version without one stays whole). */
+            /* 8.3.36 becomes 8.3: up to the second dot (a version without one stays whole). */
             const char *dot = strchr(version, '.');
             size_t keep = strlen(version);
             if (dot != NULL && (dot = strchr(dot + 1, '.')) != NULL) {
@@ -936,6 +941,10 @@ int envelock_bc_emit_file(zend_file_handle *file_handle, unsigned char **image_o
         *error = "the bytecode emitter of a thread-safe PHP runs only in its command-line PHP";
         return FAILURE;
     }
+    if (!envelock_bc_thread_globals()) {
+        *error = "out of memory";
+        return FAILURE;
+    }
 #endif
     if (file_handle->type == ZEND_HANDLE_FILENAME &&
         zend_stream_open_function(file_handle) != SUCCESS) {
@@ -1329,6 +1338,11 @@ zend_op_array *envelock_bc_load_image_ex(unsigned char *image, size_t length, si
     if (image == NULL || slack < ENVELOCK_BC_SLACK || length > SIZE_MAX - slack) {
         return NULL;
     }
+#ifdef ZTS
+    if (!envelock_bc_thread_globals()) {      /* this thread's shim globals (first image on it) */
+        return NULL;
+    }
+#endif
     envelock_bc_save_state(&state);
     envelock_bc_pin_directives();
 #ifdef PHP_WIN32

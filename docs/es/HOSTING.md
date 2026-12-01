@@ -198,7 +198,9 @@ en un sistema así, pero ninguna de estas compilaciones se ha probado aquí (est
   8.2/8.3, VS17 para 8.4/8.5, VS18 para 8.6, que son los que usan las compilaciones oficiales).
   `php -i | grep "PHP Extension Build"` lo muestra (p. ej. `API20240924,NTS`).
 - **NTS** ejecuta los dos tipos de paquete. **TS/ZTS** (p. ej. Apache con PHP como módulo en Windows)
-  ejecuta solo paquetes de código fuente; los paquetes `--bytecode` se rechazan ahí.
+  ejecuta paquetes de código fuente y, desde la versión siguiente a la 1.2.0, también paquetes
+  `--bytecode`, compilados con un PHP CLI thread-safe de la misma compilación (los loaders hasta la 1.2.0
+  rechazan ahí el bytecode).
 - Cualquier SAPI: PHP-FPM, módulo de Apache, CGI/FastCGI (IIS), LiteSpeed (LSAPI), CLI.
 
 ### 2.5 La máquina del desarrollador (encoder y asistente)
@@ -323,7 +325,7 @@ Los loaders actuales reconocen el hook de Phar como propio de PHP, igual que el 
 | `--no-ffi` | `enable_dl=Off` (está en `Off` en `php.ini-production` y `php.ini-development` de PHP, pero el valor por defecto interno, el que se usa cuando ningún `php.ini` lo fija, es `On`: <https://www.php.net/manual/en/info.configuration.php>) y FFI sin activar (`ffi.enable` distinto de `On`). |
 | `--no-prepend` | Ningún `auto_prepend_file`/`auto_append_file` — algunos plugins de seguridad usan uno (el modo de cortafuegos "Extended Protection" de Wordfence, por ejemplo: <https://www.wordfence.com/help/firewall/optimizing-the-firewall/>). |
 | `--sealed` | Se rechaza todo fichero PHP en claro bajo el árbol salvo que su carpeta figure en `envelock.sealed_cleartext` (`php.ini`), y se rechaza `eval()` mientras el paquete está activo. |
-| `--bytecode` | PHP NTS; la compilación de PHP **exacta** para la que se hizo el paquete (una actualización de parche del PHP del servidor, p. ej. 8.4.27 → 8.4.28, hace que el loader lo rechace hasta que se vuelva a empaquetar); la ruta de despliegue absoluta indicada al empaquetar (`--deploy-root`); en un servidor cuyo fichero de identidad confía en más de un desarrollador, también `envelock.allow_bytecode=1` (el valor por defecto `"auto"` solo permite bytecode en servidores con un único desarrollador; C-16). |
+| `--bytecode` | La compilación de PHP **exacta** para la que se hizo el paquete, thread safety incluida (una actualización de parche del PHP del servidor, p. ej. 8.4.27 → 8.4.28, hace que el loader lo rechace hasta que se vuelva a empaquetar, salvo que se empaquetara con `--bytecode-compat minor`); la ruta de despliegue absoluta indicada al empaquetar (`--deploy-root`); en un servidor cuyo fichero de identidad confía en más de un desarrollador, también `envelock.allow_bytecode=1` (el valor por defecto `"auto"` solo permite bytecode en servidores con un único desarrollador; C-16). |
 | `--include-protection` | Nada en el servidor; los ficheros protegidos solo pueden incluirlos otros ficheros protegidos del mismo proyecto, o ser el script de entrada. |
 | Licencias | `envelock.licence` en `php.ini`, apuntando al fichero de licencia. |
 | Protección contra el retroceso del reloj | `envelock.clock_state`: un fichero en el que pueda escribir el **worker** de PHP. |
@@ -521,8 +523,9 @@ RUN --mount=type=bind,from=ghcr.io/php/pie:bin,source=/pie,target=/usr/local/bin
 - Desde PHP 8.6 las imágenes oficiales son thread-safe (ZTS) por defecto —`8.6`, `8.6-cli`, `8.6-fpm`,
   `8.6-apache` y sus variantes `-bookworm`/`-trixie`— y solo las etiquetas `-nts` (`8.6-nts`,
   `8.6-nts-bookworm`, `8.6-nts-alpine`) no lo son. El loader precompilado de 8.6 es no thread-safe: usa una
-  etiqueta `-nts` o, en una imagen ZTS, un loader compilado en esa imagen (los loaders thread-safe solo
-  ejecutan paquetes de código fuente, sin modo bytecode). Compruébalo con
+  etiqueta `-nts` o, en una imagen ZTS, un loader compilado en esa imagen (los loaders thread-safe
+  hasta la 1.2.0 solo ejecutan paquetes de código fuente; desde la versión siguiente también los de
+  bytecode). Compruébalo con
   `docker run --rm <image> php -i | grep "Thread Safety"`.
 - El fichero de identidad debe llegar como **fichero regular**, propiedad de root (el proceso maestro
   de FPM arranca como root en las imágenes oficiales) y con modo `0600`. Los secrets de Docker y
@@ -600,8 +603,9 @@ la comprobación previa (§1) antes de confiar en ello.
 
 - IIS ejecuta PHP mediante FastCGI con la compilación **NTS** → usa la DLL `-nts`; funcionan tanto los
   paquetes de código fuente como los de bytecode.
-- Apache con PHP como módulo (WampServer, XAMPP, Apache Lounge) usa la compilación **TS** → DLL `-ts`,
-  solo paquetes de código fuente. Paso a paso: `docs/MANUAL.md` §11.
+- Apache con PHP como módulo (WampServer, XAMPP, Apache Lounge) usa la compilación **TS** → DLL `-ts`;
+  paquetes de código fuente y, desde la versión siguiente a la 1.2.0, de bytecode. Paso a paso:
+  `docs/MANUAL.md` §11.
 - La lista de acceso del fichero de identidad debe nombrar la cuenta con la que se ejecuta PHP (en IIS,
   la identidad del grupo de aplicaciones, `IIS AppPool\<pool>`), y nada más amplio (§3.2).
 

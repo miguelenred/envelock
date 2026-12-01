@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -3024,25 +3025,54 @@ def test_bytecode_layer_state_is_thread_local_under_zts():
     emitter (which swaps process-global engine hooks) runs only in the single-threaded CLI. Pin it in
     every per-version layer, so a regenerated layer cannot quietly bring a shared global back."""
     harden = (ROOT / "extension" / "opcache" / "envelock_bc_harden.h").read_text(encoding="utf-8")
-    for name in ("envelock_fc_base", "envelock_fc_size", "envelock_fc_class", "envelock_fc_tables",
+    for name in ("envelock_fc_base", "envelock_fc_size", "envelock_fc_class", "envelock_fc_heap",
                  "envelock_fc_owner", "envelock_fc_live", "envelock_fc_enum_root"):
         assert re.search(r"^ZEND_TLS [^;]*\b" + name + r"\b", harden, re.M), name
+    # The walk's tables: per thread through envelock_fc_heap under ZTS (static TLS stays small).
+    assert "# define envelock_fc_tables    (envelock_fc_heap->tables)" in harden
     assert not re.search(r"^static (?!inline|zend_always_inline|void|bool envelock_fc_[a-z_]+\(|const char \*envelock_fc_[a-z_]+\()"
                          r"[^(]*;", harden, re.M), "a plain static variable in envelock_bc_harden.h"
     layers = sorted((ROOT / "extension" / "opcache").glob("php*"))
     assert layers, "no per-version bytecode layers found"
     for d in layers:
         header = (d / "envelock_accel_shim.h").read_text(encoding="utf-8")
-        assert "extern ZEND_EXT_TLS envelock_accel_globals envelock_ag;" in header, d.name
-        assert "extern ZEND_EXT_TLS envelock_accel_shared_globals envelock_sag;" in header, d.name
+        # Under ZTS the shim globals are a per-thread block behind one TLS pointer.
+        assert "extern ZEND_EXT_TLS envelock_accel_tls *envelock_accel_thread;" in header, d.name
+        assert "# define envelock_ag  (envelock_accel_thread->ag)" in header, d.name
         assert "# error" not in header.split("ENV-2026-03", 1)[1][:600], d.name
         arena = (d / "envelock_arena.c").read_text(encoding="utf-8")
-        assert "ZEND_EXT_TLS envelock_accel_globals envelock_ag;" in arena
+        assert "ZEND_EXT_TLS envelock_accel_tls *envelock_accel_thread = NULL;" in arena
         assert "ZEND_TLS char *arena_base" in arena and "ZEND_TLS size_t arena_capacity" in arena
         bc = (d / "envelock_bc.c").read_text(encoding="utf-8")
         assert "envelock_bc_thread_guard" in bc and "TSRM_TLS_MODEL_ATTR" in bc, d.name
         assert 'strcmp(sapi_module.name, "cli") != 0' in bc, d.name
         assert "ZEND_TLS char envelock_bc_identity_hex" in bc and "ZEND_TLS zend_mm_heap *envelock_zero_heap" in bc
+
+
+def _elf_tls_size(path):
+    """The PT_TLS segment's memory size of an ELF64 little-endian shared object, 0 when it has none;
+    None for anything else (Windows DLL, Mach-O, 32-bit)."""
+    data = Path(path).read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    for i in range(phnum):
+        p_type, = struct.unpack_from("<I", data, phoff + i * phentsize)
+        if p_type == 7:                                             # PT_TLS
+            return struct.unpack_from("<Q", data, phoff + i * phentsize + 0x28)[0]   # p_memsz
+    return 0
+
+
+def test_loader_thread_local_storage_stays_small(native):
+    """In a thread-safe PHP every extension's TLS block is allocated in glibc's static TLS area (PHP's
+    TSRM cache is initial-exec), which holds only a few hundred bytes for every module loaded after
+    start-up. An 8 KB per-thread array once made a ZTS loader fail to load ("cannot allocate memory in
+    static TLS block", CI 2026-12-01). Larger per-thread state lives on the heap behind a pointer."""
+    size = _elf_tls_size(native[1])
+    if size is None:
+        pytest.skip("not an ELF64 loader")
+    assert size <= 512, f"the loader's TLS block is {size} bytes; keep it at most 512"
 
 
 def _build_loader_variant(tmp_path, subdir, configure_flags):
@@ -4676,7 +4706,9 @@ def _licence_files_php(native, out, blobs, name="index.php"):
         path.write_bytes(blob)
         paths.append(str(path))
     sep = ";" if PHP_WINDOWS else ":"
-    return php(native, out / name, extra_ini=(f"-denvelock.licence={sep.join(paths)}",))
+    # Quoted: in php.ini syntax (which -d uses too) an unquoted ';' starts a comment, as for
+    # include_path on Windows.
+    return php(native, out / name, extra_ini=(f'-denvelock.licence="{sep.join(paths)}"',))
 
 
 def test_o8_v2_domains_any_one_matches(native, tmp_path):

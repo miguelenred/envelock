@@ -72,11 +72,18 @@ compilado (los anteriores eran constantes que el compilador eliminaba); las tran
 rama nombra a su sucesora. Ambos son reproducibles por fichero. Medido en código con muchas
 llamadas: unos 15 ns más por llamada a función, y el bucle de despacho un 20 % más lento.
 
+**Bytecode en PHP thread-safe.** Los loaders thread-safe (ZTS/TS) ejecutan paquetes `--bytecode`,
+compilados con un PHP CLI thread-safe de la misma compilación: la capa de bytecode guarda su
+estado por hilo e instala sus manejadores de fallos una sola vez, encadenados con los anteriores.
+
 **Correcciones.**
 - `envelock.allow_bytecode=auto` se leía como booleano, es decir como 0, y rechazaba el bytecode en
-  todos los hosts. Ahora significa el modo automático, como el valor por defecto (vacío): permitido
-  donde el fichero de identidad confía en un solo desarrollador, rechazado donde confía en varios.
-  `0`/`off` lo rechazan en todas partes, con un mensaje que nombra la directiva.
+  todos los hosts. Ahora significa el modo automático, que es el valor por defecto: permitido donde
+  el fichero de identidad confía en un solo desarrollador, rechazado donde confía en varios. `0`,
+  `Off` y un valor vacío lo rechazan en todas partes, con un mensaje que nombra la directiva: el valor
+  por defecto era vacío y significaba automático, y `php.ini` convierte un `Off` sin comillas en un
+  valor vacío, así que `allow_bytecode = Off` seguía permitiendo el bytecode en un host con un único
+  desarrollador.
 - La línea de comandos crea ahora por defecto la clave de recuperación del owner, como siempre hizo el
   asistente. `--no-recovery` la omite, `--with-recovery` se sigue aceptando, y el comando explica
   cómo llevar la clave a un fichero que se guarde sin conexión (`owner split-recovery`).

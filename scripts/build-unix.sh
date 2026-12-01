@@ -143,8 +143,10 @@ if [ -n "${ENVELOCK_OPENSSL_STATIC:-}" ]; then
     echo "PORTABILITY: the module still needs the system OpenSSL (ENVELOCK_OPENSSL_STATIC)" >&2; exit 1
   fi
   # __bss_start/_edata/_end: section markers older linkers (binutils 2.30, RHEL 8) put in the
-  # dynamic table of every shared object; they carry no code. On macOS the name has a leading _.
-  others="$(printf '%s\n' "$exported" | grep -Ev '^(_?get_module|_init|_fini|__bss_start|_edata|_end|)$' || true)"
+  # dynamic table of every shared object; they carry no code. The aarch64 linker adds its own
+  # spellings of the same markers (__bss_start__, __bss_end__, _bss_end__, __end__). On macOS the
+  # name has a leading _.
+  others="$(printf '%s\n' "$exported" | grep -Ev '^(_?get_module|_init|_fini|__bss_start|_edata|_end|__bss_start__|__bss_end__|_bss_end__|__end__|)$' || true)"
   if [ -n "$others" ]; then
     echo "PORTABILITY: the module exports symbols other than get_module:" >&2
     printf '%s\n' "$others" | head -20 >&2; exit 1

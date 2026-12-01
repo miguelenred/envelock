@@ -103,7 +103,11 @@ package can be moved.
   (serialized with OPcache-derived persistence code), so the server never compiles PHP for that file
   and no decrypted source sits in the process. It is bound to the exact PHP **build** and to the
   **deploy path** (`--deploy-root`), both enforced fail-closed. Incompatible with the string vault.
-  It needs an NTS loader: thread-safe (ZTS/TS) loaders run source packages only.
+  Thread-safe (ZTS/TS) loaders run it too from the release after 1.2.0: the deserializer's state is
+  per thread (`ZEND_TLS`), the crash guard's jump buffer and signal stack are per thread behind an
+  initial-exec TLS pointer, and the SIGSEGV/SIGBUS/SIGFPE/SIGILL handlers are installed once and chain
+  to the previous ones for faults that are not the guard's. The image must come from a thread-safe CLI
+  of the same build (the build id says TS), and the emitter runs only in the CLI SAPI there.
 - **String-literal vault (`--vault-strings`, objective O7).** Runtime string literals are moved out of
   the compiled code into a per-file table the loader resolves on demand (`\__envelock_lit(idx)`); since
   O7 that table is **encrypted at rest** inside the container and each literal is decrypted only when

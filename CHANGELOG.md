@@ -67,11 +67,17 @@ constants the compiler removed); `--obfuscate-flatten` transitions are computed 
 congruence, so no arm names its successor. Both are reproducible per file. Measured on call-heavy
 code: about 15 ns more per function call, and the dispatch loop about 20 % slower.
 
+**Bytecode on thread-safe PHP.** Thread-safe (ZTS/TS) loaders run `--bytecode` packages,
+compiled by a thread-safe PHP CLI of the same build: the bytecode layer keeps its state per
+thread and installs its crash handlers once, chaining to the previous ones.
+
 **Fixes.**
 - `envelock.allow_bytecode=auto` was read as a boolean, i.e. as 0, and refused bytecode on every host.
-  It now means the automatic mode, like the default (empty): allowed where the identity file trusts a
-  single developer, refused where it trusts several. `0`/`off` refuse everywhere, with a message that
-  names the directive.
+  It now means the automatic mode, which is the default: allowed where the identity file trusts a
+  single developer, refused where it trusts several. `0`, `Off` and an empty value refuse everywhere,
+  with a message that names the directive: the default used to be an empty value meaning automatic,
+  and `php.ini` turns an unquoted `Off` into an empty value, so `allow_bytecode = Off` still allowed
+  bytecode on a single-developer host.
 - The command line now creates the owner's recovery key by default, as the assistant always did.
   `--no-recovery` leaves it out, `--with-recovery` is still accepted, and the command says how to
   move the key to a file kept offline (`owner split-recovery`).

@@ -545,7 +545,10 @@ PHP_INI_BEGIN()
      * multi-developer host unless the operator opts in (audit 2026-11, C-16). Any other value is read
      * as a boolean ("1"/"on" allow everywhere, "0"/"off" refuse everywhere). "auto" used to be read as
      * a boolean too, i.e. as 0, refusing bytecode on every host. */
-    PHP_INI_ENTRY("envelock.allow_bytecode", "", PHP_INI_SYSTEM, NULL)
+    /* "auto" by default, not empty: php.ini turns an unquoted Off/No/False/None into an empty string,
+     * so an empty value has to mean off -- it used to mean automatic, and `allow_bytecode = Off`
+     * still allowed bytecode on a single-developer host (2026-12-01). */
+    PHP_INI_ENTRY("envelock.allow_bytecode", "auto", PHP_INI_SYSTEM, NULL)
     /* Paths allowed to run as PLAIN PHP under a --sealed tree: a PATH_SEPARATOR-separated list of
      * absolute path prefixes. A sealed package refuses all cleartext PHP by default; an application,
      * however, may legitimately run some cleartext under its tree — its config file and the PHP it
@@ -2256,13 +2259,14 @@ static zend_op_array *envelock_compile_file(zend_file_handle *file_handle, int t
     if (h.flags & ENVELOCK_FLAG_BYTECODE) {
         /* C-16 hardening: a bytecode image runs in the engine right after deserialization, so a
          * malformed-but-signed image from ANY trusted signer could crash the worker. The directive is
-         * "auto" by default (empty): bytecode is allowed on a single-developer host — that one developer
-         * is fully trusted anyway — but REFUSED on a MULTI-developer host unless the operator explicitly
-         * enables it, so one developer's bytecode cannot crash a shared server. An explicit 0/1 wins. */
+         * "auto" by default: bytecode is allowed on a single-developer host — that one developer is
+         * fully trusted anyway — but REFUSED on a MULTI-developer host unless the operator explicitly
+         * enables it, so one developer's bytecode cannot crash a shared server. An explicit 1/On wins;
+         * 0, Off and an empty value (what php.ini makes of an unquoted Off) refuse everywhere. */
         {
             const char *ab = INI_STR("envelock.allow_bytecode");
             size_t ab_length = ab ? strlen(ab) : 0;
-            int automatic = ab_length == 0 || zend_binary_strcasecmp(ab, ab_length, "auto", 4) == 0;
+            int automatic = ab == NULL || zend_binary_strcasecmp(ab, ab_length, "auto", 4) == 0;
             if (automatic && envelock_identity.developer_count > 1) {
                 zend_error_noreturn(E_COMPILE_ERROR,
                     "Envelock: bytecode packages are refused here. This host trusts more than one "

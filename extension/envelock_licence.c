@@ -780,7 +780,10 @@ ZEND_TLS int envelock_ip_state = 0;                /* 0 = not computed this requ
 ZEND_TLS unsigned char envelock_ip_here[32];
 ZEND_TLS int envelock_ip2_state = 0;               /* the same, for the per-address list */
 ZEND_TLS size_t envelock_ip2_count = 0;
-ZEND_TLS unsigned char envelock_ip2_here[ENVELOCK_HOST_ADDRESSES_MAX][32];
+/* On the heap (8 KB, allocated once per thread), not in TLS: in a thread-safe PHP the module's whole
+ * TLS block lives in glibc's small static TLS area -- PHP's own TSRM cache is initial-exec -- and an
+ * 8 KB array there made dlopen fail ("cannot allocate memory in static TLS block", CI 2026-12-01). */
+ZEND_TLS unsigned char (*envelock_ip2_here)[32] = NULL;
 
 void envelock_licence_request_start(void)
 {
@@ -820,6 +823,12 @@ static int envelock_ips_cached(unsigned char out[32], int request_active)
 static int envelock_ip_listed(const envelock_licence *licence, int request_active)
 {
     size_t i, j;
+    if (envelock_ip2_here == NULL) {
+        envelock_ip2_here = malloc((size_t) ENVELOCK_HOST_ADDRESSES_MAX * 32U);
+        if (envelock_ip2_here == NULL) {
+            return -1;
+        }
+    }
     if (!request_active || envelock_ip2_state == 0) {
         envelock_ip2_state = envelock_host_ip_hashes(envelock_ip2_here, ENVELOCK_HOST_ADDRESSES_MAX,
                                                      &envelock_ip2_count) == 1 && envelock_ip2_count > 0

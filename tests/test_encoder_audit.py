@@ -584,7 +584,9 @@ def test_enc18_bound_licence_warns_about_windows_and_this(tmp_path, material):
 # --- ENC-19: fingerprints use ALL entries, sorted, with the loader's limits -------------------------
 
 def _fake_net(monkeypatch, machine_id, macs):
-    """Fake /sys/class/net with one device-backed interface per MAC, enumerated in reverse order."""
+    """Fake /sys/class/net with one device-backed interface per MAC, enumerated in reverse order. The
+    Linux recipe whatever the test host is (Windows and macOS have recipes of their own)."""
+    monkeypatch.setattr(sys, "platform", "linux")
     names = [f"eth{i}" for i in range(len(macs))]
     files = {f"/sys/class/net/{n}/address": m.encode() for n, m in zip(names, macs)}
     files["/etc/machine-id"] = machine_id

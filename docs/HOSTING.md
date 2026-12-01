@@ -195,7 +195,8 @@ none of these builds has been tested here (status: `docs/VERIFICACION.md`).
   8.4/8.5, VS18 for 8.6, which the official builds use). `php -i | grep "PHP Extension Build"` shows it
   (e.g. `API20240924,NTS`).
 - **NTS** runs both kinds of package. **TS/ZTS** (e.g. Apache with PHP as a module on Windows) runs
-  source packages only; `--bytecode` packages are refused there.
+  source packages, and from the release after 1.2.0 `--bytecode` packages too, compiled by a
+  thread-safe PHP CLI of the same build (loaders up to 1.2.0 refuse bytecode there).
 - Any SAPI: PHP-FPM, Apache module, CGI/FastCGI (IIS), LiteSpeed (LSAPI), CLI.
 
 ### 2.5 The developer's machine (encoder and assistant)
@@ -319,7 +320,7 @@ like OPcache's.
 | `--no-ffi` | `enable_dl=Off` (it is `Off` in PHP's `php.ini-production` and `php.ini-development`, but the built-in default, used when no `php.ini` sets it, is `On`: <https://www.php.net/manual/en/info.configuration.php>) and FFI not enabled (`ffi.enable` not `On`). |
 | `--no-prepend` | No `auto_prepend_file`/`auto_append_file` — some security plugins use one (Wordfence's "Extended Protection" firewall mode, for instance: <https://www.wordfence.com/help/firewall/optimizing-the-firewall/>). |
 | `--sealed` | Every cleartext PHP file under the tree is refused unless its folder is listed in `envelock.sealed_cleartext` (`php.ini`), and `eval()` is refused while the package is active. |
-| `--bytecode` | NTS PHP; the **exact** PHP build the package was made for (a host's PHP patch update, e.g. 8.4.27 → 8.4.28, makes the loader refuse it until it is repacked); the absolute deploy path given at pack time (`--deploy-root`); on a host whose identity file trusts more than one developer, also `envelock.allow_bytecode=1` (the default `"auto"` allows bytecode only on single-developer hosts; C-16). |
+| `--bytecode` | The **exact** PHP build the package was made for, thread safety included (a host's PHP patch update, e.g. 8.4.27 → 8.4.28, makes the loader refuse it until it is repacked, unless it was packed with `--bytecode-compat minor`); the absolute deploy path given at pack time (`--deploy-root`); on a host whose identity file trusts more than one developer, also `envelock.allow_bytecode=1` (the default `"auto"` allows bytecode only on single-developer hosts; C-16). |
 | `--include-protection` | Nothing on the server; protected files can only be included by other protected files of the same project or be the entry script. |
 | Licences | `envelock.licence` in `php.ini` pointing to the licence file. |
 | Anti clock rollback | `envelock.clock_state`: a file the PHP **worker** can write. |
@@ -507,8 +508,8 @@ RUN --mount=type=bind,from=ghcr.io/php/pie:bin,source=/pie,target=/usr/local/bin
 - From PHP 8.6 the official images are thread-safe (ZTS) by default — `8.6`, `8.6-cli`, `8.6-fpm`,
   `8.6-apache` and their `-bookworm`/`-trixie` variants — and only the `-nts` tags (`8.6-nts`,
   `8.6-nts-bookworm`, `8.6-nts-alpine`) are not. The prebuilt 8.6 loader is non-thread-safe: use an
-  `-nts` tag, or on a ZTS image a loader built in that image (thread-safe loaders run source packages
-  only, no bytecode mode). Check with `docker run --rm <image> php -i | grep "Thread Safety"`.
+  `-nts` tag, or on a ZTS image a loader built in that image (thread-safe loaders up to 1.2.0 run
+  source packages only; from the release after 1.2.0 they run bytecode packages too). Check with `docker run --rm <image> php -i | grep "Thread Safety"`.
 - The identity file must arrive as a **regular file**, owned by root (the FPM master starts as root
   in the official images) and mode `0600`. Docker and Compose secrets are regular files. **Kubernetes
   secret volumes present each key as a symbolic link** (into `..data/`), which the loader refuses
@@ -582,7 +583,8 @@ the loader then refuses it. Run the pre-flight check there (§1) before relying 
 - IIS runs PHP through FastCGI with the **NTS** build → use the `-nts` DLL; source and bytecode
   packages both run.
 - Apache with PHP as a module (WampServer, XAMPP, Apache Lounge) uses the **TS** build → `-ts`
-  DLL, source packages only. Step by step: `docs/MANUAL.md` §11.
+  DLL; source packages, and bytecode packages from the release after 1.2.0. Step by step:
+  `docs/MANUAL.md` §11.
 - The identity file's access list must name the account PHP runs as (for IIS, the application pool
   identity, `IIS AppPool\<pool>`), and nothing broader (§3.2).
 

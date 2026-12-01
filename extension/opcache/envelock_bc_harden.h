@@ -57,11 +57,30 @@ typedef struct _envelock_fc_list {
 } envelock_fc_list;
 
 ZEND_TLS bool envelock_fc_live;
+#ifdef ZTS
+/* Under ZTS the module's whole TLS block lives in glibc's small static TLS area (PHP's TSRM cache is
+ * initial-exec), so the walk's tables sit in a per-thread block reached through one pointer, allocated
+ * once by envelock_fc_begin (envelock_licence.c has the story: an 8 KB TLS array made dlopen fail). */
+typedef struct _envelock_fc_tables_t {
+	HashTable tables;
+	HashTable opcodes;
+	HashTable op_arrays;
+	envelock_fc_list fcalls;
+	envelock_fc_list shared;
+} envelock_fc_tables_t;
+ZEND_TLS envelock_fc_tables_t *envelock_fc_heap;
+# define envelock_fc_tables    (envelock_fc_heap->tables)
+# define envelock_fc_opcodes   (envelock_fc_heap->opcodes)
+# define envelock_fc_op_arrays (envelock_fc_heap->op_arrays)
+# define envelock_fc_fcalls    (envelock_fc_heap->fcalls)
+# define envelock_fc_shared    (envelock_fc_heap->shared)
+#else
 ZEND_TLS HashTable envelock_fc_tables;       /* HashTable structs this walk relocated (BC-9) */
 ZEND_TLS HashTable envelock_fc_opcodes;      /* opcodes array -> the op_array that owns it */
 ZEND_TLS HashTable envelock_fc_op_arrays;    /* op_array structs this walk has handled */
 ZEND_TLS envelock_fc_list envelock_fc_fcalls;/* INIT_FCALL targets, checked once the walk is done */
 ZEND_TLS envelock_fc_list envelock_fc_shared;/* method op_arrays that share another one's opcodes */
+#endif
 
 /* Overflow-safe: [p, p + bytes) lies inside the serialized region (== on the end is allowed for an
  * empty extent, which is what upstream's IS_SERIALIZED allows too). */
@@ -226,6 +245,11 @@ static void envelock_fc_begin(void *buf, size_t size, uintptr_t stack_top)
 	envelock_fc_corrupted = true;
 	envelock_fc_stack_top = stack_top;
 	envelock_fc_class = NULL;
+#ifdef ZTS
+	if (envelock_fc_heap == NULL) {
+		envelock_fc_heap = pecalloc(1, sizeof(*envelock_fc_heap), 1);   /* once per thread */
+	}
+#endif
 	/* A previous walk that was abandoned after a fault left its bookkeeping behind: drop it without
 	 * touching it (it may be half-built; the request heap reclaims it). */
 	memset(&envelock_fc_fcalls, 0, sizeof(envelock_fc_fcalls));
@@ -241,8 +265,13 @@ static void envelock_fc_begin(void *buf, size_t size, uintptr_t stack_top)
  * anything (the request heap reclaims it), rather than walk a structure the fault interrupted. */
 void envelock_file_cache_unserialize_abandon(void)
 {
-	memset(&envelock_fc_fcalls, 0, sizeof(envelock_fc_fcalls));
-	memset(&envelock_fc_shared, 0, sizeof(envelock_fc_shared));
+#ifdef ZTS
+	if (envelock_fc_heap != NULL)      /* no walk ever began on this thread: nothing to forget */
+#endif
+	{
+		memset(&envelock_fc_fcalls, 0, sizeof(envelock_fc_fcalls));
+		memset(&envelock_fc_shared, 0, sizeof(envelock_fc_shared));
+	}
 	envelock_fc_live = false;
 	envelock_fc_base = NULL;
 	envelock_fc_size = 0;

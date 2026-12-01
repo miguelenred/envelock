@@ -300,13 +300,13 @@ FILE *envelock_identity_open_resolved(const char *path)
 const char *envelock_identity_file_check_resolved(FILE *file)
 {
     struct stat info;
-    const char *reason = envelock_identity_file_check(file);
-    if (reason) return reason;
+    /* Ownership first, so a file reached through symlinks that is not root's is refused with the
+     * reason that applies here rather than the general one ("owned by the PHP user or by root"). */
     if (fstat(fileno(file), &info) != 0 || info.st_uid != 0) {
         return "must be owned by root when envelock.identity_follow_symlinks is on (the file the "
                "symlinks lead to; mode 0600 or 0400, no group/other access)";
     }
-    return NULL;
+    return envelock_identity_file_check(file);
 }
 
 /* POSIX has no UNC namespace; a plain open is the same as the identity open (the manifest's

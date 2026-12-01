@@ -112,7 +112,12 @@ puede moverse.
   PHP para ese fichero y no queda código fuente descifrado en el proceso. Está ligada a la
   **compilación** exacta de PHP y a la **ruta de despliegue** (`--deploy-root`): ambas se exigen y,
   si no se cumplen, falla en cerrado (fail-closed). Es incompatible con la bóveda de literales.
-  Necesita un loader NTS: los loaders thread-safe (ZTS/TS) solo ejecutan paquetes de código fuente.
+  Desde la versión siguiente a la 1.2.0 también lo ejecutan los loaders thread-safe (ZTS/TS): el estado
+  del deserializador es por hilo (`ZEND_TLS`), el búfer de salto y la pila de señales de la protección
+  contra fallos son por hilo detrás de un puntero TLS initial-exec, y los manejadores de
+  SIGSEGV/SIGBUS/SIGFPE/SIGILL se instalan una sola vez y encadenan con los anteriores los fallos que no
+  son de la protección. La imagen debe venir de un CLI thread-safe de la misma compilación (el build id
+  dice TS), y allí el emisor solo se ejecuta en la SAPI de línea de comandos.
 - **Bóveda de literales (`--vault-strings`, objetivo O7).** Los literales de cadena de tiempo de
   ejecución se sacan del código compilado a una tabla por fichero que el loader resuelve bajo
   demanda (`\__envelock_lit(idx)`); desde O7, esa tabla está **cifrada en reposo** dentro del

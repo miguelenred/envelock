@@ -5749,7 +5749,7 @@ def resolve_licence_request(days: int | None = None, expires: str | None = None,
         # one on macOS) and REFUSE such a licence there (fail closed).
         warnings.append("this licence is bound to a machine, domain or IP address: on a Windows "
                         "server (and for a machine binding on macOS) it needs a loader of this "
-                        "release or later; older loaders there refuse it.")
+                        "release or later; older loaders there REFUSE it.")
     if format2:
         warnings.append("this licence uses format 2 (several domains, listed IP addresses or a "
                         "project): servers need a loader of this release or later, older loaders "

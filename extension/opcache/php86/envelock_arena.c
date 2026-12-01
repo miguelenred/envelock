@@ -36,8 +36,21 @@
 
 /* Per thread under ZTS (ZEND_EXT_TLS / ZEND_TLS), process globals otherwise: two threads must
  * never share the shim state, the bump cursor or the arena. */
-ZEND_EXT_TLS envelock_accel_globals envelock_ag;
-ZEND_EXT_TLS envelock_accel_shared_globals envelock_sag;
+#ifdef ZTS
+ZEND_EXT_TLS envelock_accel_tls *envelock_accel_thread = NULL;
+
+int envelock_bc_thread_globals(void)
+{
+    if (envelock_accel_thread == NULL) {
+        /* Zeroed, as the process globals are; the directives are pinned by the caller. */
+        envelock_accel_thread = calloc(1, sizeof(*envelock_accel_thread));
+    }
+    return envelock_accel_thread != NULL;
+}
+#else
+envelock_accel_globals envelock_ag;
+envelock_accel_shared_globals envelock_sag;
+#endif
 ZEND_EXT_TLS int envelock_smm_shim_memory_exhausted = 0;
 
 #define ENVELOCK_ARENA_MIN (1u << 16)
