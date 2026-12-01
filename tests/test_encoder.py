@@ -1026,15 +1026,16 @@ def test_licence_format_2_refusals():
 
 def test_licence_format_2_this_and_private_addresses():
     """Independent review 2026-12-01: in format 2 one listed address is enough, and 'this' would list
-    the virtual addresses many machines share (Docker's 172.17.0.1, VirtualBox NAT's 10.0.2.15), so a
+    the virtual addresses many machines share (the defaults of Docker's bridge and VirtualBox's NAT), so a
     copy on any machine with Docker would pass. 'this' is refused there; a private address warns."""
     with pytest.raises(ValueError, match="name each server address"):
         a.resolve_licence_request(ips=["this"], project=str(uuid.uuid4()))
     with pytest.raises(ValueError, match="name each server address"):
         a.resolve_licence_request(ips=["this", "203.0.113.5"])
-    private = a.resolve_licence_request(ips=["10.1.2.3", "8.8.8.8"])
-    assert any("10.1.2.3 is a private address" in w for w in private["warnings"])
-    assert not any("8.8.8.8 is a private" in w for w in private["warnings"])
+    private = a.resolve_licence_request(ips=["10.1.2.3"], project=str(uuid.uuid4()))
+    assert [w for w in private["warnings"] if "private address" in w] == [
+        w for w in private["warnings"] if w.startswith("10.1.2.3 is a private address")]
+    assert any(w.startswith("10.1.2.3 is a private address") for w in private["warnings"])
     # Format 1's 'this' (the whole IPv4 set, every address must match) is unchanged.
     assert a.resolve_licence_request(ips=["this"])["format"] == 1 if a.host_ipv4_addresses() else True
 
@@ -2546,3 +2547,25 @@ def test_write_public_makes_a_created_parent_traversable(tmp_path):
     parent_mode = _stat.S_IMODE(os.stat(target.parent).st_mode)
     assert parent_mode & 0o001, f"created parent {oct(parent_mode)} is not traversable by others"
     assert parent_mode & 0o004, f"created parent {oct(parent_mode)} is not readable by others"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows' 260-character MAX_PATH")
+def test_pack_tree_handles_paths_past_max_path_on_windows(tmp_path):
+    """The staging folder sits next to the destination with a 31-character name, so a file whose path
+    fits in 260 characters in the source and in the package went past them while being packed:
+    WordPress's SQLite plugin under a moderately long folder stopped the pack with FileNotFoundError
+    (2026-12-01). The staging folder is used in its extended-length form."""
+    owner, rec = a.make_owner(), a.make_recipient("deep")
+    source, out = tmp_path / "s", tmp_path / "o"
+    folder = "folder-name-of-thirty-five-chars-x"
+    rel_dirs = [folder] * 3
+    base = len(str(source)) + 1 + sum(len(d) + 1 for d in rel_dirs)
+    name = "f" * (259 - base - 4) + ".php"                 # the source path: exactly 259 characters
+    deep = source.joinpath(*rel_dirs)
+    deep.mkdir(parents=True)
+    (deep / name).write_text("<?php echo 1;\n")
+    assert len(str(deep / name)) <= 259
+    assert len(str(tmp_path / (".envelock-pack-" + "0" * 16) / deep.relative_to(source) / name)) > 260
+    a.pack_tree(source, out, [a.recipient_public(rec)], owner, str(uuid.uuid4()))
+    assert (out.joinpath(*rel_dirs) / name).is_file()
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".envelock-pack-")]

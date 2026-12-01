@@ -82,6 +82,10 @@ la entrada estándar, así que no se escribe nada descifrado en disco): unas 3,5
 en un árbol de prueba de 300 ficheros, con la misma salida.
 
 **Correcciones.**
+- En Windows, `pack` se paraba con `FileNotFoundError` cuando la ruta de un fichero dentro de la
+  carpeta temporal de empaquetado pasaba de 260 caracteres (un árbol profundo como el complemento
+  SQLite de WordPress bajo una carpeta algo larga), aunque cabía en el origen y en el paquete. La
+  carpeta temporal se usa ahora con su forma de ruta extendida.
 - `envelock.allow_bytecode=auto` se leía como booleano, es decir como 0, y rechazaba el bytecode en
   todos los hosts. Ahora significa el modo automático, que es el valor por defecto: permitido donde
   el fichero de identidad confía en un solo desarrollador, rechazado donde confía en varios. `0`,

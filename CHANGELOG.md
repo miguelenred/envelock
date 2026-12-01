@@ -77,6 +77,10 @@ nothing decrypted is written to disk): about 3.5 times faster on a 300-file test
 the same output.
 
 **Fixes.**
+- On Windows, `pack` stopped with `FileNotFoundError` when a file's path inside the temporary
+  staging folder passed 260 characters (a deep tree such as WordPress's SQLite plugin under a
+  moderately long folder), although it fitted in the source and in the package. The staging folder
+  is now used in its extended-length form.
 - `envelock.allow_bytecode=auto` was read as a boolean, i.e. as 0, and refused bytecode on every host.
   It now means the automatic mode, which is the default: allowed where the identity file trusts a
   single developer, refused where it trusts several. `0`, `Off` and an empty value refuse everywhere,

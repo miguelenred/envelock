@@ -138,6 +138,52 @@ jobs:
           path: ${{ runner.temp }}/fuzz-bc
           if-no-files-found: ignore
 
+  zts-threads:
+    # The loader under real threads: a thread-safe PHP with the embed SAPI (php.net tarball, SHA-256
+    # checked, cached) runs tests/zts/stress.c, 8 threads x 300 requests x 3 rounds of one process, on a
+    # bytecode package and on a source package (scripts/ci-zts-stress.sh). Every request must give the
+    # exact result; a refusal, a wrong value, a fatal error or a crash fails the job.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - php: '8.4.28'
+            sha256: 0c8ec360e5dd8154f270b2fd50cd44ecc824e6ee39c85f911312b80d4daecd72
+          - php: '8.6.0'
+            sha256: 5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config autoconf
+      - run: python -m pip install -q --require-hashes -r requirements.lock
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: php-zts
+        with:
+          path: ${{ runner.temp }}/php-zts
+          key: php-zts-embed-${{ matrix.php }}-${{ matrix.sha256 }}-v1
+      - name: Build PHP ${{ matrix.php }} thread-safe, with the embed SAPI
+        if: steps.php-zts.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o php.tar.xz "https://www.php.net/distributions/php-${{ matrix.php }}.tar.xz"
+          echo "${{ matrix.sha256 }}  php.tar.xz" | sha256sum -c -
+          tar -xf php.tar.xz
+          cd "php-${{ matrix.php }}"
+          ./configure --prefix="$RUNNER_TEMP/php-zts" --enable-zts --enable-embed=shared --disable-all \
+            --enable-cli --disable-cgi --disable-phpdbg --enable-tokenizer --enable-ctype --enable-posix \
+            --enable-filter > /dev/null
+          make -j4 > /dev/null
+          make install > /dev/null
+          "$RUNNER_TEMP/php-zts/bin/php" -v
+      - name: Thread stress (bytecode and source packages)
+        run: bash scripts/ci-zts-stress.sh "$RUNNER_TEMP/php-zts" 8 300 3
+
   unix:
     strategy:
       fail-fast: false

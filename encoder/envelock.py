@@ -4639,6 +4639,22 @@ def _check_staging(staging: Path, written: dict[str, bytes]) -> list[Path]:
     return folders
 
 
+def _extended_path(path: Path) -> Path:
+    r"""On Windows, the extended-length (\\?\) form of an absolute path, which the 260-character
+    MAX_PATH limit does not apply to; any other path as it is. A package's deepest file sits in the
+    staging folder next to the destination, and a deep tree (a CMS plugin nesting six folders) under
+    a moderately long folder went past 260 characters: the pack stopped with
+    FileNotFoundError (2026-12-01)."""
+    if os.name != "nt":
+        return path
+    text = os.path.abspath(str(path))
+    if text.startswith("\\\\?\\"):
+        return Path(text)
+    if text.startswith("\\\\"):                       # \\server\share -> \\?\UNC\server\share
+        return Path("\\\\?\\UNC\\" + text[2:])
+    return Path("\\\\?\\" + text)
+
+
 def _make_staging(parent: Path) -> Path:
     """A fresh, uniquely named staging folder in `parent`, with the folder's normal permissions.
     Not tempfile.mkdtemp: since Python 3.12.4 it gives the folder, on Windows, a PROTECTED owner-only
@@ -4798,7 +4814,7 @@ def pack_tree(
     table = build_table(recipient_pubs, content_key, project_id, release_id)
     extensions = DEFAULT_EXTENSIONS if extensions is None else extensions
     destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = _make_staging(destination.parent)
+    staging = _extended_path(_make_staging(destination.parent))   # deep trees: past MAX_PATH on Windows
     protected, copied = 0, 0
     published = False
     portable_names = set()
@@ -5782,8 +5798,8 @@ def resolve_licence_request(days: int | None = None, expires: str | None = None,
                 raise ValueError("with several IP addresses, several domains or --project, give each "
                                  "IP address itself, not a 64-hex hash")
             if value == "this":
-                # Every address of this host would include the ones many machines share -- Docker's
-                # 172.17.0.1, libvirt's 192.168.122.1, VirtualBox NAT's 10.0.2.15 -- and ONE matching
+                # Every address of this host would include the ones many machines share -- the default
+                # addresses of Docker's bridge, libvirt and VirtualBox's NAT -- and ONE matching
                 # address is enough in this format, so a copy on any machine with Docker would pass
                 # (independent review 2026-12-01). Name the server's own addresses instead.
                 raise ValueError("with several IP addresses, several domains or --project, name each "
@@ -6362,7 +6378,7 @@ def recommend_options(source: Path, extensions: set, masks: dict | None = None) 
                                      "can test exhaustively and that never serialises those objects.")
     off["--vault-strings"] = ("slow on a whole large tree (every file is linted by PHP; before the "
                               "release after 1.2.0 it did not finish on 13.6 k files, it is about 3.5x "
-                              "faster since), it broke a WordPress render, and it is incompatible with "
+                              "faster since), it broke a CMS's rendering when measured, and it is incompatible with "
                               "--bytecode; use it on a small module and test the package.")
     # Control-flow flattening: safe by construction (every statement keeps its own text and line, a body
     # that could observe the frame is left exactly as written, and the result is re-parsed before it is

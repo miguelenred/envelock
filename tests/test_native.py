@@ -4478,9 +4478,13 @@ def test_o8_trusted_time_is_fetched_at_startup(native, tmp_path):
     probe = tmp_path / "strace-probe.txt"
     probe_php = tmp_path / "probe.php"
     probe_php.write_text('<?php @fsockopen("127.0.0.1", 443, $e, $s, 1); echo "P";')
-    probe_run = subprocess.run(
-        ["strace", "-f", "-e", "trace=connect", "-o", str(probe), "php", "-n", str(probe_php)],
-        capture_output=True, text=True, env=php_environment(), timeout=30, check=False)
+    try:
+        probe_run = subprocess.run(
+            ["strace", "-f", "-e", "trace=connect", "-o", str(probe), "php", "-n", str(probe_php)],
+            capture_output=True, text=True, env=php_environment(), timeout=30, check=False)
+    except subprocess.TimeoutExpired:
+        # The probe runs plain PHP, no Envelock: a hang here is the tracer's (an overloaded WSL1).
+        pytest.skip("strace could not trace a plain PHP process within 30 s here")
     if not probe.exists() or "htons(443)" not in probe.read_text(errors="replace"):
         pytest.skip("strace cannot observe connect() syscalls here (restricted ptrace): "
                     f"probe stderr {probe_run.stderr[:200]!r}")
