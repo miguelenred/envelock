@@ -61,6 +61,23 @@ keys. The full recipes are in [PLATAFORMAS.md](PLATAFORMAS.md); in short:
   `ENVELOCK_TEST_EXTENSION=$PWD/release/linux-php85/envelock.so ENVELOCK_TEST_OWNER=owner.json ENVELOCK_TEST_RECIPIENT=recipient.json python -m pytest tests/test_native.py`
   (with unencrypted throw-away keys made by `init-owner --no-encrypt` / `init-recipient --no-encrypt`).
 
+- **FreeBSD — by hand, NOT tested.** There is no prebuilt FreeBSD loader and no FreeBSD build in CI
+  (GitHub has no FreeBSD runners, and a third-party virtual-machine action in the pipeline that builds
+  the release binaries was judged not worth its risk for this demand). The loader's source uses only
+  POSIX interfaces, so it should build; nobody has run the test suite on it, so treat the result as
+  yours to validate. As root, with the PHP version you serve (here 8.4):
+
+  ```sh
+  pkg install php84 autoconf pkgconf gmake      # phpize and php-config come with php84; OpenSSL 3 is in base
+  cd extension && phpize && ./configure --enable-envelock && gmake
+  php -d extension="$PWD/modules/envelock.so" -r 'echo phpversion("envelock"), PHP_EOL;'
+  ```
+
+  Then run the suite as above (`python -m pytest tests/test_native.py` with `ENVELOCK_TEST_EXTENSION`)
+  and keep the loader only if it passes. Known limit: a licence bound to the **machine** is refused on
+  FreeBSD (the fingerprint reads Linux, Windows and macOS sources only); licences bound to an expiry,
+  a domain or IP addresses work.
+
   **Security — never enable the bytecode PoC functions for a server build.** They are gated by
   explicit `./configure` flags, not an environment variable (ENV-2026-02): `--enable-envelock-bcemit`
   compiles the emitter `envelock_bc_emit`, and `--enable-envelock-bcrun-unsafe` compiles the runner

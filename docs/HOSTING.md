@@ -65,7 +65,7 @@ packages.
 | **Alpine and other musl Linux** | No prebuilt loader: build it on the server (below). Not tested. | Install Python 3.10+ and the locked requirements. | Run it from source (needs Python's Tkinter). |
 | **macOS on Apple silicon** | Prebuilt `.so` for an NTS PHP 8.2–8.6, macOS 13+: OpenSSL is inside. **Nothing to install.** Not notarized: a copy downloaded with a browser needs its quarantine flag removed (§2.3). Built and tested by CI only, not on a real Mac. | Portable Python included (macOS 11+). | Prebuilt `Envelock Assistant.app` (macOS 13+), not notarized: open it the first time with right-click → Open (§2.5). Or run it from source with the portable Python (Tkinter included). |
 | **macOS on Intel** | No prebuilt loader: build it on that Mac (below). Not tested. | Not supported out of the box: cryptography 50.0.2 publishes no Intel-Mac build (building it needs Rust). | As the encoder. |
-| **FreeBSD** | Not supported; the source may build (PHP development files, OpenSSL 3), not tested. | Install Python 3.10+ and the requirements. | — |
+| **FreeBSD** | No prebuilt loader; build it by hand ([BUILDING.md](BUILDING.md) §2), not tested here. | Install Python 3.10+ and the requirements. | — |
 
 **Installing what is missing:**
 

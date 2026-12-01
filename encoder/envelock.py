@@ -3915,6 +3915,13 @@ if (PHP_VERSION_ID < 80000 || !function_exists("token_get_all")) { fwrite(STDERR
 error_reporting(E_ALL & ~E_DEPRECATED);   // our own JSON-only program; see TRANSFORM_PHP note
 $in = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
 $skip = array_flip([T_WHITESPACE, T_COMMENT, T_DOC_COMMENT]);
+// Property modifiers (asymmetric visibility from PHP 8.4) and the tokens a property type is made of.
+$propMods = [];
+foreach (["T_PUBLIC", "T_PROTECTED", "T_PRIVATE", "T_VAR", "T_READONLY", "T_STATIC", "T_ABSTRACT", "T_FINAL",
+          "T_PUBLIC_SET", "T_PROTECTED_SET", "T_PRIVATE_SET"] as $tok) {
+    if (defined($tok)) $propMods[constant($tok)] = true;
+}
+$typeTok = [T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_ARRAY, T_CALLABLE];
 $out = []; $lits = []; $lines = []; $halted = [];
 foreach ($in["files"] as $name => $b64) {
     $code = base64_decode($b64, true);
@@ -3961,6 +3968,30 @@ foreach ($in["files"] as $name => $b64) {
             if ($j < $n && $t[$j][0] === T_VARIABLE) {
                 for ($k = $j; $k < $n && $t[$k][1] !== ";"; $k++);
                 $markTo($i, min($k, $n - 1)); $i = $k;
+            }
+        } elseif (isset($propMods[$id])) {                           // property: [mods] [type] $p = <const expr> ;
+            // Skip the modifiers and the type; a property's default value is a constant expression,
+            // up to its ';' (or to the '{' of its hooks, whose bodies are run-time code). A method or a
+            // class constant after the modifiers is left to its own branch.
+            for ($j = $i; $j < $n && (isset($propMods[$t[$j][0]]) || isset($skip[$t[$j][0]])
+                    || in_array($t[$j][0], $typeTok, true) || in_array($t[$j][1], ["?", "|", "&", "(", ")"], true)); $j++);
+            if ($j < $n && $t[$j][0] === T_VARIABLE) {
+                for ($d = 0, $k = $j; $k < $n; $k++) {
+                    $ck = $t[$k][1];
+                    if ($ck === "(" || $ck === "[") $d++;
+                    elseif ($ck === ")" || $ck === "]") $d--;
+                    elseif ($d === 0 && ($ck === ";" || $ck === "{")) break;
+                }
+                $markTo($i, min($k, $n - 1)); $i = $k;
+            }
+        } elseif ($id === T_CASE) {                                  // enum case NAME = <const expr> ;
+            $j = $next($i);
+            if ($j < $n && $t[$j][0] === T_STRING) {
+                $k = $next($j);
+                if ($k < $n && $t[$k][1] === "=") {                  // not a switch's `case X:`
+                    for (; $k < $n && $t[$k][1] !== ";"; $k++);
+                    $markTo($i, min($k, $n - 1)); $i = $k;
+                }
             }
         }
     }

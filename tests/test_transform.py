@@ -1007,14 +1007,65 @@ def test_vault_pathological_constant_context_file_fails_closed(tmp_path):
     in cleartext would be a hidden downgrade (external audit ENV-2026-29). The loop stays bounded (the
     old O(N^2) hang from ENV-AUD-13 must not return): the error arrives promptly, naming the file and
     the --exclude escape hatch."""
-    props = "".join(f"  public string $p{i} = 'const-default-{i}';\n" for i in range(70))
-    src = ("<?php\nclass Big {\n" + props + "  function go(){ return 'RESULT-OK'; }\n}\necho (new Big)->go();").encode()
-    with pytest.raises(ValueError) as exc:
-        a._vault_pass({"x.php": src}, PHP)
+    # A context the state machine does not model (some future PHP syntax): every vaulted literal makes
+    # the file fail to compile. Simulated here with a lint that reports the next vaulted line every time
+    # (property defaults, the old example, are modelled since 2026-12-01: see the test below).
+    lits = "".join(f"  $v[] = 'runtime-literal-{i}';\n" for i in range(70))
+    src = ("<?php\nfunction go() {\n  $v = [];\n" + lits + "  return $v;\n}\necho count(go());").encode()
+
+    def always_failing(php, sources):
+        out = {}
+        for name, data in sources.items():
+            lines = [n for n, line in enumerate(data.split(b"\n"), 1) if b"__envelock_lit" in line]
+            out[name] = lines[0] if lines else None
+        return out
+
+    original = a._php_lint_error_lines
+    a._php_lint_error_lines = always_failing
+    try:
+        with pytest.raises(ValueError) as exc:
+            a._vault_pass({"x.php": src}, PHP)
+    finally:
+        a._php_lint_error_lines = original
     msg = str(exc.value)
     assert "x.php" in msg                                   # names the offending file
     assert "--exclude" in msg                               # offers the escape hatch
     assert "cleartext" in msg.lower() or "vault" in msg.lower()
+
+
+@needs_php
+def test_vault_leaves_property_defaults_and_enum_cases_inline_in_one_round(tmp_path):
+    """Property defaults (arrays over many lines included), enum case values and parameter defaults
+    are constant expressions: they stay inline from the first round, with no php -l retry per literal
+    -- a file with 70 typed property defaults used to need 70 rounds and was refused past 64, and a
+    CMS's date parser (a property with an array of month names) stopped a whole pack (2026-12-01).
+    Run-time literals, a switch's `case 'x':` included, still go to the vault; behaviour is unchanged."""
+    props = "".join(f"  public string $p{i} = 'const-default-{i}';\n" for i in range(70))
+    src = (b"<?php\nenum Kind: string { case Round = 'round'; case Square = 'square'; }\n"
+           b"class Big {\n" + props.encode() +
+           b"  private $day = [\n    'mon' => 1,\n    'tue' => 2,\n  ];\n"
+           b"  public static array $names = ['jan' => 'January'];\n"
+           b"  public function go(string $sep = '-'): string { switch ('mon') { case 'mon': $d = $this->day['mon']; break; default: $d = 0; }\n"
+           b"    return 'RESULT-OK' . $sep . $d . $this->p69 . self::$names['jan'] . Kind::Square->value; }\n"
+           b"}\necho (new Big)->go();")
+    rounds = []
+    original = a._php_lint_error_lines
+
+    def counting(php, sources):
+        rounds.append(len(sources))
+        return original(php, sources)
+
+    a._php_lint_error_lines = counting
+    try:
+        out, lits, _ = a._vault_pass({"x.php": src}, PHP)
+    finally:
+        a._php_lint_error_lines = original
+    assert rounds == [1]                                    # clean on the first round
+    vaulted = [x.decode() for x in lits["x.php"]]
+    assert "RESULT-OK" in vaulted and "mon" in vaulted
+    assert not any(v.startswith("const-default-") for v in vaulted)
+    assert "round" not in vaulted and "January" not in vaulted and "-" not in vaulted
+    assert b"'const-default-69'" in out["x.php"] and b"'square'" in out["x.php"]
 
 
 # ---------------------------------------------------------------------------

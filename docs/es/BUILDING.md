@@ -67,6 +67,24 @@ Se compila una vez por **sistema operativo + CPU + versión menor de PHP + segur
   `ENVELOCK_TEST_EXTENSION=$PWD/release/linux-php85/envelock.so ENVELOCK_TEST_OWNER=owner.json ENVELOCK_TEST_RECIPIENT=recipient.json python -m pytest tests/test_native.py`
   (con claves desechables sin cifrar creadas con `init-owner --no-encrypt` / `init-recipient --no-encrypt`).
 
+- **FreeBSD — a mano, SIN probar.** No hay loader precompilado para FreeBSD ni compilación de FreeBSD
+  en CI (GitHub no tiene máquinas FreeBSD, y una acción de terceros con una máquina virtual dentro del
+  sistema que compila los binarios de las versiones no compensaba su riesgo para esta demanda). El
+  código del loader solo usa interfaces POSIX, así que debería compilar; nadie ha pasado la batería de
+  pruebas sobre él, así que valida tú el resultado. Como root, con la versión de PHP que sirvas (aquí
+  8.4):
+
+  ```sh
+  pkg install php84 autoconf pkgconf gmake      # phpize y php-config vienen con php84; OpenSSL 3 está en el sistema base
+  cd extension && phpize && ./configure --enable-envelock && gmake
+  php -d extension="$PWD/modules/envelock.so" -r 'echo phpversion("envelock"), PHP_EOL;'
+  ```
+
+  Después pasa la batería como arriba (`python -m pytest tests/test_native.py` con
+  `ENVELOCK_TEST_EXTENSION`) y quédate con el loader solo si la supera. Límite conocido: una licencia
+  vinculada a la **máquina** se rechaza en FreeBSD (la huella solo lee fuentes de Linux, Windows y
+  macOS); las licencias vinculadas a una caducidad, un dominio o direcciones IP funcionan.
+
   **Seguridad — nunca actives las funciones de PoC de bytecode en una compilación para servidor.**
   Están controladas por flags explícitos de `./configure`, no por una variable de entorno
   (ENV-2026-02): `--enable-envelock-bcemit` compila el emisor `envelock_bc_emit`, y

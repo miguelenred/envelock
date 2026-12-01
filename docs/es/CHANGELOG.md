@@ -79,7 +79,10 @@ estado por hilo e instala sus manejadores de fallos una sola vez, encadenados co
 **Bóveda de cadenas más rápida.** `--vault-strings` reescribe y vuelve a comprobar solo los
 ficheros que siguen fallando, con varios `php -l` a la vez (cada uno sigue leyendo su código por
 la entrada estándar, así que no se escribe nada descifrado en disco): unas 3,5 veces más rápido
-en un árbol de prueba de 300 ficheros, con la misma salida.
+en un árbol de prueba de 300 ficheros, con la misma salida. Los valores por defecto de las propiedades
+(también arrays de varias líneas) y los valores de los casos de un enum se reconocen ahora como
+expresiones constantes y se quedan en su sitio desde el principio, en vez de costar un reintento por
+literal: un fichero con más de 64 se rechazaba, y eso paraba el empaquetado de un CMS entero.
 
 **Correcciones.**
 - En Windows, `pack` se paraba con `FileNotFoundError` cuando la ruta de un fichero dentro de la

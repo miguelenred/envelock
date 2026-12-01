@@ -66,7 +66,7 @@ paquetes.
 | **Alpine y otros Linux con musl** | Sin loader precompilado: compílalo en el servidor (más abajo). No probado. | Instala Python 3.10+ y los requisitos fijados. | Ejecútalo desde el código fuente (necesita el Tkinter de Python). |
 | **macOS en Apple silicon** | `.so` precompilado para un PHP NTS 8.2–8.6, macOS 13+: OpenSSL va dentro. **Nada que instalar.** No notarizado: a una copia descargada con un navegador hay que quitarle la marca de cuarentena (§2.3). Compilado y probado solo por la CI, no en un Mac real. | Python portable incluido (macOS 11+). | `Envelock Assistant.app` precompilada (macOS 13+), no notarizada: ábrela la primera vez con clic derecho → Abrir (§2.5). O ejecútalo desde el código fuente con el Python portable (Tkinter incluido). |
 | **macOS en Intel** | Sin loader precompilado: compílalo en ese Mac (más abajo). No probado. | No soportado de serie: cryptography 50.0.2 no publica ninguna compilación para Mac Intel (compilarlo requiere Rust). | Como el encoder. |
-| **FreeBSD** | No soportado; puede que el código fuente compile (ficheros de desarrollo de PHP, OpenSSL 3), no probado. | Instala Python 3.10+ y los requisitos. | — |
+| **FreeBSD** | Sin loader precompilado; compílalo a mano ([BUILDING.md](BUILDING.md) §2), no probado aquí. | Instala Python 3.10+ y los requisitos. | — |
 
 **Instalar lo que falta:**
 

@@ -74,7 +74,10 @@ thread and installs its crash handlers once, chaining to the previous ones.
 **Faster string vault.** `--vault-strings` rewrites and lints again only the files that
 still fail, several `php -l` at a time (each still reads its source on standard input, so
 nothing decrypted is written to disk): about 3.5 times faster on a 300-file test tree, with
-the same output.
+the same output. Property default values (arrays over several lines included) and enum case values
+are now recognised as constant expressions and stay inline from the start, instead of costing one
+retry per literal: a file with more than 64 of them used to be refused, which stopped the pack of a
+whole CMS.
 
 **Fixes.**
 - On Windows, `pack` stopped with `FileNotFoundError` when a file's path inside the temporary
